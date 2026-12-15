@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔒 安全漏洞私有报告
+    url: https://github.com/liuweifeng/aura-mail/security/advisories/new
+    about: 发现凭据泄露、内网隔离绕过或安全漏洞时，请通过私有安全通道反馈。

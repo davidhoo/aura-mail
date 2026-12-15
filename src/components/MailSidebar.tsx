@@ -1,0 +1,690 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileEdit,
+  Folder as FolderIcon,
+  FolderPlus,
+  HardDrive,
+  Inbox,
+  Layers,
+  Loader2,
+  MailOpen,
+  Pencil,
+  PenSquare,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  Account,
+  CacheStats,
+  Folder,
+  formatBytes,
+  MAIL_DRAG_MIME,
+  MailDragPayload,
+} from '../services/mailClient';
+import { ShortcutHint } from './ShortcutHint';
+
+export type SidebarView =
+  | 'today'
+  | 'inbox'
+  | 'unread'
+  | 'starred'
+  | 'drafts'
+  | 'snoozed'
+  | 'archived'
+  | 'folder';
+
+export type SettingsSection = 'accounts' | 'appearance' | 'cache' | 'safety' | 'ai-roadmap';
+
+interface MailSidebarProps {
+  activeView: SidebarView;
+  activeAccountId: string;
+  activeFolderId: string | null;
+  accounts: Account[];
+  folders: Folder[];
+  draftCount: number;
+  cacheStats: CacheStats;
+  syncing: boolean;
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+  searchQuery: string;
+  searching: boolean;
+  showShortcutHints: boolean;
+  onSelectView: (view: SidebarView) => void;
+  onSelectAccount: (accountId: string) => void;
+  onSelectFolder: (accountId: string, folderId: string) => void;
+  onSyncNow: () => void;
+  onSearchQueryChange: (q: string, isComposing: boolean) => void;
+  onRunSearch: (includeRemote: boolean) => void;
+  onClearSearch: () => void;
+  onOpenCompose: () => void;
+  onOpenSettings: (section?: SettingsSection) => void;
+  onRequestCreateFolder: (accountId: string, parentFolder?: Folder) => void;
+  onRequestRenameFolder: (folder: Folder) => void;
+  onRequestDeleteFolder: (folder: Folder) => void;
+  onDropMessagesToFolder: (payload: MailDragPayload, targetFolder: Folder) => void;
+}
+
+interface FolderTreeNode {
+  folder: Folder;
+  children: FolderTreeNode[];
+}
+
+function getFolderIcon(folderType: string) {
+  switch (folderType) {
+    case 'inbox':
+      return <Inbox className="h-3.5 w-3.5" />;
+    case 'sent':
+      return <Send className="h-3.5 w-3.5" />;
+    case 'drafts':
+      return <FileEdit className="h-3.5 w-3.5" />;
+    case 'archive':
+      return <Archive className="h-3.5 w-3.5" />;
+    case 'deleted':
+      return <Trash2 className="h-3.5 w-3.5" />;
+    default:
+      return <FolderIcon className="h-3.5 w-3.5" />;
+  }
+}
+
+function buildFolderTree(flatFolders: Folder[]): FolderTreeNode[] {
+  const byRemoteId = new Map<string, FolderTreeNode>();
+  for (const folder of flatFolders) {
+    byRemoteId.set(folder.remoteId, { folder, children: [] });
+  }
+
+  const roots: FolderTreeNode[] = [];
+  for (const folder of flatFolders) {
+    const node = byRemoteId.get(folder.remoteId)!;
+    const parent = folder.parentRemoteId ? byRemoteId.get(folder.parentRemoteId) : undefined;
+    if (parent && parent !== node) {
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
+export const MailSidebar: React.FC<MailSidebarProps> = ({
+  activeView,
+  activeAccountId,
+  activeFolderId,
+  accounts,
+  folders,
+  draftCount,
+  cacheStats,
+  syncing,
+  searchInputRef,
+  searchQuery,
+  searching,
+  showShortcutHints,
+  onSelectView,
+  onSelectAccount,
+  onSelectFolder,
+  onSyncNow,
+  onSearchQueryChange,
+  onRunSearch,
+  onClearSearch,
+  onOpenCompose,
+  onOpenSettings,
+  onRequestCreateFolder,
+  onRequestRenameFolder,
+  onRequestDeleteFolder,
+  onDropMessagesToFolder,
+}) => {
+  const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+  const composingRef = useRef(false);
+  const [folderMenu, setFolderMenu] = useState<{
+    x: number;
+    y: number;
+    folder: Folder;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!folderMenu) return;
+    const close = () => setFolderMenu(null);
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', close);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', close);
+    };
+  }, [folderMenu]);
+
+  const navItems: {
+    id: Exclude<SidebarView, 'folder'>;
+    label: string;
+    icon: React.ReactNode;
+    shortcut: string;
+    badge?: number;
+  }[] = [
+    { id: 'today', label: '今日聚焦', icon: <Sparkles className="h-[15px] w-[15px] text-indigo-500" />, shortcut: '⌘1' },
+    { id: 'inbox', label: '收件箱', icon: <Inbox className="h-[15px] w-[15px]" />, shortcut: '⌘2' },
+    { id: 'unread', label: '未读邮件', icon: <MailOpen className="h-[15px] w-[15px]" />, shortcut: '⌘3' },
+    { id: 'starred', label: '星标邮件', icon: <Star className="h-[15px] w-[15px]" />, shortcut: '⌘4' },
+    {
+      id: 'drafts',
+      label: '草稿箱',
+      icon: <FileEdit className="h-[15px] w-[15px]" />,
+      shortcut: '⌘5',
+      badge: draftCount > 0 ? draftCount : undefined,
+    },
+    { id: 'snoozed', label: '稍后处理', icon: <Clock className="h-[15px] w-[15px]" />, shortcut: '⌘6' },
+    { id: 'archived', label: '本地归档', icon: <Archive className="h-[15px] w-[15px]" />, shortcut: '⌘7' },
+  ];
+
+  const activeAccounts = accounts.filter((a) => !a.paused);
+  const selectedAccountObj = accounts.find((a) => a.id === activeAccountId);
+  const folderOwnerAccountId =
+    activeAccountId !== 'all'
+      ? selectedAccountObj?.paused
+        ? null
+        : activeAccountId
+      : activeAccounts.length === 1
+        ? activeAccounts[0].id
+        : null;
+
+  const scopedFolders = useMemo(() => {
+    if (!folderOwnerAccountId) return [];
+    return folders.filter((f) => f.accountId === folderOwnerAccountId);
+  }, [folderOwnerAccountId, folders]);
+
+  const folderTree = useMemo(() => buildFolderTree(scopedFolders), [scopedFolders]);
+
+  const toggleExpand = (folderId: string, defaultExpanded: boolean) => {
+    setCollapsedMap((prev) => {
+      const currentExpanded = prev[folderId] !== undefined ? !prev[folderId] : defaultExpanded;
+      return { ...prev, [folderId]: currentExpanded };
+    });
+  };
+
+  const handleDragOver = (e: React.DragEvent, folder: Folder) => {
+    if (
+      e.dataTransfer.types.includes(MAIL_DRAG_MIME) ||
+      e.dataTransfer.types.includes('text/plain')
+    ) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      if (dragOverFolderId !== folder.id) {
+        setDragOverFolderId(folder.id);
+      }
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent, folder: Folder) => {
+    e.preventDefault();
+    setDragOverFolderId(null);
+    const raw =
+      e.dataTransfer.getData(MAIL_DRAG_MIME) || e.dataTransfer.getData('text/plain');
+    if (!raw) return;
+    try {
+      const payload = JSON.parse(raw) as MailDragPayload;
+      if (payload && Array.isArray(payload.messageIds) && payload.messageIds.length > 0) {
+        onDropMessagesToFolder(payload, folder);
+      }
+    } catch {
+      // 忽略非邮件拖拽载荷
+    }
+  };
+
+  const renderFolderNode = (node: FolderTreeNode, depth: number): React.ReactNode => {
+    const { folder, children } = node;
+    const hasChildren = children.length > 0;
+    const defaultExpanded = folder.folderType === 'inbox' || depth > 0;
+    const isExpanded =
+      collapsedMap[folder.id] !== undefined ? !collapsedMap[folder.id] : defaultExpanded;
+    const active = activeView === 'folder' && activeFolderId === folder.id;
+    const isDragOver = dragOverFolderId === folder.id;
+
+    return (
+      <div key={folder.id}>
+        <div
+          style={{ paddingLeft: `${depth * 14 + 4}px` }}
+          onDragOver={(e) => handleDragOver(e, folder)}
+          onDragLeave={() => {
+            if (dragOverFolderId === folder.id) setDragOverFolderId(null);
+          }}
+          onDrop={(e) => handleDrop(e, folder)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setFolderMenu({ x: e.clientX, y: e.clientY, folder });
+          }}
+          className={`group flex w-full items-center justify-between gap-1 rounded-xl pr-1.5 py-1 text-[12.5px] transition ${
+            isDragOver
+              ? 'bg-blue-500/15 font-medium text-blue-700 ring-1 ring-blue-500/50'
+              : active
+                ? 'bg-white/90 font-medium text-zinc-900 shadow-xs'
+                : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-900'
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleExpand(folder.id, defaultExpanded);
+                }}
+                title={isExpanded ? '折叠子文件夹' : '展开子文件夹'}
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-700"
+              >
+                {isExpanded ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+              </button>
+            ) : (
+              <span className="h-4 w-4 shrink-0" />
+            )}
+
+            <button
+              type="button"
+              onClick={() => onSelectFolder(folder.accountId, folder.id)}
+              className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+            >
+              <span className={active || isDragOver ? 'text-blue-600' : 'text-zinc-400'}>
+                {getFolderIcon(folder.folderType)}
+              </span>
+              <span className="truncate">{folder.displayName}</span>
+            </button>
+          </div>
+
+          <div className="relative flex h-5 shrink-0 items-center justify-end">
+            {folder.unreadCount > 0 && (
+              <span className="rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-blue-700 transition-opacity group-hover:opacity-0">
+                {folder.unreadCount}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRequestCreateFolder(folder.accountId, folder);
+              }}
+              title={`在「${folder.displayName}」下新建子文件夹`}
+              className="pointer-events-none absolute right-0 flex h-5 w-5 items-center justify-center rounded text-zinc-400 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {hasChildren && isExpanded && (
+          <div className="mt-0.5 space-y-0.5">
+            {children.map((child) => renderFolderNode(child, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const totalCacheBytes = cacheStats.bodyCacheBytes + cacheStats.attachmentCacheBytes;
+  const allReadOnly =
+    activeAccounts.length > 0 && activeAccounts.every((a) => a.readOnlyMode);
+
+  return (
+    <aside className="glass-sidebar flex h-full w-[248px] shrink-0 flex-col border-r border-black/[0.06] select-none">
+      {/* 顶部原生标题栏对齐区：自动避让 macOS 红黄绿交通灯，支持原生拖动 */}
+      <div className="native-titlebar-sidebar app-drag-region flex shrink-0 items-center justify-end gap-1 pr-3">
+        <div className="app-no-drag flex items-center gap-0.5">
+          <button
+            onClick={onSyncNow}
+            disabled={syncing || accounts.length === 0}
+            title="同步邮件"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900 disabled:opacity-40"
+          >
+            <RefreshCw className={`h-[14px] w-[14px] ${syncing ? 'animate-spin text-blue-600' : ''}`} />
+            <ShortcutHint keys="⌘⇧R" visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+          <button
+            onClick={onOpenCompose}
+            title="撰写新邮件"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900"
+          >
+            <PenSquare className="h-[14px] w-[14px]" />
+            <ShortcutHint keys="C" visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+          <button
+            onClick={() => onOpenSettings('accounts')}
+            title="账号、发件人与缓存设置"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.06] hover:text-zinc-900"
+          >
+            <Settings2 className="h-[14px] w-[14px]" />
+            <ShortcutHint keys="⌘," visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+        {/* 唯一全局搜索输入框（任意视图可用，完整兼容中文输入法 IME 组合态） */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (composingRef.current) return;
+            onRunSearch(true);
+          }}
+          className="relative mb-3.5 flex w-full items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-2.5 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition focus-within:border-blue-500/40 focus-within:bg-white focus-within:shadow-[0_0_0_3px_rgba(59,130,246,0.08)]"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              onSearchQueryChange(e.currentTarget.value, false);
+            }}
+            onChange={(e) => {
+              const nativeComposing = Boolean(
+                (e.nativeEvent as InputEvent | undefined)?.isComposing
+              );
+              onSearchQueryChange(e.target.value, composingRef.current || nativeComposing);
+            }}
+            onKeyDown={(e) => {
+              if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                if (searchQuery) {
+                  onClearSearch();
+                } else {
+                  e.currentTarget.blur();
+                }
+              }
+            }}
+            placeholder="搜索本地与历史邮件…"
+            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-zinc-900 placeholder:text-zinc-400 focus:outline-none select-text"
+          />
+          {searching && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-500" />}
+          {searchQuery && !searching && (
+            <button
+              type="button"
+              onClick={onClearSearch}
+              title="清除搜索"
+              className="rounded p-0.5 text-zinc-400 transition hover:bg-black/[0.06] hover:text-zinc-700"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <ShortcutHint keys="⌘K" visible={showShortcutHints} placement="inline-right" />
+        </form>
+
+        {/* 基础邮箱视图 */}
+        <div className="mb-1 px-2 text-[11px] font-medium tracking-wide text-zinc-400">
+          邮件视图
+        </div>
+        <nav className="mb-4 space-y-0.5">
+          {navItems.map((item) => {
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => onSelectView(item.id)}
+                className={`relative flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[13px] transition ${
+                  active
+                    ? 'bg-white/90 font-medium text-zinc-900 shadow-[0_1px_3px_rgba(15,23,42,0.07)]'
+                    : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-900'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <span className={active ? 'text-blue-600' : 'text-zinc-400'}>
+                    {item.icon}
+                  </span>
+                  <span>{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span
+                    className={`rounded-full bg-zinc-900/[0.06] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-600 transition-opacity duration-150 ${
+                      showShortcutHints ? 'opacity-0' : 'opacity-100'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+                <ShortcutHint keys={item.shortcut} visible={showShortcutHints} placement="inline-right" />
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* 邮箱账号列表 */}
+        <div className="mb-1 flex items-center justify-between px-2">
+          <span className="text-[11px] font-medium tracking-wide text-zinc-400">
+            邮箱账号 ({accounts.length})
+          </span>
+          <button
+            onClick={() => onOpenSettings('accounts')}
+            title="添加 Exchange / Outlook 账号"
+            className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-800"
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+        </div>
+
+        <div className="mb-4 space-y-0.5">
+          {activeAccounts.length > 1 && (
+            <button
+              onClick={() => onSelectAccount('all')}
+              className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-[12.5px] transition ${
+                activeAccountId === 'all' && activeView !== 'folder'
+                  ? 'bg-white/85 font-medium text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-black/[0.04]'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 text-zinc-400" />
+              <span>全部账号聚合</span>
+            </button>
+          )}
+
+          {accounts.length === 0 ? (
+            <button
+              onClick={() => onOpenSettings('accounts')}
+              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-zinc-300/90 bg-white/50 px-2.5 py-2.5 text-[12px] font-medium text-zinc-600 transition hover:border-blue-400 hover:bg-white hover:text-blue-600"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>接入 Exchange / Outlook</span>
+            </button>
+          ) : (
+            accounts.map((acc) => {
+              const selected = activeAccountId === acc.id;
+              return (
+                <button
+                  key={acc.id}
+                  onClick={() =>
+                    acc.paused ? onOpenSettings('accounts') : onSelectAccount(acc.id)
+                  }
+                  title={
+                    acc.paused
+                      ? `${acc.email} · 已暂停使用，点击前往设置恢复`
+                      : acc.easFallbackEndpoint
+                        ? `${acc.email} · 双通道已启用（内网 EWS / 外网免 VPN EAS），当前走 ${
+                            acc.activeTransport === 'eas' ? 'EAS 免 VPN' : 'EWS 内网'
+                          }`
+                        : `${acc.email} · 最近 ${acc.syncWindowDays} 天按需同步`
+                  }
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                    acc.paused
+                      ? 'text-zinc-400 opacity-75 hover:bg-black/[0.03] hover:text-zinc-600'
+                      : selected
+                        ? 'bg-white/90 font-medium text-zinc-900 shadow-xs'
+                        : 'text-zinc-600 hover:bg-black/[0.04]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        acc.paused
+                          ? 'bg-zinc-300'
+                          : acc.syncStatus === 'error'
+                            ? 'bg-rose-500'
+                            : acc.easFallbackEndpoint && acc.activeTransport === 'eas'
+                              ? 'bg-teal-500'
+                              : acc.colorDot
+                      }`}
+                    />
+                    <span className="truncate">{acc.label}</span>
+                  </span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
+                      acc.paused
+                        ? 'bg-zinc-500/12 text-zinc-500'
+                        : acc.easFallbackEndpoint && acc.activeTransport === 'eas'
+                          ? 'bg-teal-500/12 text-teal-700'
+                          : acc.easFallbackEndpoint
+                            ? 'bg-blue-500/10 text-blue-700'
+                            : 'bg-black/[0.045] text-zinc-500'
+                    }`}
+                  >
+                    {acc.paused
+                      ? '已暂停'
+                      : acc.provider === 'exchange-graph'
+                        ? 'Graph'
+                        : acc.provider === 'exchange-eas'
+                          ? 'EAS'
+                          : acc.easFallbackEndpoint
+                            ? acc.activeTransport === 'eas'
+                              ? '免VPN'
+                              : 'EWS+'
+                            : 'EWS'}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* L0 多级文件夹树（支持拖拽落点、新建子目录与右键菜单） */}
+        {folderOwnerAccountId && folderTree.length > 0 && (
+          <div>
+            <div className="mb-1 flex items-center justify-between px-2">
+              <span className="text-[11px] font-medium tracking-wide text-zinc-400">
+                服务器文件夹
+              </span>
+              <button
+                type="button"
+                onClick={() => onRequestCreateFolder(folderOwnerAccountId)}
+                title="在当前账号下新建文件夹"
+                className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-800"
+              >
+                <FolderPlus className="h-3 w-3" />
+              </button>
+            </div>
+            <div className="space-y-0.5">
+              {folderTree.map((node) => renderFolderNode(node, 0))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 底部安全策略与本地按需缓存状态 */}
+      <div className="space-y-1.5 border-t border-black/[0.05] p-3">
+        <button
+          onClick={() => onOpenSettings('safety')}
+          className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[11px] transition ${
+            allReadOnly
+              ? 'border-emerald-500/20 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-50'
+              : 'border-blue-500/20 bg-blue-50/60 text-blue-800 hover:bg-blue-50'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 font-medium">
+            <ShieldCheck
+              className={`h-3.5 w-3.5 ${
+                allReadOnly ? 'text-emerald-600' : 'text-blue-600'
+              }`}
+            />
+            <span>{allReadOnly ? '只读保护已锁' : '写操作已放开'}</span>
+          </span>
+          <span className="text-[10px] opacity-80">
+            {allReadOnly ? '零删改' : '软删保护'}
+          </span>
+        </button>
+
+        <button
+          onClick={() => onOpenSettings('cache')}
+          className="flex w-full items-center justify-between rounded-xl border border-black/[0.05] bg-white/70 px-2.5 py-1.5 text-[11px] text-zinc-600 transition hover:bg-white"
+        >
+          <span className="flex items-center gap-1.5 font-medium">
+            <HardDrive className="h-3 w-3 text-zinc-400" />
+            <span>按需缓存</span>
+          </span>
+          <span className="text-[10.5px] tabular-nums text-zinc-500">
+            {formatBytes(totalCacheBytes)}
+          </span>
+        </button>
+      </div>
+
+      {/* 文件夹右键菜单 */}
+      {folderMenu && (
+        <div
+          style={{
+            left: Math.min(folderMenu.x, window.innerWidth - 200),
+            top: Math.min(folderMenu.y, window.innerHeight - 150),
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="glass-capsule fixed z-50 w-[184px] rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg"
+        >
+          <button
+            onClick={() => {
+              const target = folderMenu.folder;
+              setFolderMenu(null);
+              onRequestCreateFolder(target.accountId, target);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-500/10 hover:text-blue-700"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>新建子文件夹…</span>
+          </button>
+          {folderMenu.folder.folderType === 'custom' && (
+            <>
+              <button
+                onClick={() => {
+                  const target = folderMenu.folder;
+                  setFolderMenu(null);
+                  onRequestRenameFolder(target);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                <span>重命名…</span>
+              </button>
+              <div className="my-1 border-t border-black/[0.06]" />
+              <button
+                onClick={() => {
+                  const target = folderMenu.folder;
+                  setFolderMenu(null);
+                  onRequestDeleteFolder(target);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除文件夹…</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+};

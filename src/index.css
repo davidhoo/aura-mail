@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--aura-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif);
+  --font-mono: var(--aura-font-mono, "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, "PingFang SC", monospace);
+  --font-serif: var(--aura-font-serif, "New York", "Iowan Old Style", "Songti SC", "STSong", "PingFang SC", Georgia, serif);
+}
+
+@layer base {
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, "PingFang SC", monospace;
+    --font-serif: "New York", "Iowan Old Style", "Songti SC", "STSong", "PingFang SC", Georgia, serif;
+    --aura-ui-zoom: 1;
+    --aura-reader-font: var(--font-sans);
+    --aura-reader-size: 15px;
+    --aura-reader-lh: 1.7;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    color: #18181b;
+    overflow: hidden;
+  }
+
+  #root {
+    zoom: var(--aura-ui-zoom, 1);
+  }
+}
+
+/* 跟随界面缩放系数精确铺满窗口视口，避免缩放后出现裁切或滚动条溢出 */
+.aura-app-shell {
+  width: calc(100vw / var(--aura-ui-zoom, 1));
+  height: calc(100vh / var(--aura-ui-zoom, 1));
+}
+
+/* 2026 macOS 浅色环境桌面与通透微雾背景 */
+.macos-aura-bg {
+  background:
+    radial-gradient(circle at 12% 10%, rgba(191, 219, 254, 0.42) 0%, transparent 42%),
+    radial-gradient(circle at 88% 14%, rgba(233, 213, 255, 0.36) 0%, transparent 40%),
+    radial-gradient(circle at 50% 95%, rgba(254, 215, 170, 0.22) 0%, transparent 45%),
+    linear-gradient(145deg, #f3f5fa 0%, #eff2f7 52%, #f4f4f8 100%);
+}
+
+/* MyGo 原生隐藏标题栏的拖拽区域与交互避让 */
+.app-drag-region {
+  --app-region: drag;
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.app-no-drag {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+/* 顶部标题栏统一高度（中栏与右栏复用，与侧栏底边严丝合缝对齐） */
+.native-titlebar-height {
+  height: max(var(--mygo-titlebar-height, 46px), 46px);
+}
+
+/* 仅最左侧栏使用：自动避让 macOS 原生红黄绿交通灯 */
+.native-titlebar-sidebar {
+  height: max(var(--mygo-titlebar-height, 46px), 46px);
+  padding-left: var(--mygo-titlebar-inset-left, 0px);
+}
+
+/* 通透侧栏材质（Liquid Glass 风格） */
+.glass-sidebar {
+  background: linear-gradient(
+    180deg,
+    rgba(248, 250, 252, 0.72) 0%,
+    rgba(243, 245, 249, 0.62) 100%
+  );
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+}
+
+/* 主画布高通透卡片 */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 30px rgba(15, 23, 42, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+/* 悬浮胶囊操作栏 */
+.glass-capsule {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    0 10px 32px -6px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+/* AI 洞察卡片微光边界 */
+.ai-insight-card {
+  background: linear-gradient(
+    135deg,
+    rgba(244, 248, 255, 0.92) 0%,
+    rgba(249, 246, 255, 0.88) 100%
+  );
+  border: 1px solid rgba(99, 102, 241, 0.16);
+  box-shadow:
+    0 2px 12px rgba(79, 70, 229, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+/* 精致的 macOS 风格细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.24);
+}

@@ -1,0 +1,148 @@
+package main
+
+import (
+	"log"
+	"net/url"
+	"strings"
+
+	"github.com/egoist/mygo"
+)
+
+// MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。
+var MenuAction = mygo.NewEvent[string]("menu:action")
+
+func emitMenuAction(win *mygo.Window, action string) {
+	if win != nil {
+		_ = MenuAction.Emit(win, action)
+		return
+	}
+	_ = MenuAction.Broadcast(action)
+}
+
+func buildAppMenu() *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{
+			Label: "Aura Mail",
+			Submenu: []*mygo.MenuItem{
+				{Role: mygo.RoleAbout},
+				mygo.Separator(),
+				{
+					ID:          "app-settings",
+					Label:       "设置…",
+					Accelerator: "CmdOrCtrl+,",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						emitMenuAction(win, "open-settings")
+					},
+				},
+				mygo.Separator(),
+				{Role: mygo.RoleServices},
+				mygo.Separator(),
+				{Role: mygo.RoleHide},
+				{Role: mygo.RoleHideOthers},
+				{Role: mygo.RoleUnhide},
+				mygo.Separator(),
+				{Role: mygo.RoleQuit},
+			},
+		},
+		{
+			Label: "文件",
+			Submenu: []*mygo.MenuItem{
+				{
+					ID:          "file-compose",
+					Label:       "撰写新邮件",
+					Accelerator: "CmdOrCtrl+N",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						emitMenuAction(win, "compose")
+					},
+				},
+				{
+					ID:          "file-sync",
+					Label:       "同步邮件",
+					Accelerator: "CmdOrCtrl+Shift+R",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						emitMenuAction(win, "sync")
+					},
+				},
+				mygo.Separator(),
+				{Role: mygo.RoleClose},
+			},
+		},
+		{Role: mygo.RoleEditMenu},
+		{
+			Label: "显示",
+			Submenu: []*mygo.MenuItem{
+				{
+					ID:          "view-search",
+					Label:       "搜索邮件",
+					Accelerator: "CmdOrCtrl+K",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						emitMenuAction(win, "search")
+					},
+				},
+				mygo.Separator(),
+				{Role: mygo.RoleResetZoom},
+				{Role: mygo.RoleZoomIn},
+				{Role: mygo.RoleZoomOut},
+				mygo.Separator(),
+				{Role: mygo.RoleToggleFullScreen},
+				mygo.Separator(),
+				{Role: mygo.RoleToggleDevTools},
+			},
+		},
+		{Role: mygo.RoleWindowMenu},
+	})
+}
+
+func main() {
+	mygo.App.SetName("Aura Mail")
+
+	mailService := newMailService()
+	defer func() { _ = mailService.Close() }()
+
+	mygo.Bind(&WorkspaceStore{})
+	mygo.Bind(&ExchangeService{client: defaultExchangeHTTPClient()})
+	mygo.Bind(mailService)
+
+	var mainWin *mygo.Window
+	mygo.App.OnNotificationClick(func(_ string) {
+		if mainWin != nil {
+			mainWin.Show()
+			mainWin.Focus()
+		}
+	})
+
+	mygo.App.WhenReady(func() {
+		mygo.App.SetMenu(buildAppMenu())
+
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:                "Aura Mail",
+			Width:                1380,
+			Height:               880,
+			MinWidth:             960,
+			MinHeight:            640,
+			TitleBarStyle:        mygo.TitleBarHiddenInset,
+			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
+			TitleBarHeight:       46,
+			BackgroundColor:      "#f1f4f9",
+			StateKey:             "main-window",
+			URL:                  "/",
+		})
+		mainWin = win
+
+		// 拦截邮件正文沙箱 iframe 中点击的 http/https 外部链接，交由 macOS 默认浏览器安全打开
+		win.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
+			if parsed, err := url.Parse(strings.TrimSpace(req.URL)); err == nil &&
+				(parsed.Scheme == "https" || parsed.Scheme == "http") {
+				_ = mygo.Shell.OpenExternal(parsed.String())
+			}
+			return nil
+		})
+
+		mailService.EnableDesktopIntegration()
+		mailService.StartBackgroundSync()
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

@@ -1,0 +1,5 @@
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true
+minimumReleaseAgeExclude:
+  - mygo-runtime@1.0.0-beta.12

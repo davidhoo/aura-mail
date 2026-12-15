@@ -1,0 +1,1630 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  Briefcase,
+  Building2,
+  Calendar,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  CloudDownload,
+  Code2,
+  Copy,
+  Eye,
+  FileDown,
+  FileText,
+  FolderInput,
+  FolderOpen,
+  Forward,
+  HardDrive,
+  Image as ImageIcon,
+  Loader2,
+  Mail,
+  MailOpen,
+  MapPin,
+  MessageSquare,
+  Paperclip,
+  PenLine,
+  Phone,
+  Plus,
+  Printer,
+  Reply,
+  ReplyAll,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Star,
+  Tag,
+  Trash2,
+  Wand2,
+  X,
+} from 'lucide-react';
+import {
+  Account,
+  AttachmentMeta,
+  CategoryPreset,
+  ContactProfile,
+  EmailAddress,
+  formatBytes,
+  formatFullDateTime,
+  formatMailTime,
+  getCategoryChipStyle,
+  isDesktopRuntime,
+  mailClient,
+  MessageDetail,
+  MessageSummary,
+} from '../services/mailClient';
+import { prefetchContactProfiles, useContactProfiles } from '../services/contactProfiles';
+import {
+  MONO_STACK,
+  resolveReaderFontStack,
+  TypographySettings,
+  useTypographySettings,
+} from '../services/typography';
+import {
+  buildPrintableMailHtml,
+  highlightHtmlForFind,
+  printMailDetail,
+  sanitizeMailHtml,
+} from '../utils/mailReaderTools';
+import { ShortcutHint } from './ShortcutHint';
+
+interface MailDetailPaneProps {
+  selectedSummary: MessageSummary | null;
+  detail: MessageDetail | null;
+  account?: Account;
+  categoryPresets?: CategoryPreset[];
+  categoryColorMap?: Record<string, string>;
+  loading: boolean;
+  error: string | null;
+  downloadingAttachmentId: string | null;
+  disableShortcuts?: boolean;
+  showShortcutHints?: boolean;
+  onRetryFetch: () => void;
+  onToggleStar: (messageId: string) => void;
+  onUpdateCategories?: (messageId: string, categories: string[]) => Promise<void>;
+  onRespondMeeting?: (
+    messageId: string,
+    response: 'accept' | 'tentative' | 'decline'
+  ) => Promise<void>;
+  onArchiveLocal: (messageId: string, archived: boolean) => void;
+  onSnoozeLocal: (messageId: string) => void;
+  onToggleRead: (messageId: string, isRead: boolean) => void;
+  onReply: (detail: MessageDetail, replyAll: boolean, initialDraftBody?: string) => void;
+  onForward: (detail: MessageDetail) => void;
+  onSummarizeAI?: (messageId: string, force?: boolean) => Promise<void>;
+  aiSummarizing?: boolean;
+  onComposeTo?: (name: string, email: string) => void;
+  onRequestMove: (msg: MessageSummary) => void;
+  onRequestDelete: (msg: MessageSummary) => void;
+  onSelectThreadMessage: (msg: MessageSummary) => void;
+  onOpenAttachment: (att: AttachmentMeta) => void;
+  onRevealAttachment: (att: AttachmentMeta) => void;
+  onNotify?: (msg: string) => void;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 回退到离屏 textarea 复制
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 仿 macOS Apple Mail 联系人地址胶囊：点击展开同事名片卡，展示头像、职位部门、办公地/电话、完整邮箱及一键复制/写信。 */
+const AddressPopoverChip: React.FC<{
+  name: string;
+  email: string;
+  chipKey: string;
+  openKey: string | null;
+  profile?: ContactProfile;
+  accountId?: string;
+  onToggle: (key: string | null) => void;
+  emphasize?: boolean;
+  onCopy: (text: string, label: string) => void;
+  onComposeTo?: (name: string, email: string) => void;
+}> = ({
+  name,
+  email,
+  chipKey,
+  openKey,
+  profile,
+  accountId,
+  onToggle,
+  emphasize,
+  onCopy,
+  onComposeTo,
+}) => {
+  const isOpen = openKey === chipKey;
+  const displayName = (name || '').trim() || profile?.displayName || email;
+  const addr = (email || '').trim();
+  const formattedFull =
+    displayName && addr && displayName.toLowerCase() !== addr.toLowerCase()
+      ? `${displayName} <${addr}>`
+      : addr || displayName;
+  const orgLine = [profile?.title, profile?.department, profile?.company]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .join(' · ');
+  const phoneVal = profile?.mobilePhone || profile?.phone || '';
+  const initial = (displayName || addr || '?').slice(0, 1).toUpperCase();
+
+  return (
+    <span className="relative inline-flex items-center">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          const nextOpen = !isOpen;
+          onToggle(nextOpen ? chipKey : null);
+          if (nextOpen && addr && !profile) {
+            void prefetchContactProfiles(accountId || 'all', [addr]);
+          }
+        }}
+        title={addr ? `${displayName} <${addr}> · 点击查看同事名片或复制地址` : displayName}
+        className={`group inline-flex max-w-[240px] items-center rounded-md text-left transition ${
+          isOpen
+            ? emphasize
+              ? 'bg-blue-500 px-1.5 py-0.5 font-semibold text-white shadow-xs'
+              : 'bg-blue-500 px-2 py-0.5 font-medium text-white shadow-xs'
+            : emphasize
+              ? 'px-1 py-0.5 font-semibold text-zinc-900 hover:bg-blue-500/10 hover:text-blue-700'
+              : 'bg-black/[0.04] px-2 py-0.5 font-medium text-zinc-700 hover:bg-blue-500/12 hover:text-blue-700'
+        }`}
+      >
+        <span className="truncate">{displayName}</span>
+      </button>
+
+      {isOpen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-full left-0 z-40 mt-1 w-[300px] rounded-2xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl"
+        >
+          <div className="rounded-xl bg-zinc-50/95 p-2.5 select-text">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full bg-blue-500/12 text-[14px] font-semibold text-blue-700 ring-1 ring-black/[0.05]">
+                {profile?.hasPhoto && profile.avatarDataUrl ? (
+                  <img
+                    src={profile.avatarDataUrl}
+                    alt={displayName}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  initial
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold text-zinc-900">{displayName}</div>
+                {addr ? (
+                  <div className="mt-0.5 break-all text-[12px] tracking-[-0.005em] text-zinc-500">
+                    {addr}
+                  </div>
+                ) : (
+                  <div className="mt-0.5 text-[11px] text-zinc-400">未提供邮箱地址</div>
+                )}
+              </div>
+            </div>
+
+            {(orgLine || profile?.office || phoneVal) && (
+              <div className="mt-2 space-y-1 border-t border-black/[0.06] pt-2 text-[11px] text-zinc-600">
+                {orgLine && (
+                  <div className="flex items-start gap-1.5">
+                    {profile?.title ? (
+                      <Briefcase className="mt-0.5 h-3 w-3 shrink-0 text-zinc-400" />
+                    ) : (
+                      <Building2 className="mt-0.5 h-3 w-3 shrink-0 text-zinc-400" />
+                    )}
+                    <span className="leading-snug">{orgLine}</span>
+                  </div>
+                )}
+                {profile?.office && (
+                  <div className="flex items-start gap-1.5">
+                    <MapPin className="mt-0.5 h-3 w-3 shrink-0 text-zinc-400" />
+                    <span className="leading-snug">{profile.office}</span>
+                  </div>
+                )}
+                {phoneVal && (
+                  <button
+                    type="button"
+                    onClick={() => onCopy(phoneVal, `已复制电话：${phoneVal}`)}
+                    className="flex items-center gap-1.5 rounded px-0.5 text-left text-zinc-600 transition hover:text-blue-600"
+                    title="点击复制电话号码"
+                  >
+                    <Phone className="h-3 w-3 shrink-0 text-zinc-400" />
+                    <span className="tabular-nums">{phoneVal}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-1.5 space-y-0.5">
+            {addr && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCopy(addr, `已复制邮箱：${addr}`);
+                  onToggle(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-blue-500 hover:text-white"
+              >
+                <Copy className="h-3.5 w-3.5 shrink-0" />
+                <span>复制电子邮件地址</span>
+              </button>
+            )}
+            {addr && displayName.toLowerCase() !== addr.toLowerCase() && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCopy(formattedFull, `已复制：${formattedFull}`);
+                  onToggle(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-blue-500 hover:text-white"
+              >
+                <Check className="h-3.5 w-3.5 shrink-0" />
+                <span>复制「姓名与地址」</span>
+              </button>
+            )}
+            {addr && onComposeTo && (
+              <button
+                type="button"
+                onClick={() => {
+                  onComposeTo(displayName, addr);
+                  onToggle(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-blue-500 hover:text-white"
+              >
+                <PenLine className="h-3.5 w-3.5 shrink-0" />
+                <span>新建邮件发给此人</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+};
+
+/** 构造在沙箱 iframe 内安全渲染的 HTML 文档，屏蔽脚本并默认阻止远程追踪图片。 */
+function buildSafeIframeDoc(
+  rawHtml: string,
+  allowRemoteImages: boolean,
+  typography: TypographySettings
+): string {
+  const csp = allowRemoteImages
+    ? "default-src 'none'; img-src https: http: data: cid:; style-src 'unsafe-inline'; font-src data: https:;"
+    : "default-src 'none'; img-src data:; style-src 'unsafe-inline';";
+
+  // 基础脚本标签与事件属性清理（搭配 CSP + sandbox 双保险）
+  const sanitized = sanitizeMailHtml(rawHtml);
+  const readerFont = resolveReaderFontStack(typography);
+  const readerSize = typography.readerFontSize;
+  const readerLH = typography.readerLineHeight;
+  const minSizeOverride = typography.enforceMinReaderFontSize
+    ? `
+  body, p, div, span, td, th, li, font {
+    font-size: ${readerSize}px !important;
+    line-height: ${readerLH} !important;
+  }
+  h1 { font-size: ${Math.round(readerSize * 1.45)}px !important; line-height: 1.35 !important; }
+  h2 { font-size: ${Math.round(readerSize * 1.28)}px !important; line-height: 1.4 !important; }
+  h3 { font-size: ${Math.round(readerSize * 1.14)}px !important; line-height: 1.45 !important; }`
+    : '';
+
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<base target="_blank" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 16px 20px 28px;
+    font-family: ${readerFont};
+    font-size: ${readerSize}px;
+    line-height: ${readerLH};
+    color: #18181b;
+    background: transparent;
+    word-break: break-word;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  img { max-width: 100%; height: auto; }
+  table { max-width: 100%; }
+  pre, code { white-space: pre-wrap; font-family: ${MONO_STACK}; }
+  a { color: #2563eb; }
+  blockquote {
+    margin: 12px 0;
+    padding-left: 12px;
+    border-left: 2px solid #d4d4d8;
+    color: #52525b;
+  }${minSizeOverride}
+  mark.aura-find-hit {
+    background: #fef08a;
+    color: #18181b;
+    padding: 0 2px;
+    border-radius: 3px;
+    scroll-margin-top: 96px;
+  }
+  mark.aura-find-active {
+    background: #f59e0b;
+    color: #ffffff;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+  }
+</style>
+</head>
+<body>${sanitized}</body>
+</html>`;
+}
+
+export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
+  selectedSummary,
+  detail,
+  account,
+  categoryPresets = [],
+  categoryColorMap,
+  loading,
+  error,
+  downloadingAttachmentId,
+  disableShortcuts = false,
+  showShortcutHints = false,
+  onRetryFetch,
+  onToggleStar,
+  onUpdateCategories,
+  onRespondMeeting,
+  onArchiveLocal,
+  onSnoozeLocal,
+  onToggleRead,
+  onReply,
+  onForward,
+  onSummarizeAI,
+  aiSummarizing = false,
+  onComposeTo,
+  onRequestMove,
+  onRequestDelete,
+  onSelectThreadMessage,
+  onOpenAttachment,
+  onRevealAttachment,
+  onNotify,
+}) => {
+  const [typography] = useTypographySettings();
+  const [viewMode, setViewMode] = useState<'rich' | 'plain'>('rich');
+  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const [threadExpanded, setThreadExpanded] = useState(false);
+  const [openAddressKey, setOpenAddressKey] = useState<string | null>(null);
+  const [recipientsExpanded, setRecipientsExpanded] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [categoryMenuOpen, setCategoryMenuOpen] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [savingCategories, setSavingCategories] = useState(false);
+  const [meetingResponding, setMeetingResponding] = useState<'accept' | 'tentative' | 'decline' | null>(null);
+
+  // 正文内查找（⌘F）状态（含中文输入法 IME 组合态保护）
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findIndex, setFindIndex] = useState(0);
+  const findComposingRef = useRef(false);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const plainBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setAllowRemoteImages(false);
+    setThreadExpanded(false);
+    setOpenAddressKey(null);
+    setRecipientsExpanded(false);
+    setCategoryMenuOpen(false);
+    setNewCategoryName('');
+    setFindOpen(false);
+    setFindQuery('');
+    setFindIndex(0);
+  }, [selectedSummary?.id]);
+
+  // 点击空白处或按 Escape 时自动关闭联系人地址浮层与标签浮层
+  useEffect(() => {
+    if (!openAddressKey && !categoryMenuOpen) return;
+    const onDocClick = () => {
+      setOpenAddressKey(null);
+      setCategoryMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenAddressKey(null);
+        setCategoryMenuOpen(false);
+      }
+    };
+    window.addEventListener('click', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openAddressKey, categoryMenuOpen]);
+
+  const handleCopyAddress = useCallback(
+    (text: string, toastMsg: string) => {
+      void copyTextToClipboard(text).then((ok) => {
+        if (ok) {
+          onNotify?.(toastMsg);
+        } else {
+          onNotify?.('复制失败，请手动选中复制');
+        }
+      });
+    },
+    [onNotify]
+  );
+
+  useEffect(() => {
+    setFindIndex(0);
+  }, [findQuery, viewMode]);
+
+  const openFindBar = useCallback(() => {
+    if (!detail) return;
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [detail]);
+
+  const handlePrint = useCallback(() => {
+    if (!detail) return;
+    if (isDesktopRuntime()) {
+      const html = buildPrintableMailHtml(detail, allowRemoteImages, typography);
+      void mailClient.printMailHTML(detail.subject || '邮件打印', html).catch((err) => {
+        onNotify?.(err instanceof Error ? err.message : '唤起系统打印面板失败');
+      });
+      return;
+    }
+    printMailDetail(detail, allowRemoteImages);
+  }, [detail, allowRemoteImages, onNotify, typography]);
+
+  const handleExportPDF = useCallback(async () => {
+    if (!detail || exportingPdf) return;
+    if (!isDesktopRuntime()) {
+      printMailDetail(detail, allowRemoteImages);
+      return;
+    }
+    setExportingPdf(true);
+    try {
+      const html = buildPrintableMailHtml(detail, allowRemoteImages);
+      const savedPath = await mailClient.exportMailPDF(detail.subject || 'mail', html);
+      if (savedPath) {
+        onNotify?.(`PDF 已导出至 ${savedPath}`);
+      }
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : '导出 PDF 失败');
+    } finally {
+      setExportingPdf(false);
+    }
+  }, [detail, allowRemoteImages, exportingPdf, onNotify]);
+
+  // 监听阅读器快捷键：⌘F 正文内查找，⌘P 打印 / 导出 PDF
+  useEffect(() => {
+    if (!detail || disableShortcuts) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        openFindBar();
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        handlePrint();
+      } else if (e.key === 'Escape' && findOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFindOpen(false);
+        setFindQuery('');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [detail, disableShortcuts, findOpen, openFindBar, handlePrint]);
+
+  const visibleAttachments = useMemo(
+    () => (detail?.attachments ?? []).filter((a) => !a.isInline),
+    [detail?.attachments]
+  );
+
+  const hasRemoteImages = useMemo(() => {
+    if (!detail?.bodyHtml) return false;
+    return /<img[^>]+src=["']https?:\/\//i.test(detail.bodyHtml);
+  }, [detail?.bodyHtml]);
+
+  const isRichView = Boolean(detail?.bodyType === 'html' && viewMode === 'rich' && detail?.bodyHtml);
+  const activeFindQuery = findOpen ? findQuery.trim() : '';
+
+  const richFindResult = useMemo(() => {
+    if (!isRichView || !detail?.bodyHtml) return { html: '', count: 0 };
+    const sanitized = sanitizeMailHtml(detail.bodyHtml);
+    if (!activeFindQuery) return { html: sanitized, count: 0 };
+    return highlightHtmlForFind(sanitized, activeFindQuery, findIndex);
+  }, [isRichView, detail?.bodyHtml, activeFindQuery, findIndex]);
+
+  const plainTextContent = useMemo(
+    () => detail?.bodyText || detail?.bodyPreview || '（此邮件无正文内容）',
+    [detail?.bodyText, detail?.bodyPreview]
+  );
+
+  const plainParts = useMemo(() => {
+    if (isRichView || !activeFindQuery) return { parts: [plainTextContent], count: 0 };
+    const lowerText = plainTextContent.toLowerCase();
+    const lowerQ = activeFindQuery.toLowerCase();
+    const parts: string[] = [];
+    let cursor = 0;
+    let count = 0;
+    let idx = lowerText.indexOf(lowerQ, cursor);
+    while (idx !== -1) {
+      if (idx > cursor) parts.push(plainTextContent.slice(cursor, idx));
+      parts.push(plainTextContent.slice(idx, idx + activeFindQuery.length));
+      count += 1;
+      cursor = idx + activeFindQuery.length;
+      idx = lowerText.indexOf(lowerQ, cursor);
+    }
+    if (cursor < plainTextContent.length) parts.push(plainTextContent.slice(cursor));
+    return { parts, count };
+  }, [isRichView, plainTextContent, activeFindQuery]);
+
+  const totalFindCount = isRichView ? richFindResult.count : plainParts.count;
+  const normalizedFindIndex =
+    totalFindCount > 0 ? ((findIndex % totalFindCount) + totalFindCount) % totalFindCount : 0;
+
+  const iframeSrcDoc = useMemo(() => {
+    if (!isRichView || !richFindResult.html) return '';
+    return buildSafeIframeDoc(richFindResult.html, allowRemoteImages, typography);
+  }, [isRichView, richFindResult.html, allowRemoteImages, typography]);
+
+  // 富文本正文命中搜索词时，使用沙箱 Blob URL + 锚点实现自动滚动定位（保持严格无脚本隔离）
+  const [findIframeBlobUrl, setFindIframeBlobUrl] = useState<string>('');
+  useEffect(() => {
+    if (!isRichView || !activeFindQuery || richFindResult.count === 0 || !iframeSrcDoc) {
+      setFindIframeBlobUrl('');
+      return;
+    }
+    const blob = new Blob([iframeSrcDoc], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setFindIframeBlobUrl(`${url}#aura-find-${normalizedFindIndex}`);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [isRichView, activeFindQuery, richFindResult.count, iframeSrcDoc, normalizedFindIndex]);
+
+  // 纯文本模式自动平滑滚动到当前高亮命中项
+  useEffect(() => {
+    if (isRichView || !activeFindQuery || totalFindCount === 0) return;
+    const container = plainBodyRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(
+      `mark[data-find-idx="${normalizedFindIndex}"]`
+    );
+    target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [isRichView, activeFindQuery, totalFindCount, normalizedFindIndex]);
+
+  const stepFind = (delta: number) => {
+    if (totalFindCount === 0) return;
+    setFindIndex((prev) => (prev + delta + totalFindCount) % totalFindCount);
+  };
+
+  const detailContactEmails = useMemo(() => {
+    const src = detail ?? selectedSummary;
+    if (!src) return [];
+    const list: string[] = [];
+    if (src.senderEmail) list.push(src.senderEmail);
+    for (const r of (src.to || []).slice(0, 6)) {
+      if (r.email) list.push(r.email);
+    }
+    for (const r of (src.cc || []).slice(0, 4)) {
+      if (r.email) list.push(r.email);
+    }
+    return list;
+  }, [detail, selectedSummary]);
+
+  const contactProfiles = useContactProfiles(
+    selectedSummary?.accountId || account?.id || 'all',
+    detailContactEmails
+  );
+
+  if (!selectedSummary) {
+    return (
+      <div className="flex h-full flex-col bg-white/70">
+        <div className="native-titlebar-height app-drag-region shrink-0 border-b border-black/[0.04]" />
+        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-black/[0.04] text-zinc-400">
+            <Mail className="h-5 w-5" />
+          </div>
+          <p className="text-[13.5px] font-medium text-zinc-700">选择一封邮件开始阅读</p>
+          <p className="mt-1 max-w-[320px] text-[12px] text-zinc-400">
+            点击邮件时会自动按需拉取正文并进入本地 LRU 缓存；使用 J / K 上下切换，⌘K 快速搜索本地与历史邮件。
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const current = detail ?? selectedSummary;
+
+  return (
+    <div className="flex h-full min-w-0 flex-col bg-white/80">
+      {/* 顶部原生拖拽标题栏 + 阅读操作工具条 */}
+      <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between border-b border-black/[0.05] px-4">
+        <div className="app-no-drag flex items-center gap-1">
+          <button
+            onClick={() => onToggleStar(current.id)}
+            title="星标邮件"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-amber-500"
+          >
+            <Star
+              className={`h-4 w-4 ${
+                current.localStarred ? 'fill-amber-400 text-amber-400' : ''
+              }`}
+            />
+            <ShortcutHint keys="S" visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+          {onUpdateCategories && (
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setCategoryMenuOpen((v) => !v)}
+                title="管理分类标签（同步 Exchange Categories）"
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  categoryMenuOpen || (current.categories && current.categories.length > 0)
+                    ? 'bg-blue-500/10 text-blue-600'
+                    : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
+                }`}
+              >
+                <Tag className="h-3.5 w-3.5" />
+              </button>
+              {categoryMenuOpen && (
+                <div className="absolute top-full left-0 z-40 mt-1.5 w-[240px] rounded-xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-zinc-500">
+                    <span>Exchange 分类标签</span>
+                    {savingCategories && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
+                  </div>
+                  <div className="max-h-44 space-y-0.5 overflow-y-auto">
+                    {(() => {
+                      const currentCats = current.categories || [];
+                      const allNames = Array.from(
+                        new Set([
+                          ...categoryPresets.map((p) => p.name),
+                          ...currentCats,
+                          '红色类别',
+                          '橙色类别',
+                          '黄色类别',
+                          '绿色类别',
+                          '蓝色类别',
+                          '紫色类别',
+                        ])
+                      );
+                      return allNames.map((name) => {
+                        const checked = currentCats.includes(name);
+                        const st = getCategoryChipStyle(name, categoryColorMap);
+                        return (
+                          <button
+                            key={name}
+                            type="button"
+                            disabled={savingCategories}
+                            onClick={async () => {
+                              const next = checked
+                                ? currentCats.filter((c) => c !== name)
+                                : [...currentCats, name];
+                              setSavingCategories(true);
+                              try {
+                                await onUpdateCategories(current.id, next);
+                              } finally {
+                                setSavingCategories(false);
+                              }
+                            }}
+                            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-black/[0.045]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} />
+                              <span className="truncate">{name}</span>
+                            </span>
+                            {checked && <Check className="h-3.5 w-3.5 shrink-0 text-blue-600" />}
+                          </button>
+                        );
+                      });
+                    })()}
+                  </div>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const trimmed = newCategoryName.trim();
+                      if (!trimmed || savingCategories) return;
+                      const currentCats = current.categories || [];
+                      if (currentCats.includes(trimmed)) {
+                        setNewCategoryName('');
+                        return;
+                      }
+                      setSavingCategories(true);
+                      try {
+                        await onUpdateCategories(current.id, [...currentCats, trimmed]);
+                        setNewCategoryName('');
+                      } finally {
+                        setSavingCategories(false);
+                      }
+                    }}
+                    className="mt-2 flex items-center gap-1 border-t border-black/[0.06] pt-2"
+                  >
+                    <input
+                      type="text"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      placeholder="新建自定义标签…"
+                      className="min-w-0 flex-1 rounded-lg border border-black/[0.08] bg-zinc-50 px-2 py-1 text-[11.5px] text-zinc-800 outline-none focus:border-blue-500/40 focus:bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!newCategoryName.trim() || savingCategories}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white transition hover:bg-blue-700 disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+          )}
+          <button
+            onClick={() => onToggleRead(current.id, !current.isRead)}
+            title={current.isRead ? '标为未读' : '标为已读'}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+          >
+            <MailOpen className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => onSnoozeLocal(current.id)}
+            title="本地延后处理"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+          >
+            <Clock className="h-4 w-4" />
+            <ShortcutHint keys="L" visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+          <button
+            onClick={() => onArchiveLocal(current.id, !current.localArchived)}
+            title={current.localArchived ? '取消本地归档' : '仅本地归档'}
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-emerald-600"
+          >
+            <Archive className="h-4 w-4" />
+            <ShortcutHint keys="E" visible={showShortcutHints} placement="bottom-corner" />
+          </button>
+          <button
+            onClick={() => onRequestMove(current)}
+            title="移动到文件夹…"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-blue-600"
+          >
+            <FolderInput className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => onRequestDelete(current)}
+            title="删除（移入服务器「已删除邮件」）"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-rose-50 hover:text-rose-600"
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+          {detail && (
+            <>
+              <button
+                onClick={() => onReply(detail, false)}
+                title="回复发件人"
+                className="relative ml-1 inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+              >
+                <Reply className="h-3.5 w-3.5" />
+                <span>回复</span>
+                <ShortcutHint keys="R" visible={showShortcutHints} placement="bottom-corner" />
+              </button>
+              <button
+                onClick={() => onReply(detail, true)}
+                title="回复全部收件人与抄送"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+              >
+                <ReplyAll className="h-3.5 w-3.5" />
+                <span>回复全部</span>
+              </button>
+              <button
+                onClick={() => onForward(detail)}
+                title="转发邮件（保留原正文与原附件）"
+                className="relative inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+              >
+                <Forward className="h-3.5 w-3.5" />
+                <span>转发</span>
+                <ShortcutHint keys="F" visible={showShortcutHints} placement="bottom-corner" />
+              </button>
+              {onSummarizeAI && (
+                <button
+                  type="button"
+                  disabled={aiSummarizing}
+                  onClick={() => void onSummarizeAI(detail.id, Boolean(current.ai?.oneLineAsk))}
+                  title={
+                    current.ai?.oneLineAsk
+                      ? '重新调用 DeepSeek 生成 AI 摘要与快捷回复草稿'
+                      : '调用 DeepSeek 生成一句话诉求、要点摘要与快捷意图草稿'
+                  }
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                    current.ai?.oneLineAsk
+                      ? 'border-indigo-500/25 bg-indigo-50/80 text-indigo-700 hover:bg-indigo-100/70'
+                      : 'border-black/[0.07] bg-white text-zinc-700 hover:border-indigo-500/25 hover:bg-indigo-50/60 hover:text-indigo-700'
+                  }`}
+                >
+                  {aiSummarizing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  )}
+                  <span>{current.ai?.oneLineAsk ? '更新摘要' : 'AI 摘要'}</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="app-no-drag flex items-center gap-1.5">
+          {detail && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] text-zinc-500">
+              {detail.fetchedFromRemote ? (
+                <>
+                  <CloudDownload className="h-3 w-3 text-blue-500" />
+                  <span>刚按需拉取并缓存</span>
+                </>
+              ) : (
+                <>
+                  <HardDrive className="h-3 w-3 text-emerald-600" />
+                  <span>命中本地 L2 缓存</span>
+                </>
+              )}
+            </span>
+          )}
+          {detail && (
+            <>
+              <button
+                type="button"
+                onClick={() => (findOpen ? (setFindOpen(false), setFindQuery('')) : openFindBar())}
+                title="正文内查找"
+                className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  findOpen
+                    ? 'bg-blue-500/12 text-blue-600'
+                    : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                <ShortcutHint keys="⌘F" visible={showShortcutHints} placement="bottom-corner" />
+              </button>
+              <button
+                type="button"
+                onClick={handlePrint}
+                title="打印邮件"
+                className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                <ShortcutHint keys="⌘P" visible={showShortcutHints} placement="bottom-corner" />
+              </button>
+              <button
+                type="button"
+                disabled={exportingPdf}
+                onClick={() => void handleExportPDF()}
+                title="一键导出为 A4 PDF"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900 disabled:opacity-45"
+              >
+                {exportingPdf ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </>
+          )}
+          {detail?.bodyType === 'html' && (
+            <button
+              onClick={() => setViewMode((m) => (m === 'rich' ? 'plain' : 'rich'))}
+              title="切换富文本 / 纯文本视图"
+              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px] text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>{viewMode === 'rich' ? '纯文本' : '富文本'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 邮件头部信息 */}
+      <header className="shrink-0 border-b border-black/[0.05] px-6 py-4">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              {current.importance === 'high' && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-rose-500/12 px-2 py-0.5 text-[10.5px] font-semibold text-rose-600">
+                  ! 重要
+                </span>
+              )}
+              <h2 className="text-[17px] leading-snug font-semibold text-zinc-950">
+                {current.subject}
+              </h2>
+            </div>
+            {(current.lastVerb ||
+              current.flagStatus === 'complete' ||
+              (current.categories && current.categories.length > 0)) && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {current.lastVerb === 'replied' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] text-zinc-500">
+                    <Reply className="h-3 w-3" />
+                    <span>已回复</span>
+                  </span>
+                )}
+                {current.lastVerb === 'replied_all' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] text-zinc-500">
+                    <ReplyAll className="h-3 w-3" />
+                    <span>已回复全部</span>
+                  </span>
+                )}
+                {current.lastVerb === 'forwarded' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] text-zinc-500">
+                    <Forward className="h-3 w-3" />
+                    <span>已转发</span>
+                  </span>
+                )}
+                {!current.localStarred && current.flagStatus === 'complete' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>旗标已完成</span>
+                  </span>
+                )}
+                {(current.categories || []).map((cat) => {
+                  const st = getCategoryChipStyle(cat, categoryColorMap);
+                  return (
+                    <span
+                      key={cat}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${st.bg} ${st.text}`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} />
+                      <span>{cat}</span>
+                      {onUpdateCategories && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onUpdateCategories(
+                              current.id,
+                              (current.categories || []).filter((c) => c !== cat)
+                            )
+                          }
+                          title={`移除标签「${cat}」`}
+                          className="ml-0.5 rounded-full p-0.5 opacity-60 transition hover:bg-black/10 hover:opacity-100"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {account && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-zinc-600">
+              <span className={`h-1.5 w-1.5 rounded-full ${account.colorDot}`} />
+              <span>{account.label}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="mt-3 flex items-start justify-between gap-3 text-[12.5px]">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            {(() => {
+              const senderProf = contactProfiles[(current.senderEmail || '').trim().toLowerCase()];
+              return (
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-blue-500/12 text-[12px] font-semibold text-blue-700 ring-1 ring-black/[0.04]">
+                  {senderProf?.hasPhoto && senderProf.avatarDataUrl ? (
+                    <img
+                      src={senderProf.avatarDataUrl}
+                      alt={current.senderName || current.senderEmail}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    (current.senderName || current.senderEmail || '?').slice(0, 1).toUpperCase()
+                  )}
+                </div>
+              );
+            })()}
+            <div className="min-w-0 flex-1 space-y-1">
+              {/* 发件人：点击胶囊展示同事名片并复制完整邮箱地址 */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <AddressPopoverChip
+                  name={current.senderName}
+                  email={current.senderEmail}
+                  chipKey="sender"
+                  openKey={openAddressKey}
+                  profile={contactProfiles[(current.senderEmail || '').trim().toLowerCase()]}
+                  accountId={current.accountId}
+                  onToggle={setOpenAddressKey}
+                  emphasize
+                  onCopy={handleCopyAddress}
+                  onComposeTo={onComposeTo}
+                />
+                {current.senderEmail &&
+                  current.senderName &&
+                  current.senderName.toLowerCase() !== current.senderEmail.toLowerCase() && (
+                    <span className="truncate text-[12px] tracking-[-0.005em] text-zinc-400 select-text">
+                      {current.senderEmail}
+                    </span>
+                  )}
+              </div>
+
+              {/* 收件人与抄送人：Apple Mail 胶囊列表，点击任意胶囊展示/复制邮箱，超过 5 人支持一键展开与整行复制 */}
+              {(() => {
+                const toList: EmailAddress[] = current.to || [];
+                const ccList: EmailAddress[] = current.cc || [];
+                const maxInline = recipientsExpanded ? 999 : 5;
+                const renderGroup = (label: string, prefix: string, list: EmailAddress[]) => {
+                  if (list.length === 0) return null;
+                  const visible = list.slice(0, maxInline);
+                  const hiddenCount = list.length - visible.length;
+                  const allEmails = list
+                    .map((r) => (r.email || '').trim())
+                    .filter(Boolean)
+                    .join(', ');
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] leading-snug text-zinc-500">
+                      <span className="shrink-0 text-zinc-400">{label}：</span>
+                      {visible.map((r, idx) => (
+                        <AddressPopoverChip
+                          key={`${prefix}-${idx}-${r.email || r.name}`}
+                          name={r.name}
+                          email={r.email}
+                          chipKey={`${prefix}-${idx}`}
+                          openKey={openAddressKey}
+                          profile={contactProfiles[(r.email || '').trim().toLowerCase()]}
+                          accountId={current.accountId}
+                          onToggle={setOpenAddressKey}
+                          onCopy={handleCopyAddress}
+                          onComposeTo={onComposeTo}
+                        />
+                      ))}
+                      {hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setRecipientsExpanded(true)}
+                          className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-blue-500/10 hover:text-blue-700"
+                        >
+                          +{hiddenCount} 人
+                        </button>
+                      )}
+                      {recipientsExpanded && list.length > 5 && (
+                        <button
+                          type="button"
+                          onClick={() => setRecipientsExpanded(false)}
+                          className="rounded-md px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-black/[0.045] hover:text-zinc-700"
+                        >
+                          收起
+                        </button>
+                      )}
+                      {list.length > 1 && allEmails && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyAddress(allEmails, `已复制全部 ${list.length} 个${label}邮箱`)
+                          }
+                          title={`复制全部 ${list.length} 个${label}邮箱`}
+                          className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-zinc-400 transition hover:bg-black/[0.05] hover:text-zinc-700"
+                        >
+                          <Copy className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                };
+                return (
+                  <div className="space-y-0.5">
+                    {renderGroup('收件人', 'to', toList)}
+                    {renderGroup('抄送', 'cc', ccList)}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+          <div className="mt-0.5 shrink-0 text-[11.5px] tabular-nums text-zinc-400">
+            {formatFullDateTime(current.receivedAt)}
+          </div>
+        </div>
+
+        {/* System 2 (DeepSeek) AI 深度摘要与一键意图草稿卡片（Draft-Only，点击胶囊仅填草稿） */}
+        {current.ai?.oneLineAsk && (
+          <div className="mt-3 rounded-2xl border border-indigo-500/15 bg-gradient-to-br from-indigo-50/70 via-white/95 to-blue-50/50 p-3 shadow-[0_1px_4px_rgba(79,70,229,0.06)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                <span className="truncate">{current.ai.oneLineAsk}</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {current.ai.summarizedAt ? (
+                  <span
+                    title={`摘要生成于 ${formatFullDateTime(current.ai.summarizedAt)}${current.ai.summaryModel ? ` · 模型：${current.ai.summaryModel}` : ''}`}
+                    className="text-[10.5px] tabular-nums text-zinc-400"
+                  >
+                    {formatMailTime(current.ai.summarizedAt)} 生成
+                  </span>
+                ) : null}
+                {current.ai.deadline && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-700">
+                    <Clock className="h-3 w-3" />
+                    <span>截止：{current.ai.deadline}</span>
+                  </span>
+                )}
+                {current.ai.intentLabel && (
+                  <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700">
+                    {current.ai.intentLabel}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {current.ai.summaryPoints && current.ai.summaryPoints.length > 0 && (
+              <ul className="mt-2 space-y-1 text-[12px] leading-relaxed text-zinc-700">
+                {current.ai.summaryPoints.map((pt, i) => (
+                  <li key={i} className="flex items-start gap-1.5">
+                    <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-indigo-400" />
+                    <span>{pt}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {current.ai.extractedAction?.label && (
+              <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-white/80 px-2.5 py-1.5 text-[11.5px] text-zinc-700 ring-1 ring-black/[0.04]">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <span className="font-medium text-zinc-900">建议行动：</span>
+                <span>{current.ai.extractedAction.label}</span>
+                {current.ai.extractedAction.detail && (
+                  <span className="text-zinc-500">· {current.ai.extractedAction.detail}</span>
+                )}
+              </div>
+            )}
+
+            {detail && current.ai.intentReplies && current.ai.intentReplies.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-indigo-500/10 pt-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500">
+                  <Wand2 className="h-3 w-3 text-indigo-500" />
+                  一键拟稿：
+                </span>
+                {current.ai.intentReplies.map((r) => (
+                  <button
+                    key={r.id || r.label}
+                    type="button"
+                    onClick={() => onReply(detail, false, r.draftBody)}
+                    title="填入回复草稿窗口（不会自动发送）"
+                    className="inline-flex items-center gap-1 rounded-full border border-indigo-500/20 bg-white/95 px-2.5 py-1 text-[11.5px] font-medium text-indigo-700 shadow-2xs transition hover:border-indigo-500/40 hover:bg-indigo-600 hover:text-white"
+                  >
+                    <span>{r.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 结构化会议邀请卡片（对齐 Exchange MeetingRequest / MeetingResponse） */}
+        {current.meeting && (
+          <div className="mt-3 rounded-2xl border border-blue-500/15 bg-gradient-to-r from-blue-50/75 via-white/90 to-indigo-50/55 p-3 shadow-[0_1px_4px_rgba(37,99,235,0.05)]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                {(() => {
+                  const startMs = current.meeting.startTime || current.receivedAt;
+                  const startDate = new Date(startMs);
+                  const monthLabel = `${startDate.getMonth() + 1}月`;
+                  const dayNum = startDate.getDate();
+                  const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+                  const pad = (n: number) => String(n).padStart(2, '0');
+                  const endDate = current.meeting.endTime ? new Date(current.meeting.endTime) : null;
+                  const timeRange = current.meeting.allDay
+                    ? `${startDate.getFullYear()}年${monthLabel}${dayNum}日（${weekDays[startDate.getDay()]}）全天`
+                    : endDate
+                      ? `${startDate.getMonth() + 1}月${dayNum}日 ${weekDays[startDate.getDay()]} ${pad(startDate.getHours())}:${pad(startDate.getMinutes())} – ${pad(endDate.getHours())}:${pad(endDate.getMinutes())}`
+                      : `${formatFullDateTime(startMs)}（${weekDays[startDate.getDay()]}）`;
+                  const isCancel = current.meeting.messageType === 'cancellation';
+                  return (
+                    <>
+                      <div
+                        className={`flex h-11 w-11 shrink-0 flex-col items-center justify-center overflow-hidden rounded-xl border shadow-2xs ${
+                          isCancel
+                            ? 'border-rose-500/20 bg-white'
+                            : 'border-blue-500/20 bg-white'
+                        }`}
+                      >
+                        <div
+                          className={`w-full py-0.5 text-center text-[9.5px] font-semibold text-white ${
+                            isCancel ? 'bg-rose-500' : 'bg-blue-500'
+                          }`}
+                        >
+                          {monthLabel}
+                        </div>
+                        <div className="flex flex-1 items-center justify-center text-[15px] font-bold tabular-nums text-zinc-900">
+                          {dayNum}
+                        </div>
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900">
+                          <Calendar className={`h-3.5 w-3.5 shrink-0 ${isCancel ? 'text-rose-500' : 'text-blue-600'}`} />
+                          <span>
+                            {isCancel
+                              ? '此会议已取消'
+                              : current.meeting.messageType === 'update'
+                                ? '会议时间/内容已更新'
+                                : current.meeting.messageType === 'response'
+                                  ? '会议邀请回执'
+                                  : '会议邀请'}
+                          </span>
+                          {current.meeting.userResponse && current.meeting.userResponse !== 'none' && (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                current.meeting.userResponse === 'accepted'
+                                  ? 'bg-emerald-500/12 text-emerald-700'
+                                  : current.meeting.userResponse === 'tentative'
+                                    ? 'bg-amber-500/15 text-amber-700'
+                                    : 'bg-rose-500/12 text-rose-700'
+                              }`}
+                            >
+                              {current.meeting.userResponse === 'accepted'
+                                ? '已接受'
+                                : current.meeting.userResponse === 'tentative'
+                                  ? '已暂定'
+                                  : '已谢绝'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[12px] text-zinc-700">{timeRange}</div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-zinc-500">
+                          {current.meeting.location && (
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="truncate max-w-[260px]">{current.meeting.location}</span>
+                            </span>
+                          )}
+                          {(current.meeting.organizerName || current.meeting.organizerEmail) && (
+                            <span>
+                              组织者：{current.meeting.organizerName || current.meeting.organizerEmail}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
+              {onRespondMeeting &&
+                current.meeting.messageType !== 'cancellation' &&
+                current.meeting.messageType !== 'response' && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {(
+                      [
+                        { key: 'accept', state: 'accepted', label: '接受', activeCls: 'bg-emerald-600 text-white border-emerald-600' },
+                        { key: 'tentative', state: 'tentative', label: '暂定', activeCls: 'bg-amber-500 text-white border-amber-500' },
+                        { key: 'decline', state: 'declined', label: '谢绝', activeCls: 'bg-rose-600 text-white border-rose-600' },
+                      ] as const
+                    ).map((btn) => {
+                      const active = current.meeting?.userResponse === btn.state;
+                      const busy = meetingResponding === btn.key;
+                      return (
+                        <button
+                          key={btn.key}
+                          type="button"
+                          disabled={meetingResponding !== null}
+                          onClick={async () => {
+                            setMeetingResponding(btn.key);
+                            try {
+                              await onRespondMeeting(current.id, btn.key);
+                            } finally {
+                              setMeetingResponding(null);
+                            }
+                          }}
+                          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                            active
+                              ? btn.activeCls
+                              : 'border-black/[0.08] bg-white/90 text-zinc-700 hover:bg-zinc-100'
+                          }`}
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : active ? (
+                            <Check className="h-3 w-3" />
+                          ) : null}
+                          <span>{btn.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+            </div>
+          </div>
+        )}
+
+        {/* 同主题会话脉络条（存在 2 封及以上往来邮件时展示） */}
+        {detail?.threadMessages && detail.threadMessages.length > 1 && (
+          <div className="mt-3 rounded-xl border border-black/[0.06] bg-zinc-50/75 px-3 py-2 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setThreadExpanded((v) => !v)}
+              className="flex w-full items-center justify-between text-left font-medium text-zinc-700 hover:text-zinc-950"
+            >
+              <span className="flex items-center gap-1.5">
+                {threadExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                )}
+                <MessageSquare className="h-3.5 w-3.5 text-blue-500" />
+                <span>同主题往来会话（共 {detail.threadMessages.length} 封）</span>
+              </span>
+              <span className="text-[11px] font-normal text-zinc-400">
+                {threadExpanded ? '收起脉络' : '展开查看上下游邮件'}
+              </span>
+            </button>
+            {threadExpanded && (
+              <div className="mt-2 space-y-1 border-t border-black/[0.05] pt-2">
+                {detail.threadMessages.map((tm) => {
+                  const isCurrent = tm.id === detail.id;
+                  return (
+                    <button
+                      key={tm.id}
+                      type="button"
+                      onClick={() => !isCurrent && onSelectThreadMessage(tm)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
+                        isCurrent
+                          ? 'bg-blue-500/10 font-semibold text-blue-800'
+                          : 'text-zinc-600 hover:bg-white hover:text-zinc-900'
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        <span className="mr-1.5 font-medium">{tm.senderName}</span>
+                        <span className="text-zinc-400">
+                          {tm.bodyPreview || tm.subject}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[10.5px] tabular-nums text-zinc-400">
+                        {formatMailTime(tm.receivedAt)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 远程图片隐私拦截提示条 */}
+        {detail?.bodyType === 'html' && viewMode === 'rich' && hasRemoteImages && !allowRemoteImages && (
+          <div className="mt-3 flex items-center justify-between rounded-xl border border-amber-500/20 bg-amber-50/75 px-3 py-1.5 text-[11.5px] text-amber-900">
+            <span className="flex items-center gap-1.5">
+              <ImageIcon className="h-3.5 w-3.5 text-amber-600" />
+              <span>已默认拦截远程图片以防追踪像素泄露阅读状态</span>
+            </span>
+            <button
+              onClick={() => setAllowRemoteImages(true)}
+              className="rounded-lg bg-amber-600/15 px-2.5 py-0.5 font-medium text-amber-900 hover:bg-amber-600/25"
+            >
+              加载此邮件图片
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* L3 附件按需下载条 */}
+      {visibleAttachments.length > 0 && (
+        <div className="shrink-0 border-b border-black/[0.05] bg-zinc-50/60 px-6 py-2.5">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+            <Paperclip className="h-3 w-3" />
+            <span>附件 ({visibleAttachments.length}) · 仅在点击时按需下载</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {visibleAttachments.map((att) => {
+              const busy = downloadingAttachmentId === att.id;
+              return (
+                <div
+                  key={att.id}
+                  className="flex items-center gap-2 rounded-xl border border-black/[0.07] bg-white px-2.5 py-1.5 text-[12px] shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                  <span className="max-w-[180px] truncate font-medium text-zinc-800" title={att.name}>
+                    {att.name}
+                  </span>
+                  <span className="text-[10.5px] tabular-nums text-zinc-400">
+                    {formatBytes(att.sizeBytes)}
+                  </span>
+                  <button
+                    disabled={busy}
+                    onClick={() => onOpenAttachment(att)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-500/20 disabled:opacity-50"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Eye className="h-3 w-3" />
+                    )}
+                    <span>{att.downloaded ? '预览' : '按需打开'}</span>
+                  </button>
+                  {att.downloaded && (
+                    <button
+                      onClick={() => onRevealAttachment(att)}
+                      title="在访达中显示"
+                      className="rounded-lg p-1 text-zinc-400 hover:bg-black/[0.05] hover:text-zinc-800"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* L2 正文渲染区（相对定位以便悬浮正文内查找条，零布局抖动） */}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        {findOpen && detail && (
+          <div className="glass-capsule absolute top-3 right-5 z-20 flex items-center gap-1.5 rounded-xl border border-black/[0.1] px-2.5 py-1.5 shadow-md">
+            <Search className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <input
+              ref={findInputRef}
+              value={findQuery}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              onCompositionStart={() => {
+                findComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                findComposingRef.current = false;
+                setFindQuery(e.currentTarget.value);
+              }}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (findComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+                  return;
+                }
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  stepFind(e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setFindOpen(false);
+                  setFindQuery('');
+                }
+              }}
+              placeholder="在正文中查找…"
+              className="w-[170px] bg-transparent text-[12px] text-zinc-900 focus:outline-none"
+            />
+            <span className="min-w-[44px] text-right text-[11px] tabular-nums text-zinc-400">
+              {activeFindQuery
+                ? totalFindCount > 0
+                  ? `${normalizedFindIndex + 1}/${totalFindCount}`
+                  : '0/0'
+                : ''}
+            </span>
+            <button
+              type="button"
+              disabled={totalFindCount === 0}
+              onClick={() => stepFind(-1)}
+              title="上一处 (Shift+Enter)"
+              className="rounded-md p-1 text-zinc-500 hover:bg-black/[0.06] hover:text-zinc-900 disabled:opacity-35"
+            >
+              <ChevronUp className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={totalFindCount === 0}
+              onClick={() => stepFind(1)}
+              title="下一处 (Enter)"
+              className="rounded-md p-1 text-zinc-500 hover:bg-black/[0.06] hover:text-zinc-900 disabled:opacity-35"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFindOpen(false);
+                setFindQuery('');
+              }}
+              title="关闭查找 (Esc)"
+              className="rounded-md p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-800"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-400">
+            <Loader2 className="h-5 w-5 animate-spin text-blue-500" />
+            <span className="text-[12.5px]">正在向服务器按需拉取邮件正文…</span>
+          </div>
+        ) : error ? (
+          <div className="mx-auto mt-12 max-w-[420px] rounded-2xl border border-rose-500/20 bg-rose-50/70 p-5 text-center">
+            <ShieldAlert className="mx-auto mb-2 h-5 w-5 text-rose-600" />
+            <div className="text-[13px] font-semibold text-rose-900">拉取正文失败</div>
+            <p className="mt-1 text-[12px] text-rose-700">{error}</p>
+            <button
+              onClick={onRetryFetch}
+              className="mt-3 rounded-xl bg-rose-600 px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-rose-700"
+            >
+              重试拉取
+            </button>
+          </div>
+        ) : detail ? (
+          isRichView ? (
+            findIframeBlobUrl ? (
+              <iframe
+                key={findIframeBlobUrl}
+                title={detail.subject}
+                sandbox="allow-popups allow-popups-to-escape-sandbox"
+                src={findIframeBlobUrl}
+                className="h-full w-full border-0 bg-transparent"
+              />
+            ) : (
+              <iframe
+                title={detail.subject}
+                sandbox="allow-popups allow-popups-to-escape-sandbox"
+                srcDoc={iframeSrcDoc}
+                className="h-full w-full border-0 bg-transparent"
+              />
+            )
+          ) : (
+            <div ref={plainBodyRef} className="h-full overflow-y-auto px-6 py-5">
+              <pre
+                style={{
+                  fontFamily: 'var(--aura-reader-font)',
+                  fontSize: 'var(--aura-reader-size)',
+                  lineHeight: 'var(--aura-reader-lh)',
+                }}
+                className="whitespace-pre-wrap text-zinc-800"
+              >
+                {activeFindQuery && plainParts.count > 0
+                  ? (() => {
+                      let matchCursor = -1;
+                      const lowerQ = activeFindQuery.toLowerCase();
+                      return plainParts.parts.map((part, idx) => {
+                        if (part.toLowerCase() === lowerQ) {
+                          matchCursor += 1;
+                          const isCurrent = matchCursor === normalizedFindIndex;
+                          return (
+                            <mark
+                              key={idx}
+                              data-find-idx={matchCursor}
+                              className={
+                                isCurrent
+                                  ? 'rounded bg-amber-500 px-0.5 text-white shadow-xs'
+                                  : 'rounded bg-yellow-200 px-0.5 text-zinc-900'
+                              }
+                            >
+                              {part}
+                            </mark>
+                          );
+                        }
+                        return <React.Fragment key={idx}>{part}</React.Fragment>;
+                      });
+                    })()
+                  : plainTextContent}
+              </pre>
+            </div>
+          )
+        ) : null}
+      </div>
+    </div>
+  );
+};

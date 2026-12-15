@@ -1,0 +1,42 @@
+# 依赖与构建产物
+node_modules/
+dist/
+dist-ssr/
+.mygo/
+build/
+out/
+release/
+*.local
+*.tsbuildinfo
+
+# 安装包、归档与证书密钥（严禁提交）
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+*.p12
+*.pfx
+*.cer
+*.crt
+*.pem
+*.key
+*.mobileprovision
+
+# 本地数据库与运行时临时文件
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.DS_Store
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.env
+.env.*
+!.env.example
+
+# 编辑器与 IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/

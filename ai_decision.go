@@ -1,0 +1,524 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"time"
+)
+
+// buildDecisionQuestions 集中定义 System 1 决策模型的原子判断问题集（遵循 TypeSafe 原则：一个问题只判断一件事，模型做判断，代码做决策）。
+func buildDecisionQuestions() map[string]systemOneQuestion {
+	return map[string]systemOneQuestion{
+		"needs_email_reply": {
+			Type:         "noul",
+			Instructions: "Does a human sender expect the recipient to write an email reply to this message?",
+			Criteria: map[string]string{
+				"true":  "A real person asks a question, requests approval/decision via email reply, or clearly expects a written reply to this email thread.",
+				"false": "Automated system notification, link to approve/verify in an external portal/OA/HR system, FYI broadcast, or no email reply is expected.",
+			},
+		},
+		"needs_external_portal_action": {
+			Type:         "noul",
+			Instructions: "Is this an automated system notification directing the user to click a link or perform an approval/confirmation inside an external system (such as HR attendance, OA workflow, ticket/requirement platform, or security activation portal)?",
+			Criteria: map[string]string{
+				"true":  "System-generated alert asking the user to click a link, verify a device, or approve/confirm a request in an external portal rather than replying by email.",
+				"false": "Human-to-human email conversation, or pure informational broadcast with no external portal action.",
+			},
+		},
+		"is_automated_notice": {
+			Type:         "noul",
+			Instructions: "Is this email generated automatically by a software system, OA/HR platform, security center, CI/CD, billing system, or mass mailer?",
+			Criteria: map[string]string{
+				"true":  "Sent by an automated system, platform notice, bot, workflow engine, or mass newsletter.",
+				"false": "Personally written and sent by a human colleague or external contact.",
+			},
+		},
+		"cc_mentions_me": {
+			Type:         "noul",
+			Instructions: "Looking at `my_name` and `my_role`, if `my_role` is `cc_only`, does the email content explicitly call out or address `my_name` personally asking them to reply or handle something?",
+			Criteria: map[string]string{
+				"true":  "The message body explicitly names or @mentions `my_name` with a direct question or task for them.",
+				"false": "The message is addressed to `to_recipients` or general readers and does not explicitly ask `my_name` to reply.",
+			},
+		},
+		"is_urgent": {
+			Type:         "noul",
+			Instructions: "Does this email indicate high urgency, a tight deadline today/soon, or a blocking issue?",
+			Criteria: map[string]string{
+				"true":  "Explicitly mentions urgent action, tight deadline, production incident, or blocking review.",
+				"false": "Normal work pace with no urgent time pressure.",
+			},
+		},
+		"is_sensitive_hr": {
+			Type:         "noul",
+			Instructions: "Does this email involve confidential HR topics such as salary, bonus, offer letter, interview feedback, or personnel changes?",
+			Criteria: map[string]string{
+				"true":  "Discusses compensation, payroll, hiring offer, interview evaluation, performance review, or HR disciplinary matters.",
+				"false": "Regular business, engineering, product, attendance notice, or operational communication.",
+			},
+		},
+		"intent_kind": {
+			Type:         "choice",
+			Instructions: "Which category best describes the primary purpose of this email?",
+			Criteria: map[string]string{
+				"decision":      "A human colleague asks the recipient to approve, sign off, or make a key decision via email",
+				"reply_needed":  "A human colleague asks a question or requests feedback, status update, or collaboration reply via email",
+				"meeting":       "Schedules, updates, or requests confirmation for a meeting",
+				"portal_action": "Automated system notice asking the user to click a link or approve/confirm in an external system (HR/OA/ticket/security)",
+				"fyi":           "Shares information, progress update, or CC thread where no direct email reply is required",
+				"system_notice": "Automated informational notification, report, bill, or broadcast with no action required",
+			},
+		},
+	}
+}
+
+// buildSentFollowUpQuestions 判断用户自己发出的邮件是否真的在期待对方回复（区分周报/日报/汇报与真正需要跟进的沟通）。
+func buildSentFollowUpQuestions() map[string]systemOneQuestion {
+	return map[string]systemOneQuestion{
+		"expects_recipient_reply": {
+			Type:         "noul",
+			Instructions: "Does the sender of this outgoing email clearly expect a reply, confirmation, approval, or follow-up response from the recipient?",
+			Criteria: map[string]string{
+				"true":  "Explicitly asks a question, requests approval/review/resources, proposes a schedule needing confirmation, or awaits a specific answer.",
+				"false": "One-way status report (such as weekly/daily/monthly report), work summary, meeting minutes, FYI sharing, or courtesy acknowledgment that does not require a reply.",
+			},
+		},
+	}
+}
+
+func detectRecipientRole(accountEmail, accountName string, msg MessageSummary) string {
+	meEmail := strings.ToLower(strings.TrimSpace(accountEmail))
+	meName := strings.TrimSpace(accountName)
+	matchesMe := func(r EmailAddress) bool {
+		if meEmail != "" && strings.EqualFold(strings.TrimSpace(r.Email), meEmail) {
+			return true
+		}
+		if meName != "" && strings.TrimSpace(r.Name) != "" && strings.EqualFold(strings.TrimSpace(r.Name), meName) {
+			return true
+		}
+		return false
+	}
+	if meEmail != "" && strings.EqualFold(strings.TrimSpace(msg.SenderEmail), meEmail) {
+		return "sent_by_me"
+	}
+	for _, r := range msg.To {
+		if matchesMe(r) {
+			return "direct_to"
+		}
+	}
+	for _, r := range msg.Cc {
+		if matchesMe(r) {
+			return "cc_only"
+		}
+	}
+	// 若 To 有明确非本人的收件人且 Cc 也有记录，保守视作 cc_only，避免把抄送给群组/别名的邮件误判为直发
+	if len(msg.To) > 0 && len(msg.Cc) > 0 {
+		return "cc_only"
+	}
+	return "direct_to"
+}
+
+// isLikelySystemSenderEmail 扩展识别企业常见系统发件号（考勤/OA/安全中心/测试平台/告警/noreply）。
+func isLikelySystemSenderEmail(senderName, senderEmail string) bool {
+	if isLikelySystemNoReplyEmail(senderEmail) {
+		return true
+	}
+	lowerEmail := strings.ToLower(strings.TrimSpace(senderEmail))
+	local := strings.SplitN(lowerEmail, "@", 2)[0]
+	for _, kw := range []string{"security", "ehr", "oa_", "hr_notice", "testcenter", "jira", "gitlab", "jenkins", "monitor", "zabbix", "grafana", "system", "admin", "notice", "notify", "workflow", "approve"} {
+		if local == kw || strings.Contains(local, kw) {
+			return true
+		}
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(senderName))
+	for _, kw := range []string{"系统", "安全中心", "考勤", "ehr", "通知", "提醒", "机器人", "bot", "workflow"} {
+		if strings.Contains(lowerName, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// evaluateDecisionTruthTable 将 System 1 的校准概率与确定性事实组合为清晰的分类、意图标签与优先级。
+func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]systemOneAnswer, modelName string) MessageAIMeta {
+	noulProb := func(key string) float64 {
+		if a, ok := ans[key]; ok && a.Noul != nil {
+			return *a.Noul
+		}
+		return 0.5
+	}
+	pReply := noulProb("needs_email_reply")
+	pPortal := noulProb("needs_external_portal_action")
+	pAuto := noulProb("is_automated_notice")
+	pCCMention := noulProb("cc_mentions_me")
+	pUrgent := noulProb("is_urgent")
+	pHR := noulProb("is_sensitive_hr")
+
+	intentChoice := ""
+	intentConf := 0.0
+	if a, ok := ans["intent_kind"]; ok {
+		intentChoice = strings.TrimSpace(a.Choice)
+		intentConf = a.Confidence
+	}
+
+	meta := MessageAIMeta{
+		MessageID:     msg.ID,
+		SensitiveHR:   pHR >= 0.75,
+		DecisionModel: modelName,
+		DecidedAt:     time.Now().UnixMilli(),
+	}
+
+	// 1. 自己发出的邮件
+	if role == "sent_by_me" {
+		meta.Category = "fyi_sent"
+		meta.IntentLabel = "已发出"
+		meta.Priority = "low"
+		meta.Confidence = 90
+		meta.Reason = "由你发出的邮件"
+		return meta
+	}
+
+	// 2. 系统通知 / 外部系统待办（小程序管理员确认、考勤/OA 审批、权限确认等）
+	isSysSender := isLikelySystemSenderEmail(msg.SenderName, msg.SenderEmail)
+	if isSysSender || pAuto >= 0.65 || intentChoice == "portal_action" || intentChoice == "system_notice" {
+		if pPortal >= 0.60 || intentChoice == "portal_action" {
+			meta.IntentLabel = "系统待办"
+			meta.Priority = "low"
+			meta.Confidence = int(math.Round(math.Max(pPortal, intentConf) * 100))
+			if role == "cc_only" {
+				// 仅抄送给我的系统待办不打扰主行动区
+				meta.Category = "system"
+				meta.Reason = "你在抄送列表的系统待办提醒，知悉即可"
+			} else {
+				// 直发给我的外部系统待办进入「待你行动」（排在真人邮件之后，未归档前持续保留）
+				meta.Category = "action"
+				meta.Reason = "直发给你的系统待办，需在外部平台确认或审批（处理后归档即可销项）"
+			}
+		} else {
+			meta.Category = "system"
+			meta.IntentLabel = "系统通知"
+			meta.Priority = "low"
+			meta.Confidence = int(math.Round(math.Max(pAuto, intentConf) * 100))
+			meta.Reason = "决策模型识别为系统自动通知或周期播报"
+		}
+		return meta
+	}
+
+	// 3. 仅抄送（Cc）：除非正文明确点名要求我本人回复，否则一律归为「仅抄送」（知悉即可）
+	if role == "cc_only" && pCCMention < 0.75 {
+		meta.Category = "cc"
+		meta.IntentLabel = "仅抄送"
+		meta.Priority = "low"
+		meta.Confidence = int(math.Round(math.Max(1-pCCMention, 0.80) * 100))
+		meta.Reason = "你在抄送列表且正文未直接点名你回复，知悉即可"
+		return meta
+	}
+
+	// 4. 真人直发给我（或抄送但明确点名我），且明确需要我回复邮件 / 拍板 / 确认会议
+	if (pReply >= 0.65 || intentChoice == "decision" || intentChoice == "reply_needed" || (msg.Meeting != nil && msg.Meeting.MessageType == "request" && msg.Meeting.UserResponse == "none")) &&
+		msg.LastVerb == "" {
+		meta.Category = "action"
+		switch {
+		case msg.Meeting != nil && msg.Meeting.MessageType == "request":
+			meta.IntentLabel = "会议确认"
+		case intentChoice == "decision":
+			meta.IntentLabel = "需拍板"
+		default:
+			meta.IntentLabel = "待答复"
+		}
+		if pUrgent >= 0.68 || msg.Importance == "high" {
+			meta.Priority = "high"
+		} else {
+			meta.Priority = "medium"
+		}
+		meta.Confidence = int(math.Round(math.Max(pReply, intentConf) * 100))
+		if meta.Priority == "high" {
+			meta.Reason = fmt.Sprintf("真人发件需你%s（紧急度 %.0f%%）", meta.IntentLabel, pUrgent*100)
+		} else {
+			meta.Reason = fmt.Sprintf("真人发件需你%s（回复概率 %.0f%%）", meta.IntentLabel, pReply*100)
+		}
+		return meta
+	}
+
+	// 5. 其余一般知悉类邮件（或你已回复的邮件）
+	meta.Category = "cc"
+	if msg.LastVerb != "" {
+		meta.IntentLabel = "已处理"
+		meta.Reason = "你已回复或转发该邮件"
+	} else {
+		meta.IntentLabel = "仅知悉"
+		meta.Reason = "信息同步类邮件，无需回复"
+	}
+	meta.Priority = "low"
+	meta.Confidence = int(math.Round(math.Max(1-pReply, intentConf) * 100))
+	return meta
+}
+
+// evaluateSentExpectsReply 使用 System 1 判断一封已发邮件是否真的在等待对方回复（周报/汇报返回 false）。
+func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailStore, cfg AIConfig, msg MessageSummary) bool {
+	if existing, ok, err := store.GetMessageAIMeta(msg.ID); err == nil && ok && existing.DecidedAt > 0 {
+		if existing.Category == "waiting" {
+			return true
+		}
+		if existing.Category == "fyi_sent" {
+			return false
+		}
+	}
+	// 快速本地兜底：常见周报/日报/月报/纪要标题直接排除（即使 AI 关闭或超时也能防误报）
+	lowerSubj := strings.ToLower(strings.TrimSpace(msg.Subject))
+	for _, kw := range []string{"周报", "日报", "月报", "季报", "年报", "weekly report", "daily report", "会议纪要", "工作总结", "工作汇报"} {
+		if strings.Contains(lowerSubj, kw) {
+			_ = store.UpsertMessageAIMeta(MessageAIMeta{
+				MessageID:     msg.ID,
+				Category:      "fyi_sent",
+				IntentLabel:   "周期汇报",
+				Priority:      "low",
+				Confidence:    95,
+				Reason:        "汇报/纪要类邮件，通常无需对方回复",
+				DecisionModel: "rule",
+				DecidedAt:     time.Now().UnixMilli(),
+			})
+			return false
+		}
+	}
+	if !cfg.Enabled {
+		return true
+	}
+
+	snippet := strings.TrimSpace(msg.BodyPreview)
+	if _, _, bodyText, ok, bErr := store.GetCachedBody(msg.ID); bErr == nil && ok && strings.TrimSpace(bodyText) != "" {
+		snippet = strings.TrimSpace(bodyText)
+	}
+	if len([]rune(snippet)) > 1000 {
+		snippet = string([]rune(snippet)[:1000])
+	}
+	toNames := make([]string, 0, len(msg.To))
+	for _, r := range msg.To {
+		if n := strings.TrimSpace(r.Name); n != "" {
+			toNames = append(toNames, n)
+		} else if e := strings.TrimSpace(r.Email); e != "" {
+			toNames = append(toNames, e)
+		}
+	}
+	state := map[string]any{
+		"subject":         msg.Subject,
+		"to_recipients":   toNames,
+		"content_snippet": snippet,
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	resp, _, callErr := s.callSystemOne(qCtx, cfg, state, buildSentFollowUpQuestions())
+	cancel()
+	if callErr != nil {
+		return false
+	}
+	prob := 0.5
+	if a, ok := resp.Answers["expects_recipient_reply"]; ok && a.Noul != nil {
+		prob = *a.Noul
+	}
+	modelUsed := resp.Model
+	if modelUsed == "" {
+		modelUsed = cfg.DecisionModel
+	}
+	expects := prob >= 0.70
+	cat := "fyi_sent"
+	label := "无需回复"
+	reason := fmt.Sprintf("单向汇报/同步邮件（期待回复概率 %.0f%%）", prob*100)
+	if expects {
+		cat = "waiting"
+		label = "等回复"
+		reason = fmt.Sprintf("明确期待对方回复（概率 %.0f%%）", prob*100)
+	}
+	_ = store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID:     msg.ID,
+		Category:      cat,
+		IntentLabel:   label,
+		Priority:      "medium",
+		Confidence:    int(math.Round(math.Max(prob, 1-prob) * 100)),
+		Reason:        reason,
+		DecisionModel: modelUsed,
+		DecidedAt:     time.Now().UnixMilli(),
+	})
+	return expects
+}
+
+func (s *MailService) attachAIMetaToSummaries(store *MailStore, msgs []MessageSummary) []MessageSummary {
+	if len(msgs) == 0 || store == nil {
+		return msgs
+	}
+	ids := make([]string, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	metaMap, err := store.GetMessageAIMetaMap(ids)
+	if err != nil || len(metaMap) == 0 {
+		return msgs
+	}
+	for i := range msgs {
+		if meta, ok := metaMap[msgs[i].ID]; ok {
+			cp := meta
+			msgs[i].AI = &cp
+		}
+	}
+	return msgs
+}
+
+// AnalyzeMessagesSystemOne 对指定邮件列表批量执行 System 1 毫秒级分类分流并持久化。
+func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID string, messageIDs []string, force bool) (map[string]MessageAIMeta, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := s.GetAIConfig()
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return map[string]MessageAIMeta{}, nil
+	}
+
+	// 未显式指定 messageIDs 时，与今日聚焦保持一致拉取最近 80 封收件箱邮件，避免只跑前 25 封导致剩余未分流数永远卡住
+	var targets []MessageSummary
+	if len(messageIDs) == 0 {
+		list, lErr := store.ListMessages(MessageListQuery{
+			AccountID: accountID,
+			View:      "inbox",
+			Limit:     80,
+		})
+		if lErr != nil {
+			return nil, lErr
+		}
+		targets = list
+	} else {
+		for _, id := range messageIDs {
+			if m, gErr := store.GetMessageSummary(id); gErr == nil {
+				targets = append(targets, m)
+			}
+			if len(targets) >= 80 {
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return map[string]MessageAIMeta{}, nil
+	}
+
+	ids := make([]string, len(targets))
+	for i, m := range targets {
+		ids[i] = m.ID
+	}
+	existingMap, _ := store.GetMessageAIMetaMap(ids)
+
+	accountMap := make(map[string]Account)
+	if accs, aErr := store.ListAccounts(); aErr == nil {
+		for _, a := range accs {
+			accountMap[a.ID] = a
+		}
+	}
+
+	questions := buildDecisionQuestions()
+	results := make(map[string]MessageAIMeta)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	// System 1 单次耗时约 40ms，并发度 6 可在 1 秒内完成 80 封收件箱全量分流
+	sem := make(chan struct{}, 6)
+
+	for _, msg := range targets {
+		if !force {
+			if ex, ok := existingMap[msg.ID]; ok && ex.DecidedAt > 0 {
+				mu.Lock()
+				results[msg.ID] = ex
+				mu.Unlock()
+				continue
+			}
+		}
+
+		wg.Add(1)
+		go func(m MessageSummary) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			snippet := strings.TrimSpace(m.BodyPreview)
+			if _, _, bodyText, ok, bErr := store.GetCachedBody(m.ID); bErr == nil && ok && strings.TrimSpace(bodyText) != "" {
+				snippet = strings.TrimSpace(bodyText)
+			}
+			if len([]rune(snippet)) > 1200 {
+				snippet = string([]rune(snippet)[:1200])
+			}
+
+			acc := accountMap[m.AccountID]
+			role := detectRecipientRole(acc.Email, acc.DisplayName, m)
+			toNames := make([]string, 0, len(m.To))
+			for _, r := range m.To {
+				if n := strings.TrimSpace(r.Name); n != "" {
+					toNames = append(toNames, n)
+				} else if e := strings.TrimSpace(r.Email); e != "" {
+					toNames = append(toNames, e)
+				}
+			}
+			state := map[string]any{
+				"my_name":         acc.DisplayName,
+				"my_email":        acc.Email,
+				"my_role":         role,
+				"to_recipients":   toNames,
+				"sender":          fmt.Sprintf("%s <%s>", m.SenderName, m.SenderEmail),
+				"subject":         m.Subject,
+				"content_snippet": snippet,
+				"importance":      m.Importance,
+				"is_meeting":      m.Meeting != nil,
+				"already_replied": m.LastVerb != "",
+			}
+
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			resp, _, callErr := s.callSystemOne(qCtx, cfg, state, questions)
+			cancel()
+			if callErr != nil {
+				return
+			}
+			modelUsed := resp.Model
+			if modelUsed == "" {
+				modelUsed = cfg.DecisionModel
+			}
+			meta := evaluateDecisionTruthTable(m, role, resp.Answers, modelUsed)
+			// 手动/强制分流不得把已发出邮件的「等回复（waiting）」跟进记录降级为 fyi_sent，
+			// 否则会破坏「等 TA 回复」跟进雷达。
+			if role == "sent_by_me" && meta.Category == "fyi_sent" {
+				if ex, ok := existingMap[m.ID]; ok && ex.Category == "waiting" {
+					meta.Category = ex.Category
+					meta.IntentLabel = ex.IntentLabel
+					meta.Priority = ex.Priority
+					meta.Confidence = ex.Confidence
+					meta.Reason = ex.Reason
+				}
+			}
+			_ = store.UpsertMessageAIMeta(meta)
+			mu.Lock()
+			results[m.ID] = meta
+			mu.Unlock()
+		}(msg)
+	}
+	wg.Wait()
+	return results, nil
+}
+
+// triggerAutoDecisionAsync 在同步新邮件完成后后台静默执行 System 1 毫秒级分流，绝不阻塞同步响应。
+func (s *MailService) triggerAutoDecisionAsync(accountID string) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	cfg := store.GetAIConfig()
+	if !cfg.Enabled || !cfg.AutoAnalyzeOnSync {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if res, err := s.AnalyzeMessagesSystemOne(ctx, accountID, nil, false); err == nil && len(res) > 0 {
+			_ = MailUpdated.Broadcast("ai-decision")
+		}
+	}()
+}

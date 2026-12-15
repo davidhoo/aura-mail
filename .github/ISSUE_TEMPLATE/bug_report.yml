@@ -1,0 +1,59 @@
+name: 🐛 问题反馈（Bug Report）
+description: 反馈程序崩溃、邮件同步异常、界面错位或功能 Bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请尽量提供复现步骤与环境信息，**注意先脱敏隐藏真实邮箱、内网域名、Token 或敏感邮件正文**。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述你遇到了什么问题，以及预期行为是什么。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现 ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Aura Mail 版本
+      placeholder: 例如：v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: macos
+    attributes:
+      label: 运行环境
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / amd64)
+        - 本地源码开发运行
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: 涉及协议 / 模块
+      options:
+        - Microsoft Graph (M365 / Outlook)
+        - Exchange EWS
+        - Exchange ActiveSync (EAS)
+        - 双通道容灾 / 实时推送
+        - AI 双层推理 / 今日聚焦
+        - 界面 / 快捷键 / 撰写与阅读器
+        - 其他
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图（可选）
+      description: 请务必移除个人邮箱、内网主机名与任何凭据信息。

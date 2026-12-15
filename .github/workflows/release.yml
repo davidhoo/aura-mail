@@ -1,0 +1,144 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 Git Tag（例如 v0.1.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: 构建并发布 macOS Release
+    runs-on: macos-15
+    env:
+      KEYCHAIN_PATH: ${{ runner.temp }}/aura-mail-build.keychain-db
+      CERT_PATH: ${{ runner.temp }}/aura-mail-cert.p12
+    steps:
+      - name: 确定发布 Tag 与版本号
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出完整历史
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 运行质量校验（go vet / go test / pnpm build）
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          pnpm build
+
+      - name: 初始化 macOS 代码签名环境
+        id: sign
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CERT_PASSWORD:-}" && -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+            echo "==> 检测到仓库固定签名证书 Secrets，导入临时 Keychain..."
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" \
+              -P "$MACOS_CERT_PASSWORD" \
+              -A -t cert -f pkcs12 \
+              -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security default-keychain -s "$KEYCHAIN_PATH"
+
+            echo "identity=${MACOS_SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
+            echo "mode=fixed-cert" >> "$GITHUB_OUTPUT"
+          else
+            echo "==> 未配置签名证书 Secrets，回退为 Ad-Hoc 签名 (-)"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 构建并打包 Apple Silicon (arm64) 与 Intel (amd64)
+        shell: bash
+        run: |
+          chmod +x scripts/package-macos.sh scripts/generate-release-notes.sh
+          ./scripts/package-macos.sh arm64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
+          ./scripts/package-macos.sh amd64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
+
+      - name: 生成 SHA256 校验清单
+        shell: bash
+        run: |
+          (cd release && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: 生成中文更新日志
+        shell: bash
+        run: |
+          ./scripts/generate-release-notes.sh "${{ steps.meta.outputs.tag }}" "${{ steps.sign.outputs.mode }}" > release/RELEASE_NOTES.md
+          cat release/RELEASE_NOTES.md
+
+      - name: 发布 GitHub Release 并上传产物
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Aura Mail ${TAG}" \
+              --notes-file release/RELEASE_NOTES.md
+            gh release upload "$TAG" release/*.dmg release/*.zip release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              release/*.dmg release/*.zip release/SHA256SUMS.txt \
+              --title "Aura Mail ${TAG}" \
+              --notes-file release/RELEASE_NOTES.md
+          fi
+
+      - name: 清理临时 Keychain 与证书文件
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$CERT_PATH"

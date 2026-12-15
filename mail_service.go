@@ -1,0 +1,3865 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo"
+)
+
+const (
+	maxSingleAttachmentBytes = 20 << 20 // 20 MB
+	maxTotalAttachmentBytes  = 25 << 20 // 25 MB
+	maxInlineImageBytes      = 3 << 20  // 3 MB 邮件收件阅读内嵌图片自动加载上限
+	maxPastedImageBytes      = 10 << 20 // 10 MB 粘贴或插入撰写截图上限
+)
+
+// SyncProgress 向前端广播同步进度事件。
+var SyncProgress = mygo.NewEvent[SyncProgressEvent]("mail:sync-progress")
+
+// MailUpdated 在后台静默轮询发现新邮件时通知前端无感刷新。
+var MailUpdated = mygo.NewEvent[string]("mail:updated")
+
+// MailService 是暴露给前端的统一邮件核心引擎（四层按需缓存 + 钥匙串凭据隔离 + 软删除保护）。
+type MailService struct {
+	mu              sync.Mutex
+	store           *MailStore
+	creds           *CredentialStore
+	graphClient     *GraphClient
+	ewsClient       *EWSClient
+	easClient       *EASClient
+	aiHTTPClient    *http.Client
+	aiGuardMu       sync.Mutex
+	aiGuardedClient *http.Client
+	transportMu     sync.RWMutex
+	transportState  map[string]*ewsFallbackState
+	pushMu          sync.RWMutex
+	pushWorkers     map[string]*pushWorkerHandle
+	bgStopCh        chan struct{}
+	bgStarted       bool
+	desktopReady    atomic.Bool
+}
+
+func newMailService() *MailService {
+	return &MailService{
+		creds:       newKeychainCredentialStore(),
+		graphClient: newGraphClient(defaultExchangeHTTPClient()),
+		ewsClient:   newEWSClient(nil),
+		easClient:   newEASClient(defaultExchangeHTTPClient()),
+	}
+}
+
+// EnableDesktopIntegration 在桌面主循环就绪后启用 macOS Dock 未读红点与系统通知联动。
+func (s *MailService) EnableDesktopIntegration() {
+	s.desktopReady.Store(true)
+	s.RefreshDockBadge()
+}
+
+func formatDockBadgeLabel(unread int) string {
+	if unread <= 0 {
+		return ""
+	}
+	if unread > 999 {
+		return "999+"
+	}
+	return strconv.Itoa(unread)
+}
+
+// RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点。
+func (s *MailService) RefreshDockBadge() {
+	if !s.desktopReady.Load() {
+		return
+	}
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	label := formatDockBadgeLabel(store.GetInboxUnreadCount())
+	mygo.App.Dock.SetBadge(label)
+}
+
+// notifyNewMessages 统一发出新邮件系统通知并触发 Dock 红点更新与轻跳提示。
+func (s *MailService) notifyNewMessages(newlyArrived []MessageSummary, isPush bool) {
+	s.RefreshDockBadge()
+	if len(newlyArrived) == 0 || !s.desktopReady.Load() {
+		return
+	}
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	if !store.GetSyncSettings().EnableNotifications {
+		return
+	}
+	var title, body string
+	if len(newlyArrived) == 1 {
+		title = strings.TrimSpace(newlyArrived[0].SenderName)
+		if title == "" {
+			title = newlyArrived[0].SenderEmail
+		}
+		body = newlyArrived[0].Subject
+	} else {
+		title = fmt.Sprintf("收到 %d 封新邮件", len(newlyArrived))
+		body = fmt.Sprintf("%s：%s", newlyArrived[0].SenderName, newlyArrived[0].Subject)
+	}
+	subtitle := "Aura Mail"
+	if isPush {
+		subtitle = "Aura Mail · 实时推送"
+	}
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:       "mail-new-" + newlyArrived[0].ID,
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+		Group:    "aura-mail-inbox",
+	})
+	_ = n.Show()
+	// 新邮件到达时轻跳一次 Dock 图标提醒（非强制持续跳动）
+	mygo.App.Dock.Bounce(false)
+}
+
+func (s *MailService) getEASClient() *EASClient {
+	if s.easClient == nil {
+		s.easClient = newEASClient(defaultExchangeHTTPClient())
+	}
+	return s.easClient
+}
+
+func (s *MailService) makeEASPolicyUpdater(accountID string, secret AccountSecret) func(string) {
+	return func(newPolicyKey string) {
+		if strings.TrimSpace(newPolicyKey) == "" || newPolicyKey == secret.PolicyKey {
+			return
+		}
+		secret.PolicyKey = newPolicyKey
+		_ = s.creds.SaveAccountSecret(accountID, secret)
+	}
+}
+
+func (s *MailService) ensureStore() (*MailStore, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.store != nil {
+		return s.store, nil
+	}
+	dir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		return nil, fmt.Errorf("获取应用数据目录失败：%w", err)
+	}
+	store, err := openMailStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	s.mergeDuplicateEASAccountsOnce(store)
+	s.store = store
+	return s.store, nil
+}
+
+func (s *MailService) Close() error {
+	s.mu.Lock()
+	if s.bgStopCh != nil {
+		close(s.bgStopCh)
+		s.bgStopCh = nil
+		s.bgStarted = false
+	}
+	store := s.store
+	s.store = nil
+	s.mu.Unlock()
+	s.stopAllPushWorkers()
+	if store == nil {
+		return nil
+	}
+	return store.Close()
+}
+
+// StartBackgroundSync 启动轻量后台定时增量同步（受 SyncSettings.AutoSyncMinutes 控制）。
+func (s *MailService) StartBackgroundSync() {
+	s.mu.Lock()
+	if s.bgStarted {
+		s.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	s.bgStopCh = stopCh
+	s.bgStarted = true
+	s.mu.Unlock()
+
+	// 为使用 EAS 通道的活跃账号启动秒级实时新邮件推送（Ping 长连接）
+	go s.startEASPushSupervisor(stopCh)
+
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		lastRun := time.Now()
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case now := <-ticker.C:
+				store, err := s.ensureStore()
+				if err != nil {
+					continue
+				}
+				settings := store.GetSyncSettings()
+				if settings.AutoSyncMinutes <= 0 {
+					continue
+				}
+				if now.Sub(lastRun) < time.Duration(settings.AutoSyncMinutes)*time.Minute {
+					continue
+				}
+				lastRun = now
+				s.runBackgroundPollOnce(settings)
+			}
+		}
+	}()
+}
+
+func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	accounts, err := store.ListAccounts()
+	if err != nil || len(accounts) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var newlyArrived []MessageSummary
+	for _, acc := range accounts {
+		if acc.Paused {
+			continue
+		}
+		folders, fErr := store.ListFolders(acc.ID)
+		if fErr != nil || len(folders) == 0 {
+			continue
+		}
+		var inbox Folder
+		for _, f := range folders {
+			if f.FolderType == "inbox" {
+				inbox = f
+				break
+			}
+		}
+		if inbox.ID == "" {
+			continue
+		}
+		knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+		secret, sErr := s.resolveValidSecret(ctx, acc)
+		if sErr != nil {
+			continue
+		}
+		page, viaEAS, pErr := s.fetchFolderPageDual(ctx, acc, secret, inbox, "", 25)
+		if pErr != nil || len(page.Messages) == 0 {
+			continue
+		}
+		accNewCount := 0
+		for _, m := range page.Messages {
+			checkID := m.RemoteID
+			if viaEAS && m.EASRemoteID != "" {
+				checkID = m.EASRemoteID
+			}
+			if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
+				newlyArrived = append(newlyArrived, m)
+				accNewCount++
+			}
+		}
+		if hasEASFallback(acc) {
+			_ = store.UpsertMessageSummariesDual(page.Messages, viaEAS)
+		} else {
+			_ = store.UpsertMessageSummaries(page.Messages)
+		}
+		if acc.Provider == ProviderExchangeEAS || viaEAS {
+			store.RecalculateFolderUnreadCount(inbox.ID)
+		} else if accNewCount > 0 {
+			store.AdjustFolderUnreadDelta(inbox.ID, accNewCount)
+		}
+		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+	}
+
+	if len(newlyArrived) > 0 {
+		_ = MailUpdated.Broadcast("background-sync")
+		s.notifyNewMessages(newlyArrived, false)
+		// 后台轮询取得新邮件后同样触发 AI 自动分流（受 AutoAnalyzeOnSync 开关控制）
+		seenAcc := make(map[string]struct{}, len(newlyArrived))
+		for _, m := range newlyArrived {
+			if _, ok := seenAcc[m.AccountID]; ok {
+				continue
+			}
+			seenAcc[m.AccountID] = struct{}{}
+			s.triggerAutoDecisionAsync(m.AccountID)
+		}
+	} else {
+		s.RefreshDockBadge()
+	}
+}
+
+// GetSyncSettings 返回当前的后台自动轮询与新邮件系统通知配置。
+func (s *MailService) GetSyncSettings() (SyncSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SyncSettings{}, err
+	}
+	return store.GetSyncSettings(), nil
+}
+
+// UpdateSyncSettings 更新后台自动轮询间隔与新邮件通知开关。
+func (s *MailService) UpdateSyncSettings(settings SyncSettings) (SyncSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SyncSettings{}, err
+	}
+	return store.SaveSyncSettings(settings)
+}
+
+// SuggestContacts 合并本地往来联系人与公司 Exchange/Graph 通讯录，提供收件人自动补全。
+func (s *MailService) SuggestContacts(ctx context.Context, accountID, query string) ([]ContactSuggestion, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	localList, err := store.SearchLocalContacts(accountID, query, 10)
+	if err != nil {
+		localList = []ContactSuggestion{}
+	}
+
+	seen := make(map[string]struct{}, len(localList))
+	result := make([]ContactSuggestion, 0, 16)
+	for _, c := range localList {
+		seen[strings.ToLower(c.Email)] = struct{}{}
+		result = append(result, c)
+	}
+
+	// 输入至少 2 个字符时尝试查询服务器公司通讯录（带短超时，绝不阻塞输入体验）
+	q := strings.TrimSpace(query)
+	if len([]rune(q)) >= 2 && accountID != "" && accountID != "all" {
+		if acc, aErr := store.GetAccount(accountID); aErr == nil && !acc.Paused {
+			if secret, sErr := s.resolveValidSecret(ctx, acc); sErr == nil {
+				dirCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				var remoteList []ContactSuggestion
+				switch acc.Provider {
+				case ProviderExchangeEWS:
+					_, _ = s.runEWSDual(dirCtx, acc,
+						func(c context.Context) error {
+							var rErr error
+							remoteList, rErr = s.ewsClient.ResolveNames(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, q)
+							return rErr
+						},
+						func(c context.Context) error {
+							easSecret := s.ensureEASSecretReady(acc, secret)
+							var rErr error
+							remoteList, rErr = s.getEASClient().SearchGAL(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, q, s.makeEASPolicyUpdater(acc.ID, easSecret))
+							return rErr
+						},
+					)
+				case ProviderExchangeGraph:
+					remoteList, _ = s.graphClient.SearchPeople(dirCtx, acc.Endpoint, secret.AccessToken, q)
+				case ProviderExchangeEAS:
+					remoteList, _ = s.getEASClient().SearchGAL(dirCtx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, q, s.makeEASPolicyUpdater(acc.ID, secret))
+				}
+				for _, c := range remoteList {
+					key := strings.ToLower(c.Email)
+					if _, exists := seen[key]; !exists {
+						seen[key] = struct{}{}
+						result = append(result, c)
+					}
+				}
+			}
+		}
+	}
+	if len(result) > 12 {
+		result = result[:12]
+	}
+	return result, nil
+}
+
+// isLikelySystemNoReplyEmail 判断是否属于自动通知/无名片系统号，避免无谓消耗公司 GAL 查询。
+func isLikelySystemNoReplyEmail(email string) bool {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	local := strings.SplitN(lower, "@", 2)[0]
+	for _, kw := range []string{"noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster", "bounce", "notification", "alert", "robot"} {
+		if strings.Contains(local, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveContactProfiles 批量解析同事真实头像与组织名片（优先读本地 SQLite 缓存，未命中则按双通道按需懒拉取并写回正/负缓存）。
+func (s *MailService) ResolveContactProfiles(ctx context.Context, accountID string, emails []string) (map[string]ContactProfile, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return map[string]ContactProfile{}, err
+	}
+	if len(emails) == 0 {
+		return map[string]ContactProfile{}, nil
+	}
+
+	normalized := make([]string, 0, len(emails))
+	seen := make(map[string]struct{}, len(emails))
+	for _, raw := range emails {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" || !strings.Contains(e, "@") {
+			continue
+		}
+		if _, ok := seen[e]; ok {
+			continue
+		}
+		seen[e] = struct{}{}
+		normalized = append(normalized, e)
+		if len(normalized) >= 40 {
+			break
+		}
+	}
+	if len(normalized) == 0 {
+		return map[string]ContactProfile{}, nil
+	}
+
+	cached, err := store.GetContactProfiles(normalized)
+	if err != nil {
+		cached = make(map[string]ContactProfile)
+	}
+
+	const (
+		positiveCacheTTL = 14 * 24 * time.Hour
+		negativeCacheTTL = 3 * 24 * time.Hour
+		maxRemotePerCall = 8
+	)
+	nowMs := time.Now().UnixMilli()
+
+	var toFetch []string
+	for _, e := range normalized {
+		if p, ok := cached[e]; ok {
+			ttl := negativeCacheTTL
+			if p.HasPhoto || p.Title != "" || p.Department != "" || p.Company != "" {
+				ttl = positiveCacheTTL
+			}
+			if nowMs-p.UpdatedAt < ttl.Milliseconds() {
+				continue
+			}
+		}
+		if isLikelySystemNoReplyEmail(e) {
+			neg := ContactProfile{Email: e, UpdatedAt: nowMs}
+			_ = store.UpsertContactProfile(neg)
+			cached[e] = neg
+			continue
+		}
+		toFetch = append(toFetch, e)
+		if len(toFetch) >= maxRemotePerCall {
+			break
+		}
+	}
+
+	if len(toFetch) == 0 {
+		return cached, nil
+	}
+
+	// 定位用于查通讯录的活跃账号（优先用调用方指定账号，否则取第一个未暂停账号）
+	var acc Account
+	if accountID != "" && accountID != "all" {
+		if a, aErr := store.GetAccount(accountID); aErr == nil && !a.Paused {
+			acc = a
+		}
+	}
+	if acc.ID == "" {
+		if list, lErr := store.ListAccounts(); lErr == nil {
+			for _, a := range list {
+				if !a.Paused {
+					acc = a
+					break
+				}
+			}
+		}
+	}
+	if acc.ID == "" {
+		return cached, nil
+	}
+	secret, sErr := s.resolveValidSecret(ctx, acc)
+	if sErr != nil {
+		return cached, nil
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+
+	for _, targetEmail := range toFetch {
+		wg.Add(1)
+		go func(emailAddr string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+
+			var (
+				prof  ContactProfile
+				found bool
+				qErr  error
+			)
+			switch acc.Provider {
+			case ProviderExchangeEWS:
+				_, qErr = s.runEWSDual(qCtx, acc,
+					func(c context.Context) error {
+						var rErr error
+						prof, found, rErr = s.ewsClient.LookupContactProfile(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, emailAddr)
+						return rErr
+					},
+					func(c context.Context) error {
+						easSecret := s.ensureEASSecretReady(acc, secret)
+						var rErr error
+						prof, found, rErr = s.getEASClient().LookupGALProfile(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, emailAddr, s.makeEASPolicyUpdater(acc.ID, easSecret))
+						return rErr
+					},
+				)
+			case ProviderExchangeEAS:
+				prof, found, qErr = s.getEASClient().LookupGALProfile(qCtx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, emailAddr, s.makeEASPolicyUpdater(acc.ID, secret))
+			case ProviderExchangeGraph:
+				if dataURL, ok, gErr := s.graphClient.GetUserPhoto(qCtx, acc.Endpoint, secret.AccessToken, emailAddr); gErr == nil && ok {
+					prof = ContactProfile{
+						Email:         emailAddr,
+						AvatarDataURL: dataURL,
+						HasPhoto:      true,
+						UpdatedAt:     time.Now().UnixMilli(),
+					}
+					found = true
+				} else {
+					qErr = gErr
+				}
+			}
+
+			if qErr != nil {
+				// 网络瞬断不写负缓存，下次再试
+				return
+			}
+			if !found {
+				prof = ContactProfile{Email: emailAddr, UpdatedAt: time.Now().UnixMilli()}
+			} else {
+				prof.Email = emailAddr
+				if prof.UpdatedAt == 0 {
+					prof.UpdatedAt = time.Now().UnixMilli()
+				}
+			}
+			_ = store.UpsertContactProfile(prof)
+			mu.Lock()
+			cached[emailAddr] = prof
+			mu.Unlock()
+		}(targetEmail)
+	}
+	wg.Wait()
+	return cached, nil
+}
+
+func emitSyncProgress(accountID, stage, msg string) {
+	_ = SyncProgress.Broadcast(SyncProgressEvent{
+		AccountID: accountID,
+		Stage:     stage,
+		Message:   msg,
+	})
+}
+
+// ---- 账号接入与管理 ----
+
+// ListAccounts 返回本地已接入的所有邮箱账号（不含任何敏感凭据，并附带双通道实时路由状态）。
+func (s *MailService) ListAccounts() ([]Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	list, err := store.ListAccounts()
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i] = s.decorateAccountTransport(list[i])
+	}
+	return list, nil
+}
+
+// LoginExchangeGraphOAuth 启动浏览器 OAuth 2.0 PKCE 最小只读登录（兼容个人 Outlook.com 与 M365）。
+func (s *MailService) LoginExchangeGraphOAuth(ctx context.Context, input GraphOAuthLoginInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	endpoint, err := normalizeGraphBaseURL(input.Endpoint)
+	if err != nil {
+		return Account{}, err
+	}
+	tenantID := strings.TrimSpace(input.TenantID)
+	if tenantID == "" {
+		tenantID = defaultEntraTenant
+	}
+	clientID := strings.TrimSpace(input.ClientID)
+	if clientID == "" {
+		return Account{}, errors.New("请先填写 Microsoft Entra 应用 Client ID")
+	}
+
+	tokenRes, err := s.graphClient.LoginWithPKCE(ctx, tenantID, clientID)
+	if err != nil {
+		return Account{}, err
+	}
+	profile, err := s.graphClient.VerifyProfile(ctx, endpoint, "", tokenRes.AccessToken)
+	if err != nil {
+		return Account{}, err
+	}
+
+	accID := fmt.Sprintf("acc-graph-%d", time.Now().UnixMilli())
+	displayName := strings.TrimSpace(input.DisplayName)
+	if displayName == "" {
+		displayName = profile.DisplayName
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		if displayName != "" {
+			label = displayName
+		} else {
+			label = profile.Email
+		}
+	}
+	windowDays := input.SyncWindowDays
+	if windowDays <= 0 {
+		windowDays = defaultSyncWindowDays
+	}
+	maxCacheMB := input.MaxBodyCacheMB
+	if maxCacheMB <= 0 {
+		maxCacheMB = defaultMaxBodyCacheMB
+	}
+
+	expiresAt := time.Now().Add(time.Duration(tokenRes.ExpiresIn) * time.Second).UnixMilli()
+	if err := s.creds.SaveAccountSecret(accID, AccountSecret{
+		AuthMode:     "oauth",
+		AccessToken:  tokenRes.AccessToken,
+		RefreshToken: tokenRes.RefreshToken,
+		ExpiresAt:    expiresAt,
+		ClientID:     clientID,
+		TenantID:     tenantID,
+	}); err != nil {
+		return Account{}, err
+	}
+
+	acc := Account{
+		ID:             accID,
+		Label:          label,
+		Email:          profile.Email,
+		DisplayName:    displayName,
+		Provider:       ProviderExchangeGraph,
+		Endpoint:       endpoint,
+		TenantID:       tenantID,
+		ClientID:       clientID,
+		AuthMode:       "oauth",
+		ColorDot:       "bg-blue-500",
+		SyncWindowDays: windowDays,
+		MaxBodyCacheMB: maxCacheMB,
+		ReadOnlyMode:   false,
+		SyncStatus:     "idle",
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		_ = s.creds.DeleteAccountSecret(accID)
+		return Account{}, err
+	}
+	_, _ = s.SyncAccount(ctx, accID)
+	return store.GetAccount(accID)
+}
+
+// ConnectExchangeGraphToken 使用临时 Bearer Access Token 快速接入 Microsoft Graph（只读验证并同步，Token 仅存系统钥匙串）。
+func (s *MailService) ConnectExchangeGraphToken(ctx context.Context, input GraphTokenConnectInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	if strings.TrimSpace(input.AccessToken) == "" {
+		return Account{}, errors.New("Access Token 不能为空")
+	}
+	endpoint, err := normalizeGraphBaseURL(input.Endpoint)
+	if err != nil {
+		return Account{}, err
+	}
+
+	profile, err := s.graphClient.VerifyProfile(ctx, endpoint, input.Mailbox, input.AccessToken)
+	if err != nil {
+		return Account{}, err
+	}
+
+	accID := fmt.Sprintf("acc-graph-%d", time.Now().UnixMilli())
+	displayName := strings.TrimSpace(input.DisplayName)
+	if displayName == "" {
+		displayName = profile.DisplayName
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		if displayName != "" {
+			label = displayName
+		} else {
+			label = profile.Email
+		}
+	}
+	windowDays := input.SyncWindowDays
+	if windowDays <= 0 {
+		windowDays = defaultSyncWindowDays
+	}
+	maxCacheMB := input.MaxBodyCacheMB
+	if maxCacheMB <= 0 {
+		maxCacheMB = defaultMaxBodyCacheMB
+	}
+
+	if err := s.creds.SaveAccountSecret(accID, AccountSecret{
+		AuthMode:    "token",
+		AccessToken: strings.TrimSpace(input.AccessToken),
+	}); err != nil {
+		return Account{}, err
+	}
+
+	acc := Account{
+		ID:             accID,
+		Label:          label,
+		Email:          profile.Email,
+		DisplayName:    displayName,
+		Provider:       ProviderExchangeGraph,
+		Endpoint:       endpoint,
+		AuthMode:       "token",
+		ColorDot:       "bg-sky-500",
+		SyncWindowDays: windowDays,
+		MaxBodyCacheMB: maxCacheMB,
+		ReadOnlyMode:   false,
+		SyncStatus:     "idle",
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		_ = s.creds.DeleteAccountSecret(accID)
+		return Account{}, err
+	}
+	_, _ = s.SyncAccount(ctx, accID)
+	return store.GetAccount(accID)
+}
+
+// ConnectExchangeEWS 接入公司自建 Exchange Server（EWS 只读验证，凭据安全存入 macOS 钥匙串）。
+func (s *MailService) ConnectExchangeEWS(ctx context.Context, input EWSConnectInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	endpoint, err := normalizeEWSEndpoint(input.Endpoint)
+	if err != nil {
+		return Account{}, err
+	}
+	authType := input.AuthType
+	if authType == "" {
+		authType = EWSAuthNTLM
+	}
+	username := strings.TrimSpace(input.Username)
+	if username == "" {
+		username = strings.TrimSpace(input.Email)
+	}
+	if _, err := s.ewsClient.VerifyConnection(ctx, endpoint, authType, username, input.Password); err != nil {
+		return Account{}, err
+	}
+
+	accID := fmt.Sprintf("acc-ews-%d", time.Now().UnixMilli())
+	email := strings.TrimSpace(input.Email)
+	if email == "" {
+		email = username
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = email
+	}
+	displayName := strings.TrimSpace(input.DisplayName)
+	if displayName == "" {
+		displayName = label
+	}
+	windowDays := input.SyncWindowDays
+	if windowDays <= 0 {
+		windowDays = defaultSyncWindowDays
+	}
+	maxCacheMB := input.MaxBodyCacheMB
+	if maxCacheMB <= 0 {
+		maxCacheMB = defaultMaxBodyCacheMB
+	}
+
+	if err := s.creds.SaveAccountSecret(accID, AccountSecret{
+		AuthMode: string(authType),
+		Username: username,
+		Password: input.Password,
+	}); err != nil {
+		return Account{}, err
+	}
+
+	acc := Account{
+		ID:             accID,
+		Label:          label,
+		Email:          email,
+		DisplayName:    displayName,
+		Provider:       ProviderExchangeEWS,
+		Endpoint:       endpoint,
+		AuthMode:       string(authType),
+		Username:       username,
+		ColorDot:       "bg-indigo-500",
+		SyncWindowDays: windowDays,
+		MaxBodyCacheMB: maxCacheMB,
+		ReadOnlyMode:   false,
+		SyncStatus:     "idle",
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		_ = s.creds.DeleteAccountSecret(accID)
+		return Account{}, err
+	}
+	_, _ = s.SyncAccount(ctx, accID)
+	return store.GetAccount(accID)
+}
+
+// ConnectExchangeEAS 通过公网 Exchange ActiveSync (EAS) 免 VPN 接入公司邮箱（模拟 iPadOS Mail，默认开启只读保护锁）。
+func (s *MailService) ConnectExchangeEAS(ctx context.Context, input EASConnectInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	endpoint, err := normalizeEASEndpoint(input.Endpoint)
+	if err != nil {
+		return Account{}, err
+	}
+	username := strings.TrimSpace(input.Username)
+	if username == "" {
+		username = strings.TrimSpace(input.Email)
+	}
+	if username == "" || input.Password == "" {
+		return Account{}, errors.New("用户名和密码不能为空")
+	}
+
+	prov, err := s.getEASClient().DiscoverAndProvision(ctx, endpoint, username, input.Password, "")
+	if err != nil {
+		return Account{}, err
+	}
+
+	accID := fmt.Sprintf("acc-eas-%d", time.Now().UnixMilli())
+	email := strings.TrimSpace(input.Email)
+	if email == "" {
+		email = username
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = "公司 Exchange (ActiveSync)"
+	}
+	displayName := strings.TrimSpace(input.DisplayName)
+	if displayName == "" {
+		displayName = label
+	}
+	windowDays := input.SyncWindowDays
+	if windowDays <= 0 {
+		windowDays = defaultSyncWindowDays
+	}
+	maxCacheMB := input.MaxBodyCacheMB
+	if maxCacheMB <= 0 {
+		maxCacheMB = defaultMaxBodyCacheMB
+	}
+
+	if err := s.creds.SaveAccountSecret(accID, AccountSecret{
+		AuthMode:        "eas-basic",
+		Username:        username,
+		Password:        input.Password,
+		DeviceID:        prov.DeviceID,
+		PolicyKey:       prov.PolicyKey,
+		ProtocolVersion: prov.ProtocolVersion,
+	}); err != nil {
+		return Account{}, err
+	}
+
+	syncStatus := "idle"
+	lastErr := ""
+	if prov.Quarantined {
+		lastErr = prov.Message
+	}
+
+	acc := Account{
+		ID:             accID,
+		Label:          label,
+		Email:          email,
+		DisplayName:    displayName,
+		Provider:       ProviderExchangeEAS,
+		Endpoint:       endpoint,
+		AuthMode:       "eas-basic",
+		Username:       username,
+		ColorDot:       "bg-teal-500",
+		SyncWindowDays: windowDays,
+		MaxBodyCacheMB: maxCacheMB,
+		ReadOnlyMode:   true, // 第一阶段默认只读保护，确保免 VPN 实测绝对安全
+		SyncStatus:     syncStatus,
+		LastSyncError:  lastErr,
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		_ = s.creds.DeleteAccountSecret(accID)
+		return Account{}, err
+	}
+	if !prov.Quarantined {
+		if _, syncErr := s.SyncAccount(ctx, accID); syncErr != nil {
+			// 若首次同步命中设备隔离等待确认邮件，保持账号状态为温和待同步（idle）而非错误红点
+			if strings.Contains(syncErr.Error(), "激活邮件") || strings.Contains(syncErr.Error(), "403") || strings.Contains(syncErr.Error(), "449") {
+				_ = store.UpdateAccountSyncStatus(accID, "idle", "已提交 iPad 设备接入申请，请先前往邮箱确认「移动设备激活邮件」，确认后再点「同步」即可收信", 0)
+			}
+		}
+	}
+	return store.GetAccount(accID)
+}
+
+// RemoveAccount 仅移除本机账号记录、本地缓存与钥匙串凭据，绝不触碰服务器。
+func (s *MailService) RemoveAccount(accountID string) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	_ = s.creds.DeleteAccountSecret(accountID)
+	err = store.DeleteAccountLocal(accountID)
+	s.RefreshDockBadge()
+	return err
+}
+
+// UpdateSyncPolicy 调整账号的滑动同步时间窗与本地正文 LRU 缓存上限。
+func (s *MailService) UpdateSyncPolicy(input UpdateSyncPolicyInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	return store.UpdateAccountSyncPolicy(input.AccountID, input.SyncWindowDays, input.MaxBodyCacheMB)
+}
+
+// UpdateAccountProfile 修改账号别名、发件人展示姓名、邮件签名以及是否锁定只读保护模式。
+func (s *MailService) UpdateAccountProfile(input UpdateAccountProfileInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	acc, err := store.GetAccount(input.AccountID)
+	if err != nil {
+		return Account{}, err
+	}
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = acc.Label
+	}
+	displayName := strings.TrimSpace(input.DisplayName)
+	return store.UpdateAccountProfile(input.AccountID, label, displayName, input.Signature, input.ReadOnlyMode)
+}
+
+// SetAccountPaused 暂停或恢复指定账号的使用（暂停后停止一切同步、排除出聚合视图并拦截写操作，同时完整保留本地缓存与钥匙串凭据）。
+func (s *MailService) SetAccountPaused(accountID string, paused bool) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	acc, err := store.SetAccountPaused(accountID, paused)
+	if err == nil {
+		s.RefreshDockBadge()
+	}
+	return acc, err
+}
+
+// UpdateAccountCredential 在不删号的情况下更新账号存储在 macOS 钥匙串中的 Token 或密码并验证连通性。
+func (s *MailService) UpdateAccountCredential(ctx context.Context, input UpdateAccountCredentialInput) (Account, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Account{}, err
+	}
+	acc, err := store.GetAccount(input.AccountID)
+	if err != nil {
+		return Account{}, err
+	}
+	secret, _ := s.creds.LoadAccountSecret(acc.ID)
+
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		token := strings.TrimSpace(input.AccessToken)
+		if token == "" {
+			return Account{}, errors.New("新的 Access Token 不能为空")
+		}
+		if _, err := s.graphClient.VerifyProfile(ctx, acc.Endpoint, "", token); err != nil {
+			return Account{}, err
+		}
+		secret.AuthMode = "token"
+		secret.AccessToken = token
+	case ProviderExchangeEWS:
+		if input.Password == "" {
+			return Account{}, errors.New("新密码或 Token 不能为空")
+		}
+		username := acc.Username
+		if username == "" {
+			username = acc.Email
+		}
+		if _, err := s.ewsClient.VerifyConnection(ctx, acc.Endpoint, EWSAuthType(acc.AuthMode), username, input.Password); err != nil {
+			return Account{}, err
+		}
+		secret.AuthMode = acc.AuthMode
+		secret.Username = username
+		secret.Password = input.Password
+	case ProviderExchangeEAS:
+		if input.Password == "" {
+			return Account{}, errors.New("新密码不能为空")
+		}
+		username := acc.Username
+		if username == "" {
+			username = acc.Email
+		}
+		ver, err := s.getEASClient().Options(ctx, acc.Endpoint, username, input.Password)
+		if err != nil {
+			return Account{}, err
+		}
+		secret.AuthMode = "eas-basic"
+		secret.Username = username
+		secret.Password = input.Password
+		if secret.DeviceID == "" {
+			secret.DeviceID = generateEASDeviceID()
+		}
+		secret.ProtocolVersion = ver
+	default:
+		return Account{}, fmt.Errorf("不支持的协议：%s", acc.Provider)
+	}
+
+	if err := s.creds.SaveAccountSecret(acc.ID, secret); err != nil {
+		return Account{}, err
+	}
+	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", 0)
+	return store.GetAccount(acc.ID)
+}
+
+// ---- 显式写操作（发送、回复、安全软删除、同步已读） ----
+
+// PickAttachments 打开 macOS 原生文件选择面板选取待发送邮件的本地附件。
+func (s *MailService) PickAttachments(ctx context.Context) ([]OutgoingAttachment, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   mygo.CallerWindow(ctx),
+		Title:    "选择邮件附件",
+		Multiple: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.InspectLocalFiles(paths)
+}
+
+// InspectLocalFiles 读取本地文件元信息并校验单文件与总大小上限。
+func (s *MailService) InspectLocalFiles(paths []string) ([]OutgoingAttachment, error) {
+	result := make([]OutgoingAttachment, 0, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("无法读取文件 %s：%w", filepath.Base(p), err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("暂不支持直接附加文件夹：%s", info.Name())
+		}
+		if info.Size() > maxSingleAttachmentBytes {
+			return nil, fmt.Errorf("附件「%s」超过单个 20 MB 上限", info.Name())
+		}
+		ct := mime.TypeByExtension(filepath.Ext(info.Name()))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		result = append(result, OutgoingAttachment{
+			Path:        p,
+			Name:        info.Name(),
+			SizeBytes:   info.Size(),
+			ContentType: ct,
+		})
+	}
+	return result, nil
+}
+
+// SavePastedImage 将前端粘贴或插入的 Base64 图片安全落盘至本地缓存目录，用于撰写内联图预览与发信附件上传。
+func (s *MailService) SavePastedImage(base64Data, mimeType string) (OutgoingAttachment, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return OutgoingAttachment{}, err
+	}
+	raw := strings.TrimSpace(base64Data)
+	ct := strings.ToLower(strings.TrimSpace(mimeType))
+	if strings.HasPrefix(raw, "data:") {
+		if comma := strings.Index(raw, ","); comma > 0 {
+			header := raw[5:comma]
+			if semi := strings.Index(header, ";"); semi > 0 {
+				if ct == "" {
+					ct = strings.ToLower(strings.TrimSpace(header[:semi]))
+				}
+			}
+			raw = raw[comma+1:]
+		}
+	}
+	ext := ".png"
+	switch ct {
+	case "image/png", "":
+		ct = "image/png"
+		ext = ".png"
+	case "image/jpeg", "image/jpg":
+		ct = "image/jpeg"
+		ext = ".jpg"
+	case "image/gif":
+		ext = ".gif"
+	case "image/webp":
+		ext = ".webp"
+	default:
+		return OutgoingAttachment{}, fmt.Errorf("不支持的图片格式：%s（仅支持 PNG/JPEG/GIF/WebP）", ct)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return OutgoingAttachment{}, fmt.Errorf("解析粘贴图片数据失败：%w", err)
+	}
+	if len(data) == 0 {
+		return OutgoingAttachment{}, errors.New("粘贴的图片内容为空")
+	}
+	if int64(len(data)) > maxPastedImageBytes {
+		return OutgoingAttachment{}, errors.New("单张插入图片不能超过 10 MB")
+	}
+
+	pastedDir := filepath.Join(filepath.Dir(store.attachmentDir), "pasted_images")
+	if err := os.MkdirAll(pastedDir, 0o700); err != nil {
+		return OutgoingAttachment{}, fmt.Errorf("创建粘贴图片目录失败：%w", err)
+	}
+	name := fmt.Sprintf("screenshot-%d%s", time.Now().UnixNano(), ext)
+	fullPath := filepath.Join(pastedDir, name)
+	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+		return OutgoingAttachment{}, fmt.Errorf("保存粘贴图片失败：%w", err)
+	}
+	return OutgoingAttachment{
+		Path:        fullPath,
+		Name:        name,
+		SizeBytes:   int64(len(data)),
+		ContentType: ct,
+	}, nil
+}
+
+func loadOutgoingAttachmentsWithInline(paths []string, inlines []InlineAttachmentInput) ([]outgoingFilePayload, error) {
+	if len(paths) == 0 && len(inlines) == 0 {
+		return nil, nil
+	}
+	var total int64
+	out := make([]outgoingFilePayload, 0, len(paths)+len(inlines))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取附件失败（%s）：%w", filepath.Base(p), err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("不能附加文件夹：%s", info.Name())
+		}
+		if info.Size() > maxSingleAttachmentBytes {
+			return nil, fmt.Errorf("附件「%s」超过 20 MB 限制", info.Name())
+		}
+		total += info.Size()
+		if total > maxTotalAttachmentBytes {
+			return nil, errors.New("所有附件总大小超过 25 MB 限制")
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取附件内容失败（%s）：%w", info.Name(), err)
+		}
+		ct := mime.TypeByExtension(filepath.Ext(info.Name()))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		out = append(out, outgoingFilePayload{
+			Name:        info.Name(),
+			ContentType: ct,
+			Data:        data,
+		})
+	}
+	for _, inl := range inlines {
+		p := strings.TrimSpace(inl.Path)
+		cid := strings.TrimSpace(inl.ContentID)
+		if p == "" || cid == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取内联图片失败（%s）：%w", filepath.Base(p), err)
+		}
+		if info.IsDir() {
+			continue
+		}
+		if info.Size() > maxPastedImageBytes {
+			return nil, fmt.Errorf("内联图片「%s」超过 10 MB 限制", info.Name())
+		}
+		total += info.Size()
+		if total > maxTotalAttachmentBytes {
+			return nil, errors.New("附件与内联图片总大小超过 25 MB 限制")
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取内联图片内容失败（%s）：%w", info.Name(), err)
+		}
+		name := strings.TrimSpace(inl.Name)
+		if name == "" {
+			name = info.Name()
+		}
+		ct := strings.TrimSpace(inl.ContentType)
+		if ct == "" {
+			ct = mime.TypeByExtension(filepath.Ext(name))
+		}
+		if ct == "" {
+			ct = "image/png"
+		}
+		out = append(out, outgoingFilePayload{
+			Name:        name,
+			ContentType: ct,
+			Data:        data,
+			IsInline:    true,
+			ContentID:   cid,
+		})
+	}
+	return out, nil
+}
+
+// resolveDraftAttachmentPayloads 按需取回续写服务器草稿时保留的附件字节。
+// 仅当草稿中记录的附件（DraftAttachmentRef）尚未被前端新附件覆盖时才补入，保证续写发送不丢附件。
+func (s *MailService) resolveDraftAttachmentPayloads(ctx context.Context, store *MailStore, draftID string, existing []outgoingFilePayload) ([]outgoingFilePayload, error) {
+	id := strings.TrimSpace(draftID)
+	if id == "" {
+		return existing, nil
+	}
+	draft, err := store.GetLocalDraft(id)
+	if err != nil || len(draft.Attachments) == 0 {
+		return existing, nil
+	}
+	// 前端新添加的同名附件优先，避免重复
+	present := make(map[string]struct{}, len(existing))
+	for _, f := range existing {
+		present[strings.ToLower(strings.TrimSpace(f.Name))] = struct{}{}
+	}
+	out := existing
+	for _, ref := range draft.Attachments {
+		name := strings.TrimSpace(ref.Name)
+		if _, ok := present[strings.ToLower(name)]; ok {
+			continue
+		}
+		// 明确检测到草稿附件引用缺失时，绝不能静默丢附件外发：返回错误中止发送，提醒用户重试
+		if strings.TrimSpace(ref.MessageID) == "" || strings.TrimSpace(ref.RemoteID) == "" {
+			return nil, fmt.Errorf("草稿附件「%s」缺少可用的服务器信息，无法取回附件，请先移除该附件后重试", name)
+		}
+		atts, lErr := store.ListAttachments(ref.MessageID)
+		if lErr != nil {
+			return nil, fmt.Errorf("读取草稿附件「%s」的本地记录失败：%w", name, lErr)
+		}
+		attID := ""
+		for _, a := range atts {
+			if strings.EqualFold(strings.TrimSpace(a.RemoteID), strings.TrimSpace(ref.RemoteID)) || strings.EqualFold(strings.TrimSpace(a.Name), name) {
+				attID = a.ID
+				break
+			}
+		}
+		if attID == "" {
+			return nil, fmt.Errorf("草稿附件「%s」在本地记录中不存在，无法取回附件，请先同步后重试", name)
+		}
+		downloaded, dErr := s.DownloadAttachment(ctx, attID)
+		if dErr != nil || strings.TrimSpace(downloaded.LocalPath) == "" {
+			return nil, fmt.Errorf("拉取草稿附件「%s」失败：%v，请检查网络后重试（为避免漏发附件，已中止发送）", name, dErr)
+		}
+		data, rErr := os.ReadFile(downloaded.LocalPath)
+		if rErr != nil {
+			return nil, fmt.Errorf("读取草稿附件「%s」失败：%w，请重试", name, rErr)
+		}
+		ct := strings.TrimSpace(downloaded.ContentType)
+		if ct == "" {
+			ct = strings.TrimSpace(ref.ContentType)
+		}
+		if ct == "" {
+			ct = mime.TypeByExtension(filepath.Ext(name))
+		}
+		out = append(out, outgoingFilePayload{
+			Name:        name,
+			ContentType: ct,
+			Data:        data,
+		})
+		present[strings.ToLower(name)] = struct{}{}
+	}
+	return out, nil
+}
+
+// SendMail 由用户在界面显式触发发送新邮件（支持 Markdown 渲染 HTML、内联截图、抄送、密送与附件），并自动保存副本到服务器「已发送邮件」。
+func (s *MailService) SendMail(ctx context.Context, input SendMailInput) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	acc, err := store.GetAccount(input.AccountID)
+	if err != nil {
+		return err
+	}
+	if acc.Paused {
+		return errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再发信")
+	}
+	if acc.ReadOnlyMode {
+		return errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与发件人」关闭只读保护后再发信")
+	}
+	attachments, err := loadOutgoingAttachmentsWithInline(input.AttachmentPaths, input.InlineAttachments)
+	if err != nil {
+		return err
+	}
+	attachments, err = s.resolveDraftAttachmentPayloads(ctx, store, input.DraftID, attachments)
+	if err != nil {
+		return err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.SendMessage(ctx, acc.Endpoint, secret.AccessToken, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, input.Subject, input.Body, input.BodyHTML, attachments)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				return s.ewsClient.SendMessage(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, input.Subject, input.Body, input.BodyHTML, attachments, input.Importance)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				return s.getEASClient().SendMessage(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, input.Subject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, easSecret), input.Importance)
+			},
+		)
+	case ProviderExchangeEAS:
+		err = s.getEASClient().SendMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, input.Subject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret), input.Importance)
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return err
+	}
+	s.cleanupDraftAfterSend(ctx, store, acc, secret, input.DraftID)
+	return nil
+}
+
+// ReplyMail 由用户在界面显式触发回复或回复全部邮件（支持 HTML 正文、内联截图、密送与附件），保留原邮件会话线程。
+func (s *MailService) ReplyMail(ctx context.Context, input ReplyMailInput) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	summary, err := store.GetMessageSummary(input.MessageID)
+	if err != nil {
+		return fmt.Errorf("未找到待回复的原邮件：%w", err)
+	}
+	accountID := input.AccountID
+	if accountID == "" {
+		accountID = summary.AccountID
+	}
+	acc, err := store.GetAccount(accountID)
+	if err != nil {
+		return err
+	}
+	if acc.Paused {
+		return errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再回复")
+	}
+	if acc.ReadOnlyMode {
+		return errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与发件人」关闭只读保护后再回复")
+	}
+	attachments, err := loadOutgoingAttachmentsWithInline(input.AttachmentPaths, input.InlineAttachments)
+	if err != nil {
+		return err
+	}
+	attachments, err = s.resolveDraftAttachmentPayloads(ctx, store, input.DraftID, attachments)
+	if err != nil {
+		return err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.ReplyMessage(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, input.ReplyAll, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return errors.New("该邮件系外网免 VPN 收取，请先点击同步对齐内网索引后再通过 EWS 回复")
+				}
+				return s.ewsClient.ReplyMessage(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, input.ReplyAll, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				replyTo, replyCc := buildEASReplyRecipients(acc.Email, summary, input.ReplyAll, input.To, input.Cc)
+				replySubject := strings.TrimSpace(input.Subject)
+				if replySubject == "" {
+					replySubject = ensureSubjectPrefix(summary.Subject, "Re: ")
+				}
+				return s.getEASClient().ReplyMessage(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, acc.DisplayName, acc.Email, replyTo, replyCc, input.Bcc, replySubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		folder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			err = fmt.Errorf("未找到原邮件所属目录：%w", fErr)
+			break
+		}
+		replyTo, replyCc := buildEASReplyRecipients(acc.Email, summary, input.ReplyAll, input.To, input.Cc)
+		replySubject := strings.TrimSpace(input.Subject)
+		if replySubject == "" {
+			replySubject = ensureSubjectPrefix(summary.Subject, "Re: ")
+		}
+		err = s.getEASClient().ReplyMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, acc.DisplayName, acc.Email, replyTo, replyCc, input.Bcc, replySubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return err
+	}
+	verb := "replied"
+	if input.ReplyAll {
+		verb = "replied_all"
+	}
+	_ = store.MarkMessageLastVerb(summary.ID, verb)
+	s.cleanupDraftAfterSend(ctx, store, acc, secret, input.DraftID)
+	return nil
+}
+
+// ForwardMail 由用户在界面显式触发转发邮件（原生保留原邮件正文与原附件，支持 HTML 转发说明、内联截图、新附件与密送）。
+func (s *MailService) ForwardMail(ctx context.Context, input ForwardMailInput) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	summary, err := store.GetMessageSummary(input.MessageID)
+	if err != nil {
+		return fmt.Errorf("未找到待转发的原邮件：%w", err)
+	}
+	accountID := input.AccountID
+	if accountID == "" {
+		accountID = summary.AccountID
+	}
+	acc, err := store.GetAccount(accountID)
+	if err != nil {
+		return err
+	}
+	if acc.Paused {
+		return errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再转发")
+	}
+	if acc.ReadOnlyMode {
+		return errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与发件人」关闭只读保护后再转发")
+	}
+	attachments, err := loadOutgoingAttachmentsWithInline(input.AttachmentPaths, input.InlineAttachments)
+	if err != nil {
+		return err
+	}
+	attachments, err = s.resolveDraftAttachmentPayloads(ctx, store, input.DraftID, attachments)
+	if err != nil {
+		return err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.ForwardMessage(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return errors.New("该邮件系外网免 VPN 收取，请先点击同步对齐内网索引后再通过 EWS 转发")
+				}
+				return s.ewsClient.ForwardMessage(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				fwdSubject := ensureSubjectPrefix(summary.Subject, "Fwd: ")
+				return s.getEASClient().ForwardMessage(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, fwdSubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		folder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			err = fmt.Errorf("未找到原邮件所属目录：%w", fErr)
+			break
+		}
+		fwdSubject := ensureSubjectPrefix(summary.Subject, "Fwd: ")
+		err = s.getEASClient().ForwardMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, fwdSubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return err
+	}
+	_ = store.MarkMessageLastVerb(summary.ID, "forwarded")
+	s.cleanupDraftAfterSend(ctx, store, acc, secret, input.DraftID)
+	return nil
+}
+
+// DeleteMessage 安全软删除：将服务器邮件移入「已删除邮件（废纸篓）」，绝不执行不可逆硬删除。
+func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	summary, err := store.GetMessageSummary(messageID)
+	if err != nil {
+		return err
+	}
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil {
+		return err
+	}
+	if acc.Paused {
+		return errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再删除")
+	}
+	if acc.ReadOnlyMode {
+		return errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与登录」关闭只读保护后再删除")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.MoveToDeletedItems(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return errors.New("该邮件系外网免 VPN 收取，请先同步后再删除")
+				}
+				return s.ewsClient.MoveToDeletedItems(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				srcFolder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				deletedEASID := s.findDeletedFolderRemoteID(store, acc.ID, true)
+				if deletedEASID == "" {
+					return errors.New("未找到服务器「已删除邮件」文件夹，请先同步目录后再删除")
+				}
+				srcEASID := easFolderRemoteID(srcFolder)
+				if srcEASID == deletedEASID {
+					return nil
+				}
+				_, mErr := s.getEASClient().MoveMessages(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
+					{SrcMsgID: easMsgID, SrcFldID: srcEASID},
+				}, deletedEASID, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return mErr
+			},
+		)
+	case ProviderExchangeEAS:
+		srcFolder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			err = fmt.Errorf("未找到原邮件所属目录：%w", fErr)
+			break
+		}
+		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, false)
+		if deletedRemoteID == "" {
+			err = errors.New("未找到服务器「已删除邮件」文件夹，为防止不可逆删除已中止操作")
+			break
+		}
+		if srcFolder.RemoteID != deletedRemoteID {
+			_, err = s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
+				{SrcMsgID: summary.RemoteID, SrcFldID: srcFolder.RemoteID},
+			}, deletedRemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
+		}
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return err
+	}
+	if !summary.IsRead {
+		store.AdjustFolderUnreadDelta(summary.FolderID, -1)
+	}
+	err = store.DeleteMessageLocal(messageID)
+	s.RefreshDockBadge()
+	return err
+}
+
+// SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数。
+func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRead bool) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	prevSummary, prevErr := store.GetMessageSummary(messageID)
+	if err := store.MarkLocalRead(messageID, isRead); err != nil {
+		return err
+	}
+	if prevErr == nil && prevSummary.IsRead != isRead && !prevSummary.LocalArchived {
+		// 已归档邮件不计入收件箱未读数（归档时已扣减），避免重复扣减
+		if isRead {
+			store.AdjustFolderUnreadDelta(prevSummary.FolderID, -1)
+		} else {
+			store.AdjustFolderUnreadDelta(prevSummary.FolderID, 1)
+		}
+		s.RefreshDockBadge()
+	}
+	if prevErr != nil {
+		return nil
+	}
+	acc, err := store.GetAccount(prevSummary.AccountID)
+	if err != nil || acc.ReadOnlyMode {
+		return nil
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return nil
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		return s.graphClient.SetReadStatus(ctx, acc.Endpoint, secret.AccessToken, prevSummary.RemoteID, isRead)
+	case ProviderExchangeEWS:
+		_, err := s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(prevSummary.RemoteID, "eas:") {
+					return nil
+				}
+				return s.ewsClient.SetReadStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, prevSummary.RemoteID, isRead)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, prevSummary)
+				if resolveErr != nil {
+					return nil
+				}
+				return s.getEASClient().SetReadStatus(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, isRead, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+		return err
+	case ProviderExchangeEAS:
+		folder, fErr := store.GetFolder(prevSummary.FolderID)
+		if fErr != nil {
+			return nil
+		}
+		return s.getEASClient().SetReadStatus(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, prevSummary.RemoteID, isRead, s.makeEASPolicyUpdater(acc.ID, secret))
+	}
+	return nil
+}
+
+// ---- 文件夹管理与邮件移动 / 批处理 ----
+
+// CreateFolder 在账号根目录或指定父文件夹下创建新目录并同步到服务器。
+func (s *MailService) CreateFolder(ctx context.Context, input CreateFolderInput) (Folder, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Folder{}, err
+	}
+	acc, err := store.GetAccount(input.AccountID)
+	if err != nil {
+		return Folder{}, err
+	}
+	if acc.ReadOnlyMode {
+		return Folder{}, errors.New("该账号已开启只读保护锁，无法在服务器创建文件夹")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return Folder{}, err
+	}
+
+	parentRemoteID := ""
+	parentEASRemoteID := ""
+	if strings.TrimSpace(input.ParentFolderID) != "" {
+		parent, err := store.GetFolder(input.ParentFolderID)
+		if err != nil {
+			return Folder{}, fmt.Errorf("未找到父文件夹：%w", err)
+		}
+		if parent.AccountID != acc.ID {
+			return Folder{}, errors.New("父文件夹与目标账号不匹配")
+		}
+		parentRemoteID = parent.RemoteID
+		parentEASRemoteID = easFolderRemoteID(parent)
+	}
+
+	var created Folder
+	viaEAS := false
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		created, err = s.graphClient.CreateFolder(ctx, acc.Endpoint, secret.AccessToken, acc.ID, parentRemoteID, input.DisplayName)
+	case ProviderExchangeEWS:
+		viaEAS, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				var cErr error
+				created, cErr = s.ewsClient.CreateFolder(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, acc.ID, parentRemoteID, input.DisplayName)
+				return cErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				var cErr error
+				created, cErr = s.getEASClient().CreateFolder(c, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, parentEASRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return cErr
+			},
+		)
+	case ProviderExchangeEAS:
+		created, err = s.getEASClient().CreateFolder(ctx, acc.ID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, parentRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return Folder{}, err
+	}
+	if hasEASFallback(acc) {
+		merged, mErr := store.UpsertFoldersDual(acc.ID, []Folder{created}, viaEAS)
+		if mErr != nil {
+			return Folder{}, mErr
+		}
+		if len(merged) > 0 {
+			return merged[0], nil
+		}
+		return created, nil
+	}
+	if err := store.UpsertFolders([]Folder{created}); err != nil {
+		return Folder{}, err
+	}
+	return created, nil
+}
+
+// RenameFolder 重命名自定义文件夹并同步至服务器（禁止重命名收件箱/已发送等系统默认目录）。
+func (s *MailService) RenameFolder(ctx context.Context, input RenameFolderInput) (Folder, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return Folder{}, err
+	}
+	folder, err := store.GetFolder(input.FolderID)
+	if err != nil {
+		return Folder{}, err
+	}
+	if folder.FolderType != "custom" {
+		return Folder{}, errors.New("系统默认文件夹不允许重命名")
+	}
+	acc, err := store.GetAccount(folder.AccountID)
+	if err != nil {
+		return Folder{}, err
+	}
+	if acc.ReadOnlyMode {
+		return Folder{}, errors.New("该账号已开启只读保护锁，无法重命名文件夹")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return Folder{}, err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.RenameFolder(ctx, acc.Endpoint, secret.AccessToken, folder.RemoteID, input.DisplayName)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				return s.ewsClient.RenameFolder(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, folder.RemoteID, input.DisplayName)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				fldEASID := easFolderRemoteID(folder)
+				parentEASID := ""
+				if folder.ParentRemoteID != "" {
+					if allFolders, lErr := store.ListFolders(acc.ID); lErr == nil {
+						for _, f := range allFolders {
+							if f.RemoteID == folder.ParentRemoteID {
+								parentEASID = easFolderRemoteID(f)
+								break
+							}
+						}
+					}
+				}
+				return s.getEASClient().RenameFolder(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldEASID, parentEASID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		err = s.getEASClient().RenameFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, folder.ParentRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return Folder{}, err
+	}
+	if err := store.RenameFolderLocal(folder.ID, input.DisplayName); err != nil {
+		return Folder{}, err
+	}
+	return store.GetFolder(folder.ID)
+}
+
+// DeleteFolder 安全删除自定义文件夹（严禁删除收件箱/已发送/草稿/垃圾邮件/已删除邮件等系统目录）。
+func (s *MailService) DeleteFolder(ctx context.Context, input DeleteFolderInput) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	folder, err := store.GetFolder(input.FolderID)
+	if err != nil {
+		return err
+	}
+	if folder.FolderType != "custom" {
+		return errors.New("系统默认文件夹受保护，禁止删除")
+	}
+	acc, err := store.GetAccount(folder.AccountID)
+	if err != nil {
+		return err
+	}
+	if acc.ReadOnlyMode {
+		return errors.New("该账号已开启只读保护锁，无法删除文件夹")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return err
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		err = s.graphClient.DeleteFolder(ctx, acc.Endpoint, secret.AccessToken, folder.RemoteID)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				return s.ewsClient.DeleteFolder(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, folder.RemoteID)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				deletedEASID := s.findDeletedFolderRemoteID(store, acc.ID, true)
+				return s.getEASClient().DeleteFolder(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), deletedEASID, folder.DisplayName, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, false)
+		err = s.getEASClient().DeleteFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, deletedRemoteID, folder.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return err
+	}
+	return store.DeleteFolderLocal(folder.ID)
+}
+
+// MoveMessages 将单封或批量邮件移动到同账号下的目标文件夹（支持拖拽归类与右键移动）。
+func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput) (int, error) {
+	if len(input.MessageIDs) == 0 {
+		return 0, nil
+	}
+	store, err := s.ensureStore()
+	if err != nil {
+		return 0, err
+	}
+	targetFolder, err := store.GetFolder(input.TargetFolderID)
+	if err != nil {
+		return 0, fmt.Errorf("未找到目标文件夹：%w", err)
+	}
+	acc, err := store.GetAccount(targetFolder.AccountID)
+	if err != nil {
+		return 0, err
+	}
+	if acc.ReadOnlyMode {
+		return 0, errors.New("该账号已开启只读保护锁，无法移动服务器邮件")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return 0, err
+	}
+
+	// 仅筛选属于同一账号且当前不在目标文件夹的邮件
+	var validMsgs []MessageSummary
+	for _, mid := range input.MessageIDs {
+		m, gErr := store.GetMessageSummary(mid)
+		if gErr != nil {
+			continue
+		}
+		if m.AccountID != targetFolder.AccountID {
+			return 0, errors.New("仅支持在同一邮箱账号内的文件夹之间移动邮件")
+		}
+		if m.FolderID == targetFolder.ID {
+			continue
+		}
+		validMsgs = append(validMsgs, m)
+	}
+	if len(validMsgs) == 0 {
+		return 0, nil
+	}
+
+	switch acc.Provider {
+	case ProviderExchangeEWS:
+		var idMap map[string]string
+		viaEAS, mErr := s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				remoteIDs := make([]string, 0, len(validMsgs))
+				for _, m := range validMsgs {
+					if strings.HasPrefix(m.RemoteID, "eas:") {
+						return errors.New("包含外网收取的邮件，请先同步对齐索引后再通过内网移动")
+					}
+					remoteIDs = append(remoteIDs, m.RemoteID)
+				}
+				var eErr error
+				idMap, eErr = s.ewsClient.MoveMessages(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, remoteIDs, targetFolder.RemoteID)
+				return eErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				targetEASID := easFolderRemoteID(targetFolder)
+				if targetEASID == "" {
+					return errors.New("目标文件夹缺少外网 EAS 索引，请先点击同步后再移动")
+				}
+				items := make([]struct{ SrcMsgID, SrcFldID string }, 0, len(validMsgs))
+				for _, m := range validMsgs {
+					srcFld, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, m)
+					if resolveErr != nil {
+						return resolveErr
+					}
+					items = append(items, struct{ SrcMsgID, SrcFldID string }{
+						SrcMsgID: easMsgID,
+						SrcFldID: easFolderRemoteID(srcFld),
+					})
+				}
+				var eErr error
+				idMap, eErr = s.getEASClient().MoveMessages(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, items, targetEASID, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return eErr
+			},
+		)
+		if mErr != nil {
+			return 0, mErr
+		}
+		for _, m := range validMsgs {
+			key := m.RemoteID
+			if viaEAS {
+				key = easMessageRemoteID(m)
+			}
+			newRemote := idMap[key]
+			_ = store.MoveMessageLocalDual(m.ID, targetFolder.ID, newRemote, viaEAS)
+			if !m.IsRead {
+				store.AdjustFolderUnreadDelta(m.FolderID, -1)
+				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			}
+		}
+	case ProviderExchangeGraph:
+		for _, m := range validMsgs {
+			newRemote, mErr := s.graphClient.MoveMessage(ctx, acc.Endpoint, secret.AccessToken, m.RemoteID, targetFolder.RemoteID)
+			if mErr != nil {
+				return 0, mErr
+			}
+			_ = store.MoveMessageLocal(m.ID, targetFolder.ID, newRemote)
+			if !m.IsRead {
+				store.AdjustFolderUnreadDelta(m.FolderID, -1)
+				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			}
+		}
+	case ProviderExchangeEAS:
+		items := make([]struct{ SrcMsgID, SrcFldID string }, 0, len(validMsgs))
+		for _, m := range validMsgs {
+			srcFld, fErr := store.GetFolder(m.FolderID)
+			if fErr != nil || srcFld.RemoteID == "" {
+				continue
+			}
+			items = append(items, struct{ SrcMsgID, SrcFldID string }{
+				SrcMsgID: m.RemoteID,
+				SrcFldID: srcFld.RemoteID,
+			})
+		}
+		idMap, mErr := s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, items, targetFolder.RemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
+		if mErr != nil {
+			return 0, mErr
+		}
+		for _, m := range validMsgs {
+			newRemote := idMap[m.RemoteID]
+			_ = store.MoveMessageLocal(m.ID, targetFolder.ID, newRemote)
+			if !m.IsRead {
+				store.AdjustFolderUnreadDelta(m.FolderID, -1)
+				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			}
+		}
+	default:
+		return 0, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+
+	s.RefreshDockBadge()
+	return len(validMsgs), nil
+}
+
+// BatchSetRead 批量标记邮件为已读或未读。
+func (s *MailService) BatchSetRead(ctx context.Context, input BatchReadInput) error {
+	for _, id := range input.MessageIDs {
+		if err := s.SetMessageRead(ctx, id, input.IsRead); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。
+func (s *MailService) BatchDeleteMessages(ctx context.Context, input BatchDeleteInput) error {
+	for _, id := range input.MessageIDs {
+		if err := s.DeleteMessage(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- L0 目录 & L1 滑动窗口元数据同步 ----
+
+// ListFolders 返回指定账号（或全部账号）的文件夹列表。
+func (s *MailService) ListFolders(accountID string) ([]Folder, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListFolders(accountID)
+}
+
+// SyncAccount 执行单账号 L0 文件夹与 L1 收件箱滑动窗口只读同步（不下载正文与附件）。
+func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncResult, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SyncResult{}, err
+	}
+	acc, err := store.GetAccount(accountID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if acc.Paused {
+		return SyncResult{}, fmt.Errorf("账号「%s」已暂停使用，请先在设置中恢复", acc.Label)
+	}
+
+	_ = store.UpdateAccountSyncStatus(accountID, "syncing", "", 0)
+	emitSyncProgress(accountID, "folders", "正在同步文件夹目录…")
+
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		_ = store.UpdateAccountSyncStatus(accountID, "error", err.Error(), 0)
+		emitSyncProgress(accountID, "error", err.Error())
+		return SyncResult{}, err
+	}
+
+	var folders []Folder
+	viaEAS := false
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		folders, err = s.graphClient.ListFolders(ctx, acc.ID, acc.Endpoint, secret.AccessToken)
+	case ProviderExchangeEWS:
+		viaEAS, err = s.runEWSDual(ctx, acc,
+			func(c context.Context) error {
+				var eErr error
+				folders, eErr = s.ewsClient.ListFolders(c, acc.ID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password)
+				return eErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				var eErr error
+				folders, eErr = s.getEASClient().ListFolders(c, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return eErr
+			},
+		)
+	case ProviderExchangeEAS:
+		viaEAS = true
+		folders, err = s.getEASClient().ListFolders(ctx, acc.ID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议类型：%s", acc.Provider)
+	}
+	if err != nil {
+		_ = store.UpdateAccountSyncStatus(accountID, "error", err.Error(), 0)
+		emitSyncProgress(accountID, "error", err.Error())
+		return SyncResult{}, err
+	}
+	if hasEASFallback(acc) {
+		mergedFolders, mErr := store.UpsertFoldersDual(acc.ID, folders, viaEAS)
+		if mErr != nil {
+			return SyncResult{}, mErr
+		}
+		folders = mergedFolders
+	} else {
+		if err := store.UpsertFolders(folders); err != nil {
+			return SyncResult{}, err
+		}
+	}
+
+	// 内网 EWS 通道顺带同步 Outlook/OWA 主分类颜色列表（CategoryList），失败静默忽略不阻断收信
+	if acc.Provider == ProviderExchangeEWS && !viaEAS {
+		catCtx, catCancel := context.WithTimeout(ctx, 4*time.Second)
+		if presets, cErr := s.ewsClient.FetchCategoryList(catCtx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password); cErr == nil && len(presets) > 0 {
+			_ = store.UpsertCategoryPresets(acc.ID, presets)
+		}
+		catCancel()
+	}
+	if !viaEAS {
+		keepRemoteIDs := make([]string, 0, len(folders))
+		for _, f := range folders {
+			keepRemoteIDs = append(keepRemoteIDs, f.RemoteID)
+		}
+		_ = store.PruneStaleEmptyFolders(acc.ID, keepRemoteIDs)
+	}
+
+	// 优先仅同步收件箱（以及已发送）的滑动时间窗元数据；
+	// 对于 EAS 通道（FolderSync 本身不返回未读数），额外轻量同步收件箱直接子文件夹元数据，以在侧边栏展示未读角标。
+	syncedTotal := 0
+	hasMore := false
+	if viaEAS && acc.Provider == ProviderExchangeEWS {
+		emitSyncProgress(accountID, "messages", fmt.Sprintf("内网 EWS 不可达，已自动切换免 VPN (EAS) 拉取最近 %d 天元数据…", acc.SyncWindowDays))
+	} else {
+		emitSyncProgress(accountID, "messages", fmt.Sprintf("正在按需拉取最近 %d 天邮件元数据…", acc.SyncWindowDays))
+	}
+
+	inboxRemoteID := ""
+	for _, f := range folders {
+		if f.FolderType == "inbox" {
+			inboxRemoteID = f.RemoteID
+			break
+		}
+	}
+
+	easChildSynced := 0
+	syncedFolderIDs := make([]string, 0, 8)
+	for _, f := range folders {
+		isPrimary := f.FolderType == "inbox" || f.FolderType == "sent" || f.FolderType == "drafts"
+		isEASInboxChild := viaEAS &&
+			inboxRemoteID != "" &&
+			f.ParentRemoteID == inboxRemoteID &&
+			easChildSynced < 15
+		if !isPrimary && !isEASInboxChild {
+			continue
+		}
+		if isEASInboxChild {
+			easChildSynced++
+		}
+		page, pageViaEAS, pageErr := s.fetchFolderPageDual(ctx, acc, secret, f, "", 50)
+		if pageErr != nil {
+			if f.FolderType == "inbox" {
+				_ = store.UpdateAccountSyncStatus(accountID, "error", pageErr.Error(), 0)
+				emitSyncProgress(accountID, "error", pageErr.Error())
+				return SyncResult{}, pageErr
+			}
+			continue
+		}
+		if hasEASFallback(acc) {
+			if err := store.UpsertMessageSummariesDual(page.Messages, pageViaEAS); err != nil {
+				return SyncResult{}, err
+			}
+		} else {
+			if err := store.UpsertMessageSummaries(page.Messages); err != nil {
+				return SyncResult{}, err
+			}
+		}
+		s.saveFirstPageCursor(store, acc.Provider, f, page.NextCursor, page.HasMore, pageViaEAS)
+		syncedFolderIDs = append(syncedFolderIDs, f.ID)
+		syncedTotal += len(page.Messages)
+		if f.FolderType == "inbox" && page.HasMore {
+			hasMore = true
+		}
+	}
+
+	if acc.Provider == ProviderExchangeEAS {
+		store.RecalculateAccountFolderUnreadCounts(acc.ID)
+	} else if viaEAS {
+		for _, fid := range syncedFolderIDs {
+			store.RecalculateFolderUnreadCount(fid)
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	_ = store.UpdateAccountSyncStatus(accountID, "idle", "", now)
+	msg := fmt.Sprintf("已完成只读同步：更新 %d 个文件夹、%d 封近 %d 天邮件元数据", len(folders), syncedTotal, acc.SyncWindowDays)
+	if viaEAS && acc.Provider == ProviderExchangeEWS {
+		msg = fmt.Sprintf("已通过免 VPN 通道 (EAS) 同步：更新 %d 个文件夹、%d 封近 %d 天邮件", len(folders), syncedTotal, acc.SyncWindowDays)
+	}
+	emitSyncProgress(accountID, "done", msg)
+	s.RefreshDockBadge()
+	s.triggerAutoDecisionAsync(accountID)
+	return SyncResult{
+		AccountID:    accountID,
+		FolderCount:  len(folders),
+		SyncedCount:  syncedTotal,
+		HasMoreOlder: hasMore,
+		Message:      msg,
+	}, nil
+}
+
+// SyncFolder 只读刷新单个文件夹的滑动窗口元数据。
+func (s *MailService) SyncFolder(ctx context.Context, accountID, folderID string) (SyncResult, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SyncResult{}, err
+	}
+	acc, err := store.GetAccount(accountID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if acc.Paused {
+		return SyncResult{}, fmt.Errorf("账号「%s」已暂停使用，请先在设置中恢复", acc.Label)
+	}
+	folder, err := store.GetFolder(folderID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	page, viaEAS, err := s.fetchFolderPageDual(ctx, acc, secret, folder, "", 50)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if hasEASFallback(acc) {
+		if err := store.UpsertMessageSummariesDual(page.Messages, viaEAS); err != nil {
+			return SyncResult{}, err
+		}
+	} else {
+		if err := store.UpsertMessageSummaries(page.Messages); err != nil {
+			return SyncResult{}, err
+		}
+	}
+	s.saveFirstPageCursor(store, acc.Provider, folder, page.NextCursor, page.HasMore, viaEAS)
+	if acc.Provider == ProviderExchangeEAS || viaEAS {
+		store.RecalculateFolderUnreadCount(folder.ID)
+	}
+	s.RefreshDockBadge()
+	return SyncResult{
+		AccountID:    accountID,
+		FolderCount:  1,
+		SyncedCount:  len(page.Messages),
+		HasMoreOlder: page.HasMore,
+		Message:      fmt.Sprintf("已刷新「%s」，拉取 %d 封元数据", folder.DisplayName, len(page.Messages)),
+	}, nil
+}
+
+// LoadOlderMessages 按需向服务器翻页加载更早批次的邮件元数据（解决大邮箱不强迫一次拉全量的问题）。
+func (s *MailService) LoadOlderMessages(ctx context.Context, accountID, folderID string) (SyncResult, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SyncResult{}, err
+	}
+	acc, err := store.GetAccount(accountID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if acc.Paused {
+		return SyncResult{}, fmt.Errorf("账号「%s」已暂停使用，请先在设置中恢复", acc.Label)
+	}
+	folder, err := store.GetFolder(folderID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	// 加载更早邮件时放宽滑动时间窗（windowDays=0），按协议隔离游标格式确保跨 EWS/EAS 切换后仍能连贯翻页
+	localCount := store.CountLocalFolderMessages(folder.ID)
+	var page RemoteMessagePage
+	viaEAS := false
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		cursor := folder.NextCursor
+		windowDays := acc.SyncWindowDays
+		if cursor == "" {
+			windowDays = 0
+		}
+		page, err = s.graphClient.FetchFolderMessages(ctx, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, secret.AccessToken, windowDays, cursor, 50)
+	case ProviderExchangeEWS:
+		viaEAS, err = s.runEWSDual(ctx, acc,
+			func(c context.Context) error {
+				offset := localCount
+				if curOff, ok := parseEWSCursorOffset(folder.NextCursor); ok && curOff > offset {
+					offset = curOff
+				}
+				var eErr error
+				page, eErr = s.ewsClient.FetchFolderMessages(c, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, 0, strconv.Itoa(offset), 50)
+				return eErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				fldEASID := easFolderRemoteID(folder)
+				if fldEASID == "" {
+					return errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先点击同步")
+				}
+				var eErr error
+				page, eErr = s.fetchEASOlderBatch(c, store, acc, easSecret, folder, fldEASID)
+				return eErr
+			},
+		)
+	case ProviderExchangeEAS:
+		viaEAS = true
+		page, err = s.fetchEASOlderBatch(ctx, store, acc, secret, folder, folder.RemoteID)
+	default:
+		return SyncResult{}, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if hasEASFallback(acc) || viaEAS {
+		if err := store.UpsertMessageSummariesDual(page.Messages, viaEAS); err != nil {
+			return SyncResult{}, err
+		}
+	} else {
+		if err := store.UpsertMessageSummaries(page.Messages); err != nil {
+			return SyncResult{}, err
+		}
+	}
+	nextStoredCursor := encodeFolderCursor(acc.Provider, viaEAS, page.NextCursor)
+	if (acc.Provider == ProviderExchangeEAS || viaEAS) && page.NextCursor != "" && strings.HasPrefix(page.NextCursor, "w") {
+		nextStoredCursor = "eas:" + page.NextCursor
+	}
+	_ = store.UpdateFolderCursor(folder.ID, nextStoredCursor, page.HasMore)
+	if acc.Provider == ProviderExchangeEAS || viaEAS {
+		store.RecalculateFolderUnreadCount(folder.ID)
+	}
+	addedCount := store.CountLocalFolderMessages(folder.ID) - localCount
+	if addedCount < 0 {
+		addedCount = 0
+	}
+	msg := fmt.Sprintf("已按需加载更早的 %d 封邮件元数据", addedCount)
+	if addedCount == 0 && len(page.Messages) > 0 {
+		msg = fmt.Sprintf("已刷新更早批次（%d 封均已在本地）", len(page.Messages))
+	}
+	return SyncResult{
+		AccountID:    accountID,
+		FolderCount:  1,
+		SyncedCount:  addedCount,
+		HasMoreOlder: page.HasMore,
+		Message:      msg,
+	}, nil
+}
+
+func encodeFolderCursor(provider MailProviderType, viaEAS bool, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if viaEAS || provider == ProviderExchangeEAS {
+		return "eas:" + strings.TrimPrefix(raw, "eas:")
+	}
+	if provider == ProviderExchangeEWS {
+		return "ews:" + strings.TrimPrefix(raw, "ews:")
+	}
+	return raw
+}
+
+func parseEWSCursorOffset(cursor string) (int, bool) {
+	c := strings.TrimSpace(cursor)
+	if c == "" {
+		return 0, false
+	}
+	if strings.HasPrefix(c, "eas:") {
+		return 0, false
+	}
+	if strings.HasPrefix(c, "ews:") {
+		n, err := strconv.Atoi(strings.TrimPrefix(c, "ews:"))
+		return n, err == nil && n >= 0
+	}
+	// 兼容旧版无前缀 EWS 数字偏移量（排除 8 位以上的 EAS SyncKey）
+	if n, err := strconv.Atoi(c); err == nil && n >= 0 && n < 100000 {
+		return n, true
+	}
+	return 0, false
+}
+
+func parseEASCursorKey(cursor string) (syncKey string, windowDays int, hasWindow bool, ok bool) {
+	c := strings.TrimSpace(cursor)
+	if !strings.HasPrefix(c, "eas:") {
+		return "", 0, false, false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(c, "eas:"))
+	if rest == "" {
+		return "", 0, false, false
+	}
+	// 兼容新格式 eas:w0:<syncKey> 或 eas:w30:<syncKey>
+	if strings.HasPrefix(rest, "w") {
+		if idx := strings.Index(rest, ":"); idx > 1 {
+			if w, err := strconv.Atoi(rest[1:idx]); err == nil && w >= 0 {
+				k := strings.TrimSpace(rest[idx+1:])
+				if k != "" {
+					return k, w, true, true
+				}
+			}
+		}
+	}
+	return rest, 0, false, true
+}
+
+// saveFirstPageCursor 刷新首页时保存协议隔离游标，若原 EWS 游标已翻至更深页则不倒退覆盖。
+func (s *MailService) saveFirstPageCursor(store *MailStore, provider MailProviderType, folder Folder, rawNext string, hasMore bool, viaEAS bool) {
+	encoded := encodeFolderCursor(provider, viaEAS, rawNext)
+	if !viaEAS && provider == ProviderExchangeEWS {
+		if oldOff, ok := parseEWSCursorOffset(folder.NextCursor); ok {
+			if newOff, ok2 := parseEWSCursorOffset(encoded); ok2 && oldOff > newOff {
+				return
+			}
+		}
+	}
+	_ = store.UpdateFolderCursor(folder.ID, encoded, hasMore)
+}
+
+// fetchEASOlderBatch 在外网 EAS 通道下连续翻页，确保每次点击「加载更早邮件」都能跨越已有邮件拉回新一批历史邮件。
+func (s *MailService) fetchEASOlderBatch(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	secret AccountSecret,
+	folder Folder,
+	fldEASID string,
+) (RemoteMessagePage, error) {
+	cursor := ""
+	windowDays := 0 // 放宽至全部历史，突破 30 天时间窗限制
+	if easKey, savedWin, hasWin, ok := parseEASCursorKey(folder.NextCursor); ok && folder.HasMore {
+		cursor = easKey
+		if hasWin {
+			windowDays = savedWin
+		} else {
+			windowDays = acc.SyncWindowDays
+		}
+	}
+
+	knownLocalBefore := store.CountLocalFolderMessages(folder.ID)
+	var combined []MessageSummary
+	var lastPage RemoteMessagePage
+
+	// 最多跨越 8 页（每页 50 封），一旦发现超出当前本地已有历史的新邮件即立刻停止返回，兼顾连贯性与响应速度
+	for step := 0; step < 8; step++ {
+		p, err := s.getEASClient().FetchFolderMessages(
+			ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc),
+			secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey,
+			windowDays, cursor, 50, s.makeEASPolicyUpdater(acc.ID, secret),
+		)
+		if err != nil {
+			if step == 0 && cursor != "" {
+				// 旧 SyncKey 失效（Status 3 等）时自动重置为全历史从头翻页
+				cursor = ""
+				windowDays = 0
+				continue
+			}
+			if len(combined) > 0 {
+				break
+			}
+			return RemoteMessagePage{}, err
+		}
+		lastPage = p
+		combined = append(combined, p.Messages...)
+		if len(p.Messages) > 0 {
+			_ = store.UpsertMessageSummariesDual(p.Messages, true)
+		}
+		if store.CountLocalFolderMessages(folder.ID) > knownLocalBefore {
+			break
+		}
+		if !p.HasMore || strings.TrimSpace(p.NextCursor) == "" {
+			// 若刚才还在 30 天时间窗内且已经翻到底，自动切到全历史（windowDays=0）再尝试一次
+			if windowDays > 0 {
+				windowDays = 0
+				cursor = ""
+				continue
+			}
+			break
+		}
+		cursor = p.NextCursor
+	}
+	lastPage.Messages = combined
+	if strings.TrimSpace(lastPage.NextCursor) != "" {
+		lastPage.NextCursor = fmt.Sprintf("w%d:%s", windowDays, strings.TrimSpace(lastPage.NextCursor))
+	}
+	return lastPage, nil
+}
+
+// ListMessages 从本地 SQLite 毫秒级读取邮件列表并附带双层 AI 决策元数据。
+func (s *MailService) ListMessages(query MessageListQuery) ([]MessageSummary, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	list, err := store.ListMessages(query)
+	if err != nil {
+		return nil, err
+	}
+	return s.attachAIMetaToSummaries(store, list), nil
+}
+
+// ---- L2 正文按需拉取与 LRU 缓存 ----
+
+// hasMissingRecipientEmails 判断收件人/抄送人列表中是否存在仅有姓名却缺失真实邮箱地址的条目（常见于旧版 EWS FindItem DisplayTo 缓存）。
+func hasMissingRecipientEmails(to, cc []EmailAddress) bool {
+	for _, r := range to {
+		if strings.TrimSpace(r.Name) != "" && !strings.Contains(strings.TrimSpace(r.Email), "@") {
+			return true
+		}
+	}
+	for _, r := range cc {
+		if strings.TrimSpace(r.Name) != "" && !strings.Contains(strings.TrimSpace(r.Email), "@") {
+			return true
+		}
+	}
+	return false
+}
+
+// GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。
+func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (MessageDetail, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return MessageDetail{}, err
+	}
+	summary, err := store.GetMessageSummary(messageID)
+	if err != nil {
+		return MessageDetail{}, err
+	}
+	if aiMeta, ok, aErr := store.GetMessageAIMeta(messageID); aErr == nil && ok {
+		cp := aiMeta
+		summary.AI = &cp
+	}
+	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
+
+	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBody(messageID); err == nil && ok {
+		// 对历史仅缓存了 DisplayTo（无邮箱）的旧邮件，按需短超时补拉一次完整收件人/抄送人邮箱并持久化自愈
+		if hasMissingRecipientEmails(summary.To, summary.Cc) {
+			if acc, aErr := store.GetAccount(summary.AccountID); aErr == nil && !acc.Paused {
+				if secret, sErr := s.resolveValidSecret(ctx, acc); sErr == nil {
+					healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					if healed, hErr := s.fetchRemoteMessageBody(healCtx, store, acc, secret, summary); hErr == nil {
+						if len(healed.To) > 0 && !hasMissingRecipientEmails(healed.To, nil) {
+							summary.To = healed.To
+						}
+						if len(healed.Cc) > 0 && !hasMissingRecipientEmails(nil, healed.Cc) {
+							summary.Cc = healed.Cc
+						}
+						_ = store.UpdateMessageRecipients(summary.ID, healed.To, healed.Cc)
+					}
+					cancel()
+				}
+			}
+		}
+		atts, _ := store.ListAttachments(messageID)
+		summary.BodyCached = true
+		if bodyType == "html" && strings.Contains(strings.ToLower(bodyHTML), "cid:") {
+			bodyHTML = s.resolveInlineCIDImages(ctx, summary, bodyHTML, atts)
+		}
+		return MessageDetail{
+			MessageSummary:    summary,
+			BodyType:          bodyType,
+			BodyHTML:          bodyHTML,
+			BodyText:          bodyText,
+			Attachments:       atts,
+			Bcc:               store.GetCachedBodyBcc(messageID),
+			ThreadMessages:    threadMsgs,
+			FetchedFromRemote: false,
+		}, nil
+	}
+
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil {
+		return MessageDetail{}, err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return MessageDetail{}, err
+	}
+
+	remote, err := s.fetchRemoteMessageBody(ctx, store, acc, secret, summary)
+	if err != nil {
+		return MessageDetail{}, err
+	}
+
+	if err := store.SaveCachedBodyWithBcc(summary.ID, remote.BodyType, remote.BodyHTML, remote.BodyText, remote.Bcc, acc.MaxBodyCacheMB); err != nil {
+		return MessageDetail{}, err
+	}
+	if len(remote.To) > 0 || len(remote.Cc) > 0 {
+		_ = store.UpdateMessageRecipients(summary.ID, remote.To, remote.Cc)
+		if len(remote.To) > 0 && !hasMissingRecipientEmails(remote.To, nil) {
+			summary.To = remote.To
+		}
+		if len(remote.Cc) > 0 && !hasMissingRecipientEmails(nil, remote.Cc) {
+			summary.Cc = remote.Cc
+		}
+	}
+	if remote.IsAutomated {
+		_ = store.SetMessageAutomated(summary.ID, true)
+	}
+	if len(remote.Attachments) > 0 {
+		_ = store.UpsertAttachments(summary.ID, remote.Attachments)
+	}
+	atts, _ := store.ListAttachments(summary.ID)
+	summary.BodyCached = true
+	renderedHTML := remote.BodyHTML
+	if remote.BodyType == "html" && strings.Contains(strings.ToLower(renderedHTML), "cid:") {
+		renderedHTML = s.resolveInlineCIDImages(ctx, summary, renderedHTML, atts)
+	}
+	return MessageDetail{
+		MessageSummary:    summary,
+		BodyType:          remote.BodyType,
+		BodyHTML:          renderedHTML,
+		BodyText:          remote.BodyText,
+		Attachments:       atts,
+		Bcc:               remote.Bcc,
+		ThreadMessages:    threadMsgs,
+		FetchedFromRemote: true,
+	}, nil
+}
+
+func (s *MailService) fetchRemoteMessageBody(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	secret AccountSecret,
+	summary MessageSummary,
+) (RemoteBodyResult, error) {
+	var (
+		remote RemoteBodyResult
+		err    error
+	)
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		remote, err = s.graphClient.FetchMessageBody(ctx, acc.Endpoint, summary.ID, summary.RemoteID, secret.AccessToken)
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDual(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					// 刚切回内网且该邮件是外网收的，先回退走 EAS 或提示同步
+					return errors.New("dial tcp fallback")
+				}
+				var eErr error
+				remote, eErr = s.ewsClient.FetchMessageBody(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.ID, summary.RemoteID)
+				return eErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				var eErr error
+				remote, eErr = s.fetchEASMessageBodyWithSelfHeal(c, store, acc, easSecret, summary)
+				return eErr
+			},
+		)
+	case ProviderExchangeEAS:
+		remote, err = s.fetchEASMessageBodyWithSelfHeal(ctx, store, acc, secret, summary)
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	return remote, err
+}
+
+// resolveInlineCIDImages 按需解析邮件内联附件（cid:xxx）并替换为安全 data: URI，确保工作截屏与图表完整显示。
+func (s *MailService) resolveInlineCIDImages(ctx context.Context, summary MessageSummary, htmlBody string, atts []AttachmentMeta) string {
+	if len(atts) == 0 || !strings.Contains(strings.ToLower(htmlBody), "cid:") {
+		return htmlBody
+	}
+	out := htmlBody
+	for _, att := range atts {
+		cid := strings.Trim(strings.TrimSpace(att.ContentID), "<>")
+		if cid == "" {
+			continue
+		}
+		if att.SizeBytes > maxInlineImageBytes {
+			continue
+		}
+		if !strings.Contains(out, "cid:"+cid) && !strings.Contains(strings.ToLower(out), "cid:"+strings.ToLower(cid)) {
+			continue
+		}
+		var data []byte
+		if att.Downloaded && att.LocalPath != "" {
+			if raw, err := os.ReadFile(att.LocalPath); err == nil {
+				data = raw
+			}
+		}
+		if len(data) == 0 {
+			downloaded, err := s.DownloadAttachment(ctx, att.ID)
+			if err != nil || downloaded.LocalPath == "" {
+				continue
+			}
+			if raw, err := os.ReadFile(downloaded.LocalPath); err == nil {
+				data = raw
+			}
+		}
+		if len(data) == 0 {
+			continue
+		}
+		ct := att.ContentType
+		if ct == "" {
+			ct = mime.TypeByExtension(filepath.Ext(att.Name))
+		}
+		if ct == "" {
+			ct = "image/png"
+		}
+		dataURI := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data)
+		// 兼容标准 cid:xxx 以及部分系统发信模板误拼接的域名前缀畸形写法（如 https://portal.example.comcid:xxx）
+		cidPattern := regexp.MustCompile(`(?i)(?:https?://[^"'\s<>]*?)?cid:` + regexp.QuoteMeta(cid))
+		out = cidPattern.ReplaceAllLiteralString(out, dataURI)
+	}
+	return out
+}
+
+// ---- L3 附件按需下载与系统原生预览 ----
+
+// DownloadAttachment 按需下载单个附件到本地缓存目录并返回更新后的元信息。
+func (s *MailService) DownloadAttachment(ctx context.Context, attachmentID string) (AttachmentMeta, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	att, err := store.GetAttachment(attachmentID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	if att.Downloaded && att.LocalPath != "" {
+		return att, nil
+	}
+	summary, err := store.GetMessageSummary(att.MessageID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+
+	var payload []byte
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		payload, err = s.graphClient.DownloadAttachment(ctx, acc.Endpoint, summary.RemoteID, att.RemoteID, secret.AccessToken)
+	case ProviderExchangeEWS:
+		if hasEASFallback(acc) && isLikelyEASAttachmentID(att.RemoteID) {
+			easSecret := s.ensureEASSecretReady(acc, secret)
+			payload, err = s.getEASClient().DownloadAttachment(ctx, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, att.RemoteID, s.makeEASPolicyUpdater(acc.ID, easSecret))
+		} else {
+			_, err = s.runEWSDual(ctx, acc,
+				func(c context.Context) error {
+					var eErr error
+					payload, eErr = s.ewsClient.DownloadAttachment(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, att.RemoteID)
+					return eErr
+				},
+				func(c context.Context) error {
+					easSecret := s.ensureEASSecretReady(acc, secret)
+					fileRef := att.RemoteID
+					// 若当前附件记录存的是内网 EWS AttachmentId，外网下自动通过带自愈能力的 EAS ItemOperations 刷新附件 FileReference
+					if !isLikelyEASAttachmentID(fileRef) {
+						if bodyRes, bErr := s.fetchEASMessageBodyWithSelfHeal(c, store, acc, easSecret, summary); bErr == nil && len(bodyRes.Attachments) > 0 {
+							_ = store.UpsertAttachments(summary.ID, bodyRes.Attachments)
+							targetName := strings.TrimSpace(att.Name)
+							var nameMatches []AttachmentMeta
+							var nonInline []AttachmentMeta
+							for _, ra := range bodyRes.Attachments {
+								if !ra.IsInline {
+									nonInline = append(nonInline, ra)
+								}
+								if strings.EqualFold(strings.TrimSpace(ra.Name), targetName) {
+									nameMatches = append(nameMatches, ra)
+								}
+							}
+							if len(nameMatches) == 1 {
+								fileRef = nameMatches[0].RemoteID
+							} else if len(nameMatches) > 1 {
+								// EAS EstimatedDataSize 往往与 EWS 精确字节数略有偏差，取大小最接近者
+								best := nameMatches[0]
+								bestDiff := absInt64(best.SizeBytes - att.SizeBytes)
+								for _, cand := range nameMatches[1:] {
+									if d := absInt64(cand.SizeBytes - att.SizeBytes); d < bestDiff {
+										best = cand
+										bestDiff = d
+									}
+								}
+								fileRef = best.RemoteID
+							} else if len(nonInline) == 1 && !att.IsInline {
+								fileRef = nonInline[0].RemoteID
+							}
+						}
+					}
+					if !isLikelyEASAttachmentID(fileRef) {
+						return errors.New("未能在免 VPN 通道定位该附件，请先刷新邮件正文或连内网下载")
+					}
+					var eErr error
+					payload, eErr = s.getEASClient().DownloadAttachment(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fileRef, s.makeEASPolicyUpdater(acc.ID, easSecret))
+					return eErr
+				},
+			)
+		}
+	case ProviderExchangeEAS:
+		payload, err = s.getEASClient().DownloadAttachment(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, att.RemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+
+	localPath, err := store.SaveAttachmentFile(acc.ID, summary.ID, att.ID, att.Name, payload)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	att.LocalPath = localPath
+	att.Downloaded = true
+	return att, nil
+}
+
+// OpenAttachment 按需下载附件并用 macOS 原生方式预览/打开。
+func (s *MailService) OpenAttachment(ctx context.Context, attachmentID string) (AttachmentMeta, error) {
+	att, err := s.DownloadAttachment(ctx, attachmentID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	if err := mygo.Shell.PreviewItem(att.LocalPath); err != nil {
+		_ = mygo.Shell.OpenPath(att.LocalPath)
+	}
+	return att, nil
+}
+
+// RevealAttachment 在访达中定位已下载的本地附件缓存文件。
+func (s *MailService) RevealAttachment(ctx context.Context, attachmentID string) (AttachmentMeta, error) {
+	att, err := s.DownloadAttachment(ctx, attachmentID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	mygo.Shell.ShowItemInFolder(att.LocalPath)
+	return att, nil
+}
+
+// ---- 双轨搜索（本地 SQLite + Exchange 服务端历史全量检索） ----
+
+// SearchMessages 先在本地 SQLite 中秒级匹配，可选并发调用 Exchange 服务端全文检索覆盖多年历史邮件。
+func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (SearchResult, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SearchResult{}, err
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return SearchResult{Query: q, LocalMatches: []MessageSummary{}, RemoteMatches: []MessageSummary{}}, nil
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 25
+	}
+
+	localMatches, err := store.SearchLocal(req.AccountID, q, limit)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	res := SearchResult{
+		Query:         q,
+		LocalMatches:  localMatches,
+		RemoteMatches: []MessageSummary{},
+	}
+	if !req.IncludeRemote {
+		return res, nil
+	}
+
+	accounts, err := store.ListAccounts()
+	if err != nil {
+		return res, nil
+	}
+	localSeen := make(map[string]struct{}, len(localMatches))
+	for _, m := range localMatches {
+		localSeen[m.ID] = struct{}{}
+	}
+
+	var remoteErrs []string
+	for _, acc := range accounts {
+		if acc.Paused {
+			continue
+		}
+		if req.AccountID != "" && req.AccountID != "all" && acc.ID != req.AccountID {
+			continue
+		}
+		secret, secErr := s.resolveValidSecret(ctx, acc)
+		if secErr != nil {
+			remoteErrs = append(remoteErrs, fmt.Sprintf("%s: %s", acc.Label, secErr.Error()))
+			continue
+		}
+		folders, _ := store.ListFolders(acc.ID)
+		inboxFolderID := ""
+		for _, f := range folders {
+			if f.FolderType == "inbox" {
+				inboxFolderID = f.ID
+				break
+			}
+		}
+		if inboxFolderID == "" && len(folders) > 0 {
+			inboxFolderID = folders[0].ID
+		}
+
+		var remoteList []MessageSummary
+		var rErr error
+		viaEAS := false
+		switch acc.Provider {
+		case ProviderExchangeGraph:
+			remoteList, rErr = s.graphClient.SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.AccessToken, q, limit)
+		case ProviderExchangeEWS:
+			viaEAS, rErr = s.runEWSDual(ctx, acc,
+				func(c context.Context) error {
+					var eErr error
+					remoteList, eErr = s.ewsClient.SearchMessages(c, acc.ID, inboxFolderID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, q, limit)
+					return eErr
+				},
+				func(c context.Context) error {
+					easSecret := s.ensureEASSecretReady(acc, secret)
+					var eErr error
+					remoteList, eErr = s.getEASClient().SearchMessages(c, acc.ID, inboxFolderID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, q, limit, s.makeEASPolicyUpdater(acc.ID, easSecret))
+					return eErr
+				},
+			)
+		case ProviderExchangeEAS:
+			viaEAS = true
+			remoteList, rErr = s.getEASClient().SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, q, limit, s.makeEASPolicyUpdater(acc.ID, secret))
+		}
+		res.RemoteSearched = true
+		if rErr != nil {
+			remoteErrs = append(remoteErrs, fmt.Sprintf("%s: %s", acc.Label, rErr.Error()))
+			continue
+		}
+
+		// 将历史检索命中的轻量元数据记入本地表，这样用户点击后可直接走 GetMessageDetail 按需拉取正文
+		var persistable []MessageSummary
+		for _, item := range remoteList {
+			item.Source = "remote-search"
+			if item.FolderID == "" {
+				item.FolderID = inboxFolderID
+			}
+			if viaEAS && hasEASFallback(acc) {
+				// EAS Search 返回的 folderID 是 folderLocalID(accID, colID)，映射到已对齐的本地 folderID
+				for _, f := range folders {
+					if f.EASRemoteID != "" && folderLocalID(acc.ID, f.EASRemoteID) == item.FolderID {
+						item.FolderID = f.ID
+						break
+					}
+				}
+			}
+			if item.FolderID != "" {
+				persistable = append(persistable, item)
+			}
+			if _, exists := localSeen[item.ID]; !exists {
+				res.RemoteMatches = append(res.RemoteMatches, item)
+			}
+		}
+		if len(persistable) > 0 {
+			if hasEASFallback(acc) {
+				_ = store.UpsertMessageSummariesDual(persistable, viaEAS)
+			} else {
+				_ = store.UpsertMessageSummaries(persistable)
+			}
+		}
+	}
+	if len(remoteErrs) > 0 {
+		res.RemoteError = strings.Join(remoteErrs, "；")
+	}
+	return res, nil
+}
+
+// ---- 本地轻量状态整理与本地草稿（绝不修改或删除服务器邮件） ----
+
+// ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
+func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bool, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return false, err
+	}
+	next, err := store.ToggleLocalStar(messageID)
+	if err != nil {
+		return false, err
+	}
+	summary, sErr := store.GetMessageSummary(messageID)
+	if sErr != nil {
+		return next, nil
+	}
+	acc, aErr := store.GetAccount(summary.AccountID)
+	if aErr != nil || acc.ReadOnlyMode || acc.Paused {
+		return next, nil
+	}
+	secret, secErr := s.resolveValidSecret(ctx, acc)
+	if secErr != nil {
+		return next, nil
+	}
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		_ = s.graphClient.SetFlagStatus(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, next)
+	case ProviderExchangeEWS:
+		_, _ = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return nil
+				}
+				return s.ewsClient.SetFlagStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, next)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return nil
+				}
+				return s.getEASClient().SetFlagStatus(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, next, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		if folder, fErr := store.GetFolder(summary.FolderID); fErr == nil {
+			_ = s.getEASClient().SetFlagStatus(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, next, s.makeEASPolicyUpdater(acc.ID, secret))
+		}
+	}
+	return next, nil
+}
+
+// UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。
+func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID string, categories []string) ([]string, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	summary, err := store.GetMessageSummary(messageID)
+	if err != nil {
+		return nil, err
+	}
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	clean, err := store.UpdateMessageCategories(messageID, categories)
+	if err != nil {
+		return nil, err
+	}
+	if acc.ReadOnlyMode || acc.Paused {
+		return clean, nil
+	}
+	secret, sErr := s.resolveValidSecret(ctx, acc)
+	if sErr != nil {
+		return clean, nil
+	}
+	var syncErr error
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		syncErr = s.graphClient.UpdateCategories(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, clean)
+	case ProviderExchangeEWS:
+		_, syncErr = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return nil
+				}
+				return s.ewsClient.UpdateCategories(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, clean)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				return s.getEASClient().UpdateCategories(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, clean, s.makeEASPolicyUpdater(acc.ID, easSecret))
+			},
+		)
+	case ProviderExchangeEAS:
+		if folder, fErr := store.GetFolder(summary.FolderID); fErr == nil {
+			syncErr = s.getEASClient().UpdateCategories(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, clean, s.makeEASPolicyUpdater(acc.ID, secret))
+		}
+	}
+	if syncErr != nil {
+		return clean, fmt.Errorf("已更新本地标签，但同步至服务器失败：%w", syncErr)
+	}
+	return clean, nil
+}
+
+// ListCategoryPresets 返回从服务器 CategoryList 同步及本地已使用的分类颜色列表。
+func (s *MailService) ListCategoryPresets(accountID string) ([]CategoryPreset, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListCategoryPresets(accountID)
+}
+
+// RespondToMeeting 对会议邀请邮件执行接受、暂定或谢绝（同步至 Exchange 日历并发送回执）。
+func (s *MailService) RespondToMeeting(ctx context.Context, input RespondMeetingInput) (MeetingInfo, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return MeetingInfo{}, err
+	}
+	summary, err := store.GetMessageSummary(input.MessageID)
+	if err != nil {
+		return MeetingInfo{}, fmt.Errorf("未找到该会议邀请邮件：%w", err)
+	}
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil {
+		return MeetingInfo{}, err
+	}
+	if acc.Paused {
+		return MeetingInfo{}, errors.New("该账号当前已暂停使用，请先恢复账号后再回应会议邀请")
+	}
+	if acc.ReadOnlyMode {
+		return MeetingInfo{}, errors.New("该账号当前开启了「只读保护模式」，请先关闭只读保护后再回应会议邀请")
+	}
+	normResp := ""
+	switch strings.ToLower(strings.TrimSpace(input.Response)) {
+	case "accept", "accepted":
+		normResp = "accepted"
+	case "tentative":
+		normResp = "tentative"
+	case "decline", "declined":
+		normResp = "declined"
+	default:
+		return MeetingInfo{}, fmt.Errorf("不支持的会议回应类型：%s", input.Response)
+	}
+
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return MeetingInfo{}, err
+	}
+
+	callEASRespond := func(c context.Context, easSecret AccountSecret, folder Folder, easMsgID string) error {
+		ep := easEndpointForAccount(acc)
+		fldID := easFolderRemoteID(folder)
+		updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+		err := s.getEASClient().RespondMeeting(c, ep, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, easMsgID, normResp, updater)
+		if err != nil && (strings.Contains(err.Error(), "状态码 6") || strings.Contains(err.Error(), "状态码 8")) {
+			// 自动刷新子目录 ServerId 映射后再重试一次
+			if page, pErr := s.getEASClient().FetchFolderMessages(c, acc.ID, folder.ID, fldID, ep, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, updater); pErr == nil && len(page.Messages) > 0 {
+				_ = store.UpsertMessageSummariesDual(page.Messages, true)
+				if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+					if newEASID := easMessageRemoteID(refreshed); newEASID != "" {
+						return s.getEASClient().RespondMeeting(c, ep, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, newEASID, normResp, updater)
+					}
+				}
+			}
+		}
+		return err
+	}
+
+	switch acc.Provider {
+	case ProviderExchangeEWS:
+		_, err = s.runEWSDualWrite(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(summary.RemoteID, "eas:") {
+					return errors.New("该会议邀请系外网收取，请先在内网同步一次后再用 EWS 回应")
+				}
+				return s.ewsClient.RespondMeeting(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, normResp, input.Comment)
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				return callEASRespond(c, easSecret, folder, easMsgID)
+			},
+		)
+	case ProviderExchangeEAS:
+		folder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			return MeetingInfo{}, fmt.Errorf("未找到会议邮件所属目录：%w", fErr)
+		}
+		err = callEASRespond(ctx, secret, folder, summary.RemoteID)
+	default:
+		return MeetingInfo{}, errors.New("当前账号协议暂不支持直接回应会议邀请")
+	}
+	if err != nil {
+		return MeetingInfo{}, err
+	}
+	updated, err := store.UpdateMessageMeetingResponse(summary.ID, normResp)
+	if err != nil || updated == nil {
+		return MeetingInfo{MessageType: "request", UserResponse: normResp}, nil
+	}
+	return *updated, nil
+}
+
+func (s *MailService) SetLocalArchived(messageID string, archived bool) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	prev, prevErr := store.GetMessageSummary(messageID)
+	if err := store.SetLocalArchived(messageID, archived); err != nil {
+		return err
+	}
+	if prevErr == nil && !prev.IsRead && prev.LocalArchived != archived {
+		if archived {
+			store.AdjustFolderUnreadDelta(prev.FolderID, -1)
+		} else {
+			store.AdjustFolderUnreadDelta(prev.FolderID, 1)
+		}
+		s.RefreshDockBadge()
+	}
+	return nil
+}
+
+func (s *MailService) SetLocalSnoozed(messageID string, until string) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	return store.SetLocalSnoozed(messageID, until)
+}
+
+func (s *MailService) MarkLocalRead(messageID string, isRead bool) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	return store.MarkLocalRead(messageID, isRead)
+}
+
+func splitEmailAddresses(raw string) []string {
+	raw = strings.NewReplacer("；", ",", ";", ",", "，", ",", "\n", ",").Replace(raw)
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			continue
+		}
+		// 支持 "张三 <zhang@corp.com>" 格式
+		if lt := strings.LastIndex(item, "<"); lt >= 0 {
+			if gt := strings.Index(item[lt:], ">"); gt > 1 {
+				item = strings.TrimSpace(item[lt+1 : lt+gt])
+			}
+		}
+		if strings.Contains(item, "@") {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *MailService) cleanupDraftAfterSend(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, draftID string) {
+	id := strings.TrimSpace(draftID)
+	if id == "" {
+		return
+	}
+	var remoteID string
+	if existing, err := store.GetLocalDraft(id); err == nil {
+		remoteID = strings.TrimSpace(existing.RemoteID)
+		if remoteID != "" && !acc.ReadOnlyMode {
+			switch acc.Provider {
+			case ProviderExchangeGraph:
+				_ = s.graphClient.DeleteDraft(ctx, acc.Endpoint, secret.AccessToken, remoteID)
+			case ProviderExchangeEWS:
+				_ = s.ewsClient.DeleteDraft(ctx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, remoteID)
+			}
+		}
+	}
+	_ = store.DeleteLocalDraft(id)
+	// 同步清理本地服务器草稿索引中的对应记录，避免已发送的草稿重新出现在草稿箱列表
+	if remoteID != "" {
+		_ = store.DeleteDraftMessageByRemoteID(acc.ID, remoteID)
+	}
+}
+
+func (s *MailService) ListDrafts() ([]LocalDraft, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	return store.ListDrafts()
+}
+
+func (s *MailService) SaveDraft(draft LocalDraft) (LocalDraft, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return LocalDraft{}, err
+	}
+	return store.SaveDraft(draft)
+}
+
+// SyncDraftToServer 先保存草稿到本地 SQLite，再同步至 Exchange/Outlook 服务器「草稿」文件夹（绝不外发）。
+func (s *MailService) SyncDraftToServer(ctx context.Context, draft LocalDraft, bodyHTML string) (LocalDraft, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return LocalDraft{}, err
+	}
+	saved, err := store.SaveDraft(draft)
+	if err != nil {
+		return LocalDraft{}, err
+	}
+	acc, err := store.GetAccount(saved.AccountID)
+	if err != nil {
+		return saved, fmt.Errorf("未找到草稿对应账号：%w", err)
+	}
+	if acc.Paused {
+		return saved, errors.New("该账号当前已暂停使用，草稿已保存在本地但未同步至服务器")
+	}
+	if acc.ReadOnlyMode {
+		return saved, errors.New("该账号当前开启了「只读保护模式」，草稿已保存在本地但未同步至服务器")
+	}
+	secret, err := s.resolveValidSecret(ctx, acc)
+	if err != nil {
+		return saved, err
+	}
+
+	toList := splitEmailAddresses(saved.To)
+	ccList := splitEmailAddresses(saved.Cc)
+	bccList := splitEmailAddresses(saved.Bcc)
+
+	var remoteID string
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		remoteID, err = s.graphClient.SaveDraft(ctx, acc.Endpoint, secret.AccessToken, saved.RemoteID, toList, ccList, bccList, saved.Subject, saved.Body, bodyHTML)
+	case ProviderExchangeEWS:
+		_, useEAS := s.getTransportState(acc.ID)
+		if useEAS && hasEASFallback(acc) {
+			return saved, errors.New("已保存至本地草稿；当前处于外网免 VPN (EAS) 通道，Exchange ActiveSync 协议限制不支持直接写入服务器草稿箱，切回公司内网后可一键同步")
+		}
+		ewsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		remoteID, err = s.ewsClient.SaveDraft(ewsCtx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, saved.RemoteID, toList, ccList, bccList, saved.Subject, saved.Body, bodyHTML)
+		cancel()
+		if err != nil && hasEASFallback(acc) && isNetworkUnreachableError(err) {
+			return saved, errors.New("已保存至本地草稿；当前内网 EWS 不可达，切回公司内网后可一键同步到服务器草稿箱")
+		}
+	case ProviderExchangeEAS:
+		return saved, errors.New("已保存至本地草稿；Exchange ActiveSync (EAS) 协议不支持向服务器草稿箱写入，你可以直接在本机继续编辑并发送")
+	default:
+		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+	if err != nil {
+		return saved, err
+	}
+	saved.RemoteID = remoteID
+	saved.SyncedToServer = true
+	return store.SaveDraft(saved)
+}
+
+// ListServerDrafts 返回已同步到本地索引的服务器「草稿箱（drafts）」邮件列表，用于与本地草稿合并展示并支持直接续写。
+func (s *MailService) ListServerDrafts(accountID string) ([]MessageSummary, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := store.ListAccounts()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]MessageSummary, 0)
+	for _, acc := range accounts {
+		if acc.Paused {
+			continue
+		}
+		if accountID != "" && accountID != "all" && acc.ID != accountID {
+			continue
+		}
+		folders, fErr := store.ListFolders(acc.ID)
+		if fErr != nil {
+			continue
+		}
+		for _, f := range folders {
+			if f.FolderType != "drafts" {
+				continue
+			}
+			msgs, mErr := store.ListMessages(MessageListQuery{
+				AccountID: acc.ID,
+				FolderID:  f.ID,
+				View:      "folder",
+				Limit:     50,
+			})
+			if mErr == nil {
+				result = append(result, msgs...)
+			}
+		}
+	}
+	return result, nil
+}
+
+// OpenServerDraft 将服务器「草稿箱」中的一封远端草稿拉取正文并转换为可编辑的 LocalDraft，支持在撰写窗口直接续写并原地回写服务器。
+func (s *MailService) OpenServerDraft(ctx context.Context, messageID string) (LocalDraft, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return LocalDraft{}, err
+	}
+	detail, err := s.GetMessageDetail(ctx, messageID)
+	if err != nil {
+		return LocalDraft{}, fmt.Errorf("读取服务器草稿内容失败：%w", err)
+	}
+	formatAddrList := func(list []EmailAddress) string {
+		parts := make([]string, 0, len(list))
+		for _, r := range list {
+			email := strings.TrimSpace(r.Email)
+			name := strings.TrimSpace(r.Name)
+			if email != "" && name != "" && !strings.EqualFold(name, email) {
+				parts = append(parts, fmt.Sprintf("%s <%s>", name, email))
+			} else if email != "" {
+				parts = append(parts, email)
+			} else if name != "" {
+				parts = append(parts, name)
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
+	bodyText := strings.TrimSpace(detail.BodyText)
+	if bodyText == "" && strings.TrimSpace(detail.BodyHTML) != "" {
+		bodyText = stripHTMLToPlainText(detail.BodyHTML)
+	}
+	if bodyText == "" {
+		bodyText = strings.TrimSpace(detail.BodyPreview)
+	}
+	subj := detail.Subject
+	if subj == "（无主题）" {
+		subj = ""
+	}
+	// 如果本地已有对应同一 remoteId 的草稿，直接复用其 ID 避免重复条目
+	draftID := ""
+	if existingList, lErr := store.ListDrafts(); lErr == nil {
+		for _, ex := range existingList {
+			if ex.AccountID == detail.AccountID && ex.RemoteID != "" && ex.RemoteID == detail.RemoteID {
+				draftID = ex.ID
+				break
+			}
+		}
+	}
+	draft := LocalDraft{
+		ID:             draftID,
+		AccountID:      detail.AccountID,
+		To:             formatAddrList(detail.To),
+		Cc:             formatAddrList(detail.Cc),
+		Bcc:            formatAddrList(detail.Bcc),
+		Subject:        subj,
+		Body:           bodyText,
+		RemoteID:       detail.RemoteID,
+		SyncedToServer: !strings.HasPrefix(detail.RemoteID, "eas:"),
+		UpdatedAt:      time.Now().UnixMilli(),
+	}
+	// 保留原服务器草稿的附件引用（字节按需拉取），避免续写时丢失附件。
+	for _, att := range detail.Attachments {
+		if strings.TrimSpace(att.RemoteID) == "" && strings.TrimSpace(att.ID) == "" {
+			continue
+		}
+		draft.Attachments = append(draft.Attachments, DraftAttachmentRef{
+			Name:        att.Name,
+			ContentType: att.ContentType,
+			SizeBytes:   att.SizeBytes,
+			MessageID:   detail.ID,
+			RemoteID:    att.RemoteID,
+		})
+	}
+	return store.SaveDraft(draft)
+}
+
+func (s *MailService) DeleteLocalDraft(ctx context.Context, draftID string) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	if existing, gErr := store.GetLocalDraft(draftID); gErr == nil && strings.TrimSpace(existing.RemoteID) != "" {
+		if acc, aErr := store.GetAccount(existing.AccountID); aErr == nil && !acc.ReadOnlyMode {
+			if secret, secErr := s.resolveValidSecret(ctx, acc); secErr == nil {
+				switch acc.Provider {
+				case ProviderExchangeGraph:
+					_ = s.graphClient.DeleteDraft(ctx, acc.Endpoint, secret.AccessToken, existing.RemoteID)
+				case ProviderExchangeEWS:
+					_ = s.ewsClient.DeleteDraft(ctx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, existing.RemoteID)
+				}
+			}
+		}
+	}
+	return store.DeleteLocalDraft(draftID)
+}
+
+// ---- 缓存统计与本地清理 ----
+
+func (s *MailService) GetCacheStats() (CacheStats, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return CacheStats{}, err
+	}
+	return store.GetCacheStats()
+}
+
+func (s *MailService) ClearBodyCache() (CacheStats, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return CacheStats{}, err
+	}
+	if err := store.ClearBodyCache(); err != nil {
+		return CacheStats{}, err
+	}
+	return store.GetCacheStats()
+}
+
+func (s *MailService) ClearAttachmentCache() (CacheStats, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return CacheStats{}, err
+	}
+	if err := store.ClearAttachmentCache(); err != nil {
+		return CacheStats{}, err
+	}
+	return store.GetCacheStats()
+}
+
+// OpenExternalURL 使用系统默认浏览器打开安全的 HTTP/HTTPS 链接（例如 Graph Explorer 或 Entra 应用配置指引）。
+func (s *MailService) OpenExternalURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return errors.New("仅允许打开安全的 HTTP/HTTPS 链接")
+	}
+	return mygo.Shell.OpenExternal(parsed.String())
+}
+
+// PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。
+func (s *MailService) PrintMailHTML(ctx context.Context, title, htmlContent string) error {
+	if strings.TrimSpace(htmlContent) == "" {
+		return errors.New("待打印的邮件内容为空")
+	}
+	winTitle := strings.TrimSpace(title)
+	if winTitle == "" {
+		winTitle = "打印邮件"
+	} else {
+		winTitle = "打印预览 — " + winTitle
+	}
+	printWin := mygo.NewWindow(mygo.WindowOptions{
+		Title:  winTitle,
+		Width:  860,
+		Height: 760,
+	})
+	page := printWin.Page()
+	if page == nil {
+		printWin.Close()
+		return errors.New("初始化打印预览窗口失败")
+	}
+	var once sync.Once
+	page.OnDidFinishLoad(func() {
+		once.Do(func() {
+			// 等待字体与内嵌图片排版稳定后唤起原生打印对话框
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				page.Print()
+			}()
+		})
+	})
+	page.LoadHTML(htmlContent, "")
+	return nil
+}
+
+// ExportMailPDF 通过 macOS 原生保存对话框与离屏 WKWebView PrintToPDF 导出高清 A4 PDF（中文可复制可搜索）。
+func (s *MailService) ExportMailPDF(ctx context.Context, suggestedName, htmlContent string) (string, error) {
+	if strings.TrimSpace(htmlContent) == "" {
+		return "", errors.New("待导出的邮件内容为空")
+	}
+	baseName := sanitizeFileName(strings.TrimSpace(suggestedName))
+	if baseName == "" || baseName == "attachment.bin" {
+		baseName = "mail"
+	}
+	if !strings.HasSuffix(strings.ToLower(baseName), ".pdf") {
+		baseName += ".pdf"
+	}
+	defaultPath := baseName
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultPath = filepath.Join(home, "Downloads", baseName)
+	}
+
+	savePath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:            mygo.CallerWindow(ctx),
+		Title:             "将邮件导出为 PDF",
+		DefaultPath:       defaultPath,
+		CreateDirectories: true,
+		Filters: []mygo.FileFilter{
+			{Name: "PDF 文档", Extensions: []string{"pdf"}},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(savePath) == "" {
+		return "", nil
+	}
+	if !strings.HasSuffix(strings.ToLower(savePath), ".pdf") {
+		savePath += ".pdf"
+	}
+
+	hiddenWin := mygo.NewWindow(mygo.WindowOptions{
+		Title:  "导出 PDF",
+		Width:  860,
+		Height: 1120,
+		Hidden: true,
+	})
+	defer hiddenWin.Close()
+
+	page := hiddenWin.Page()
+	if page == nil {
+		return "", errors.New("初始化离屏 PDF 渲染窗口失败")
+	}
+	loadedCh := make(chan struct{}, 1)
+	var once sync.Once
+	page.OnDidFinishLoad(func() {
+		once.Do(func() {
+			loadedCh <- struct{}{}
+		})
+	})
+	page.LoadHTML(htmlContent, "")
+
+	select {
+	case <-loadedCh:
+		time.Sleep(120 * time.Millisecond)
+	case <-time.After(15 * time.Second):
+		return "", errors.New("渲染邮件内容超时，请重试")
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+
+	pdfBytes, err := page.PrintToPDF(mygo.PDFOptions{
+		PageSize:   mygo.PageA4,
+		Background: true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("生成 PDF 失败：%w", err)
+	}
+	if err := os.WriteFile(savePath, pdfBytes, 0o600); err != nil {
+		return "", fmt.Errorf("写入 PDF 文件失败：%w", err)
+	}
+	return savePath, nil
+}
+
+// ---- 内部辅助 ----
+
+func (s *MailService) resolveValidSecret(ctx context.Context, acc Account) (AccountSecret, error) {
+	secret, err := s.creds.LoadAccountSecret(acc.ID)
+	if err != nil {
+		return AccountSecret{}, err
+	}
+	// 如果是 OAuth 登录且 Token 临近过期（5 分钟内），使用 Refresh Token 静默续期
+	if acc.Provider == ProviderExchangeGraph && secret.AuthMode == "oauth" && secret.RefreshToken != "" {
+		if secret.ExpiresAt > 0 && time.Now().Add(5*time.Minute).UnixMilli() >= secret.ExpiresAt {
+			refreshed, rErr := s.graphClient.RefreshAccessToken(ctx, acc.TenantID, acc.ClientID, secret.RefreshToken)
+			if rErr == nil {
+				secret.AccessToken = refreshed.AccessToken
+				if refreshed.RefreshToken != "" {
+					secret.RefreshToken = refreshed.RefreshToken
+				}
+				secret.ExpiresAt = time.Now().Add(time.Duration(refreshed.ExpiresIn) * time.Second).UnixMilli()
+				_ = s.creds.SaveAccountSecret(acc.ID, secret)
+			}
+		}
+	}
+	return secret, nil
+}
+
+func (s *MailService) fetchFolderPageDual(ctx context.Context, acc Account, secret AccountSecret, folder Folder, cursor string, pageSize int) (RemoteMessagePage, bool, error) {
+	switch acc.Provider {
+	case ProviderExchangeGraph:
+		p, err := s.graphClient.FetchFolderMessages(ctx, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, secret.AccessToken, acc.SyncWindowDays, cursor, pageSize)
+		return p, false, err
+	case ProviderExchangeEWS:
+		var p RemoteMessagePage
+		viaEAS, err := s.runEWSDual(ctx, acc,
+			func(c context.Context) error {
+				if strings.HasPrefix(folder.RemoteID, "eas:") {
+					return errors.New("该文件夹尚未与内网 EWS 目录对齐，请先全量同步账号")
+				}
+				var eErr error
+				p, eErr = s.ewsClient.FetchFolderMessages(c, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, acc.SyncWindowDays, cursor, pageSize)
+				return eErr
+			},
+			func(c context.Context) error {
+				easSecret := s.ensureEASSecretReady(acc, secret)
+				fldEASID := easFolderRemoteID(folder)
+				if fldEASID == "" {
+					return errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先同步账号")
+				}
+				var eErr error
+				p, eErr = s.getEASClient().FetchFolderMessages(c, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return eErr
+			},
+		)
+		return p, viaEAS, err
+	case ProviderExchangeEAS:
+		p, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, secret))
+		return p, true, err
+	default:
+		return RemoteMessagePage{}, false, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
+	}
+}
+
+// resolveEASMessageTarget 在外网 EAS 通道操作一封可能由内网 EWS 先收下来的邮件时，自动解析或按需补齐其 EAS ServerId。
+func (s *MailService) resolveEASMessageTarget(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	summary MessageSummary,
+) (Folder, string, error) {
+	folder, err := store.GetFolder(summary.FolderID)
+	if err != nil {
+		return Folder{}, "", fmt.Errorf("未找到邮件所属目录：%w", err)
+	}
+	if easFolderRemoteID(folder) == "" {
+		// 目录尚未映射 EAS ID，拉一次 FolderSync 补齐目录映射
+		if fList, fErr := s.getEASClient().ListFolders(ctx, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, s.makeEASPolicyUpdater(acc.ID, easSecret)); fErr == nil {
+			_, _ = store.UpsertFoldersDual(acc.ID, fList, true)
+			if refreshed, gErr := store.GetFolder(summary.FolderID); gErr == nil {
+				folder = refreshed
+			}
+		}
+	}
+	fldEASID := easFolderRemoteID(folder)
+	if fldEASID == "" {
+		return Folder{}, "", errors.New("该文件夹暂未同步至免 VPN 通道，请先点击同步")
+	}
+
+	if easID := easMessageRemoteID(summary); easID != "" {
+		return folder, easID, nil
+	}
+
+	// 老内网邮件暂无 eas_remote_id：对该目录轻量执行一次 EAS 同步自动按 ConversationGUID/时间指纹补齐映射
+	if page, pErr := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, s.makeEASPolicyUpdater(acc.ID, easSecret)); pErr == nil && len(page.Messages) > 0 {
+		_ = store.UpsertMessageSummariesDual(page.Messages, true)
+		if updated, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+			if easID := easMessageRemoteID(updated); easID != "" {
+				return folder, easID, nil
+			}
+		}
+	}
+	return folder, "", errors.New("该历史邮件尚未在免 VPN 通道索引中定位，请先同步或在公司内网查看")
+}
+
+// fetchEASMessageBodyWithSelfHeal 拉取 EAS 正文并在命中状态码 6/8（过期 ServerId）时自动刷新目录映射或通过 Search LongId 自愈重试。
+func (s *MailService) fetchEASMessageBodyWithSelfHeal(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	summary MessageSummary,
+) (RemoteBodyResult, error) {
+	endpoint := easEndpointForAccount(acc)
+	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	folder, easMsgID, resolveErr := s.resolveEASMessageTarget(ctx, store, acc, easSecret, summary)
+	if resolveErr == nil {
+		fldEASID := easFolderRemoteID(folder)
+		res, err := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldEASID, summary.ID, easMsgID, updater)
+		if err == nil {
+			return res, nil
+		}
+		// 状态码 6 (Not found) / 8 (Object not found)：旧目录 SyncState 下的 ServerId 已失效，刷新该目录映射后立刻静默重试
+		if !strings.Contains(err.Error(), "状态码 6") && !strings.Contains(err.Error(), "状态码 8") {
+			return RemoteBodyResult{}, err
+		}
+		if page, pErr := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, updater); pErr == nil && len(page.Messages) > 0 {
+			_ = store.UpsertMessageSummariesDual(page.Messages, true)
+			if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+				if newEASID := easMessageRemoteID(refreshed); newEASID != "" {
+					if res2, err2 := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldEASID, summary.ID, newEASID, updater); err2 == nil {
+						return res2, nil
+					}
+				}
+			}
+		}
+		// 仍未定位（例如超出 30 天时间窗的历史邮件）：通过 Search(Mailbox) 换取持久 LongId 再拉正文
+		if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
+			return res3, nil
+		}
+		return RemoteBodyResult{}, err
+	}
+	// 初始解析未找到 eas_remote_id 时也尝试 Search LongId 兜底
+	if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
+		return res3, nil
+	}
+	return RemoteBodyResult{}, resolveErr
+}
+
+func (s *MailService) tryFetchEASBodyViaSearchLongID(
+	ctx context.Context,
+	acc Account,
+	easSecret AccountSecret,
+	summary MessageSummary,
+) (RemoteBodyResult, bool) {
+	q := strings.TrimSpace(summary.Subject)
+	if q == "" {
+		return RemoteBodyResult{}, false
+	}
+	endpoint := easEndpointForAccount(acc)
+	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	hits, err := s.getEASClient().SearchMessages(ctx, acc.ID, summary.FolderID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, q, 10, updater)
+	if err != nil || len(hits) == 0 {
+		return RemoteBodyResult{}, false
+	}
+	wantGUID := summary.ConversationGUID
+	if wantGUID == "" {
+		wantGUID = extractConversationGUID(summary.ConversationID)
+	}
+	for _, h := range hits {
+		hGUID := extractConversationGUID(h.ConversationID)
+		diff := h.ReceivedAt - summary.ReceivedAt
+		if diff < 0 {
+			diff = -diff
+		}
+		matched := (wantGUID != "" && hGUID == wantGUID && diff <= 5000) ||
+			(diff <= 3000 && strings.EqualFold(h.SenderEmail, summary.SenderEmail) && strings.TrimSpace(h.Subject) == q)
+		if !matched || strings.TrimSpace(h.RemoteID) == "" {
+			continue
+		}
+		// LongId 模式传空 folderRemoteID
+		if res, bErr := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, "", summary.ID, h.RemoteID, updater); bErr == nil {
+			return res, true
+		}
+	}
+	return RemoteBodyResult{}, false
+}
+
+func ensureSubjectPrefix(subject, prefix string) string {
+	s := strings.TrimSpace(subject)
+	p := strings.TrimSpace(prefix)
+	if s == "" {
+		return p
+	}
+	if strings.HasPrefix(strings.ToLower(s), strings.ToLower(p)) {
+		return s
+	}
+	return prefix + s
+}
+
+func buildEASReplyRecipients(selfEmail string, summary MessageSummary, replyAll bool, explicitTo, explicitCc []string) ([]string, []string) {
+	to := append([]string(nil), explicitTo...)
+	cc := append([]string(nil), explicitCc...)
+	if len(to) == 0 && strings.TrimSpace(summary.SenderEmail) != "" {
+		to = append(to, strings.TrimSpace(summary.SenderEmail))
+	}
+	if replyAll && len(explicitTo) == 0 && len(explicitCc) == 0 {
+		seen := make(map[string]struct{}, len(to)+4)
+		if self := strings.ToLower(strings.TrimSpace(selfEmail)); self != "" {
+			seen[self] = struct{}{}
+		}
+		for _, addr := range to {
+			seen[strings.ToLower(strings.TrimSpace(addr))] = struct{}{}
+		}
+		for _, r := range summary.To {
+			e := strings.TrimSpace(r.Email)
+			if e == "" {
+				continue
+			}
+			k := strings.ToLower(e)
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				cc = append(cc, e)
+			}
+		}
+		for _, r := range summary.Cc {
+			e := strings.TrimSpace(r.Email)
+			if e == "" {
+				continue
+			}
+			k := strings.ToLower(e)
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				cc = append(cc, e)
+			}
+		}
+	}
+	return to, cc
+}
+
+func (s *MailService) findDeletedFolderRemoteID(store *MailStore, accountID string, useEASField bool) string {
+	folders, err := store.ListFolders(accountID)
+	if err != nil {
+		return ""
+	}
+	for _, f := range folders {
+		if f.FolderType == "deleted" {
+			if useEASField {
+				return easFolderRemoteID(f)
+			}
+			return f.RemoteID
+		}
+	}
+	return ""
+}

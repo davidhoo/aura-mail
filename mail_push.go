@@ -1,0 +1,352 @@
+package main
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// PushStatus 描述单个账号实时推送（EAS Ping）的当前运行状态，供设置页展示。
+type PushStatus struct {
+	AccountID    string `json:"accountId"`
+	Mode         string `json:"mode"` // eas-push | poll | paused
+	Active       bool   `json:"active"`
+	HeartbeatSec int    `json:"heartbeatSec,omitempty"`
+	LastEventAt  int64  `json:"lastEventAt,omitempty"`
+	LastError    string `json:"lastError,omitempty"`
+}
+
+type pushWorkerHandle struct {
+	cancel context.CancelFunc
+	status PushStatus
+}
+
+// GetPushStatus 返回全部账号当前的实时推送 / 轮询状态。
+func (s *MailService) GetPushStatus() (map[string]PushStatus, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := store.ListAccounts()
+	if err != nil {
+		return nil, err
+	}
+	s.pushMu.RLock()
+	defer s.pushMu.RUnlock()
+
+	out := make(map[string]PushStatus, len(accounts))
+	for _, acc := range accounts {
+		if acc.Paused {
+			out[acc.ID] = PushStatus{AccountID: acc.ID, Mode: "paused", Active: false}
+			continue
+		}
+		if h, ok := s.pushWorkers[acc.ID]; ok && h != nil {
+			out[acc.ID] = h.status
+		} else {
+			out[acc.ID] = PushStatus{AccountID: acc.ID, Mode: "poll", Active: false}
+		}
+	}
+	return out, nil
+}
+
+func (s *MailService) setPushStatus(accountID string, update func(*PushStatus)) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	if h, ok := s.pushWorkers[accountID]; ok && h != nil {
+		update(&h.status)
+	}
+}
+
+func (s *MailService) stopAllPushWorkers() {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	for id, h := range s.pushWorkers {
+		if h != nil && h.cancel != nil {
+			h.cancel()
+		}
+		delete(s.pushWorkers, id)
+	}
+}
+
+// startEASPushSupervisor 周期性巡检账号列表，为使用 EAS 通道的活跃账号维护独立 Ping 长连接。
+func (s *MailService) startEASPushSupervisor(stopCh <-chan struct{}) {
+	reconcile := func() {
+		store, err := s.ensureStore()
+		if err != nil {
+			return
+		}
+		// 自动同步关闭（AutoSyncMinutes=0）时不建立 EAS 推送长连接，避免后台仍发起 Ping
+		if store.GetSyncSettings().AutoSyncMinutes <= 0 {
+			s.pushMu.Lock()
+			for id, h := range s.pushWorkers {
+				if h != nil && h.cancel != nil {
+					h.cancel()
+				}
+				delete(s.pushWorkers, id)
+			}
+			s.pushMu.Unlock()
+			return
+		}
+		accounts, err := store.ListAccounts()
+		if err != nil {
+			return
+		}
+		want := make(map[string]Account)
+		for _, acc := range accounts {
+			if acc.Paused {
+				continue
+			}
+			// 纯 EAS 账号，或双通道 EWS 账号已配置免 VPN EAS 且当前处于外网 EAS 通道
+			if acc.Provider == ProviderExchangeEAS {
+				want[acc.ID] = acc
+			} else if hasEASFallback(acc) {
+				active, useEAS := s.getTransportState(acc.ID)
+				if useEAS || active == "eas" {
+					// 后台静默 TCP 探测内网 EWS 是否已恢复（如刚连上公司 VPN），恢复则自动无感切回内网 EWS
+					if probeEWSReachable(acc.Endpoint) {
+						s.markTransportActive(acc.ID, "ews", 0)
+						_ = MailUpdated.Broadcast("transport-ews-restored")
+						continue
+					}
+					want[acc.ID] = acc
+				}
+			}
+		}
+
+		s.pushMu.Lock()
+		if s.pushWorkers == nil {
+			s.pushWorkers = make(map[string]*pushWorkerHandle)
+		}
+		// 停止不再需要 EAS Push 的 worker
+		for id, h := range s.pushWorkers {
+			if _, ok := want[id]; !ok {
+				if h != nil && h.cancel != nil {
+					h.cancel()
+				}
+				delete(s.pushWorkers, id)
+			}
+		}
+		// 为新出现的 EAS 账号拉起独立 Ping 循环
+		for id, acc := range want {
+			if _, exists := s.pushWorkers[id]; exists {
+				continue
+			}
+			wCtx, cancel := context.WithCancel(context.Background())
+			s.pushWorkers[id] = &pushWorkerHandle{
+				cancel: cancel,
+				status: PushStatus{
+					AccountID:    id,
+					Mode:         "eas-push",
+					Active:       true,
+					HeartbeatSec: 480,
+				},
+			}
+			go s.runEASPushLoop(wCtx, acc.ID)
+		}
+		s.pushMu.Unlock()
+	}
+
+	reconcile()
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			s.stopAllPushWorkers()
+			return
+		case <-ticker.C:
+			reconcile()
+		}
+	}
+}
+
+func (s *MailService) runEASPushLoop(ctx context.Context, accountID string) {
+	heartbeatSec := 480
+	backoff := 5 * time.Second
+	const maxBackoff = 90 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		store, err := s.ensureStore()
+		if err != nil {
+			return
+		}
+		acc, err := store.GetAccount(accountID)
+		if err != nil || acc.Paused {
+			return
+		}
+		folders, err := store.ListFolders(accountID)
+		if err != nil || len(folders) == 0 {
+			if !sleepWithContext(ctx, 15*time.Second) {
+				return
+			}
+			continue
+		}
+		var inbox Folder
+		for _, f := range folders {
+			if f.FolderType == "inbox" {
+				inbox = f
+				break
+			}
+		}
+		inboxEASID := easFolderRemoteID(inbox)
+		if inbox.ID == "" || inboxEASID == "" {
+			if !sleepWithContext(ctx, 20*time.Second) {
+				return
+			}
+			continue
+		}
+
+		secret, err := s.resolveValidSecret(ctx, acc)
+		if err != nil {
+			if !sleepWithContext(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		easSecret := s.ensureEASSecretReady(acc, secret)
+		endpoint := easEndpointForAccount(acc)
+
+		s.setPushStatus(accountID, func(st *PushStatus) {
+			st.Mode = "eas-push"
+			st.Active = true
+			st.HeartbeatSec = heartbeatSec
+			st.LastError = ""
+		})
+
+		res, err := s.getEASClient().Ping(
+			ctx,
+			endpoint,
+			easSecret.Username,
+			easSecret.Password,
+			easSecret.DeviceID,
+			easSecret.ProtocolVersion,
+			easSecret.PolicyKey,
+			[]string{inboxEASID},
+			heartbeatSec,
+			s.makeEASPolicyUpdater(accountID, easSecret),
+		)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.setPushStatus(accountID, func(st *PushStatus) {
+				st.Active = false
+				st.LastError = err.Error()
+			})
+			if !sleepWithContext(ctx, backoff) {
+				return
+			}
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
+			continue
+		}
+
+		// 连接健康，重置退避时间
+		backoff = 5 * time.Second
+		s.setPushStatus(accountID, func(st *PushStatus) {
+			st.Active = true
+			st.LastEventAt = time.Now().UnixMilli()
+			st.LastError = ""
+		})
+
+		switch res.Status {
+		case "1", "":
+			// 心跳到期无变更，立即续订
+			continue
+		case "5":
+			// 服务器要求调整心跳区间
+			if res.HeartbeatInterval >= 60 && res.HeartbeatInterval <= 1800 {
+				heartbeatSec = res.HeartbeatInterval
+				s.setPushStatus(accountID, func(st *PushStatus) {
+					st.HeartbeatSec = heartbeatSec
+				})
+			}
+			continue
+		case "2":
+			// 收到服务器实时新邮件变更推送：1 秒内执行收件箱增量拉取与通知！
+			s.handleEASPushFolderChange(ctx, store, acc, easSecret, inbox)
+		case "7":
+			// 目录层级失效：静默刷新目录树
+			if fList, fErr := s.getEASClient().ListFolders(ctx, acc.ID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, s.makeEASPolicyUpdater(accountID, easSecret)); fErr == nil {
+				if hasEASFallback(acc) {
+					_, _ = store.UpsertFoldersDual(acc.ID, fList, true)
+				} else {
+					_ = store.UpsertFolders(fList)
+				}
+			}
+		default:
+			if !sleepWithContext(ctx, 15*time.Second) {
+				return
+			}
+		}
+	}
+}
+
+func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *MailStore, acc Account, easSecret AccountSecret, inbox Folder) {
+	syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+	page, err := s.getEASClient().FetchFolderMessages(
+		syncCtx,
+		acc.ID,
+		inbox.ID,
+		easFolderRemoteID(inbox),
+		easEndpointForAccount(acc),
+		easSecret.Username,
+		easSecret.Password,
+		easSecret.DeviceID,
+		easSecret.ProtocolVersion,
+		easSecret.PolicyKey,
+		acc.SyncWindowDays,
+		"",
+		25,
+		s.makeEASPolicyUpdater(acc.ID, easSecret),
+	)
+	if err != nil {
+		return
+	}
+	var newlyArrived []MessageSummary
+	for _, m := range page.Messages {
+		checkID := m.EASRemoteID
+		if checkID == "" {
+			checkID = m.RemoteID
+		}
+		if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
+			newlyArrived = append(newlyArrived, m)
+		}
+	}
+	if len(page.Messages) > 0 {
+		if hasEASFallback(acc) {
+			_ = store.UpsertMessageSummariesDual(page.Messages, true)
+		} else {
+			_ = store.UpsertMessageSummaries(page.Messages)
+		}
+		store.RecalculateFolderUnreadCount(inbox.ID)
+	}
+	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+	_ = MailUpdated.Broadcast("eas-push")
+	s.triggerAutoDecisionAsync(acc.ID)
+	s.notifyNewMessages(newlyArrived, true)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// ensurePushMuPlaceholder 确保 sync 包被使用（实际锁字段定义在 MailService）。
+var _ sync.Locker = (*sync.Mutex)(nil)
