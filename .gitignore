@@ -6,6 +6,7 @@ dist-ssr/
 build/
 out/
 release/
+_site/
 *.local
 *.tsbuildinfo
 

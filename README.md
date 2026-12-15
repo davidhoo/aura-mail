@@ -2,12 +2,15 @@
 
 > 面向 AI 原生工作流设计的 macOS 桌面工作邮件客户端：Apple 原生通透美学 + 纯 Go 多协议 Exchange 同步引擎 + 双层 AI 推理工作台。
 
+[![Docs](https://img.shields.io/badge/Docs-新手完全指南-2563eb?logo=gitbook&logoColor=white)](https://liuweifeng.github.io/aura-mail/)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-000000?logo=apple)](https://github.com/liuweifeng/aura-mail/releases)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）与可选的双层本地/内网 AI 模型。
+> **📖 完整图文新手指南与配置教程（零基础上手）**：[https://liuweifeng.github.io/aura-mail/](https://liuweifeng.github.io/aura-mail/)
+
+**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）与完全可选的本机/内网 AI 邮件助手。
 
 ![Aura Mail 今日聚焦与 AI 阅读器主界面](./docs/screenshots/01-today-briefing.png)
 
@@ -20,8 +23,8 @@
 | 收件箱时间线 & 会议邀请卡片 | Markdown 分栏撰信 & AI 扩写润色 |
 | :---: | :---: |
 | ![收件箱时间线与会议邀请](./docs/screenshots/02-inbox-meeting.png) | ![Markdown 撰信与 AI 润色](./docs/screenshots/03-compose-ai.png) |
-| **AI 双层推理引擎 & 纯内网硬隔离** | **外观与字体实时排版定制** |
-| ![AI 双层推理设置](./docs/screenshots/04-settings-ai.png) | ![外观与字体定制](./docs/screenshots/05-settings-appearance.png) |
+| **AI 邮件助手 & 纯内网硬隔离** | **外观与字体实时排版定制** |
+| ![AI 邮件助手设置](./docs/screenshots/04-settings-ai.png) | ![外观与字体定制](./docs/screenshots/05-settings-appearance.png) |
 
 ---
 
@@ -34,14 +37,14 @@
 - **单账号双通道无缝容灾**：内网优先走高速 EWS，离开内网或未连 VPN 自动无感切至 EAS，共享同一套本地 SQLite 索引、附件缓存与系统钥匙串凭据；所有写操作严格防止超时重复发信。
 - **完整办公协同能力**：服务器草稿箱双向同步与续写（保留密送与附件）、会议邀请卡片一键回应（接受/暂定/谢绝）、外出自动回复（OOF）、富文本 HTML 签名与内联插图、原生 A4 PDF 打印导出。
 
-### 2. 今日聚焦 & AI 双层推理引擎（可选启用）
-- **今日聚焦工作台**：自动区分「待你行动 / 系统待办 / 跟进雷达（等 TA 回复超期浮现）/ CC 与系统噪音折叠简报」，并支持一键切回经典「全部收件箱」。
-- **System 1 + System 2 双层架构**：
-  - **System 1（TypeSafe System One 协议）**：毫秒级批量分类、意图判断与优先级标注。
-  - **System 2（OpenAI 兼容 Chat Completions，支持多模态图文）**：阅读深度摘要、一句话核心诉求、快捷意图回复草稿与撰写扩写润色；支持接入 Ollama、vLLM、LM Studio 或企业内网 AI 网关。
+### 2. 今日聚焦 & AI 邮件助手（完全可选）
+- **今日聚焦工作台**：自动区分「待你行动 / 系统待办 / 跟进雷达（等 TA 回复超期浮现）/ CC 与系统噪音折叠简报」，并支持一键切回经典「收件箱」。
+- **两个可独立配置的 AI 助手（不配置也能 100% 正常收发邮件）**：
+  - **阅读摘要与写信助手（推荐先配）**：提炼长邮件要点、识别纯图通知、提供快捷回复建议及写信扩写润色；支持一键填入 **Ollama、LM Studio、DeepSeek 或企业内网 OpenAI 兼容网关**。
+  - **邮件智能分类服务（可选进阶）**：毫秒级整理收件箱，自动识别待行动、系统待办、仅抄送与通知邮件。
 - **安全与隐私红线**：
-  - **Draft-Only（严禁自动外发/删除）**：AI 最高写入权限仅为生成草稿，所有发送/删除必须由用户在界面显式确认。
-  - **纯内网硬隔离**：开启后底层 HTTP 客户端在 `DialContext`（单次 DNS 解析 + 直拨回环/私网 IP）与 `CheckRedirect` 层强制拦截公网地址，并禁用系统代理。
+  - **绝不自动发信或删除**：AI 最高权限仅限生成草稿，所有发送/删除必须由用户在界面显式确认。
+  - **仅限本机与公司内网（硬隔离）**：默认开启，底层网络层执行单次 DNS 校验 + 直拨私网/回环 IP、禁止外部重定向并禁用系统代理。
   - **macOS Keychain 加密存储**：所有邮箱密码、Token 与 AI API Key 仅存系统钥匙串（服务名 `net.liuweifeng.auramail`），绝不明文落盘。
 
 ### 3. Apple 原生通透美学与全键盘审阅流
@@ -70,9 +73,11 @@
 
 ## 快速配置
 
-1. 启动后按 `⌘,` 打开设置中心，在 **「邮件账号」** 添加你的 Exchange（EWS / ActiveSync）或 Microsoft 365 / Outlook（Graph OAuth）账号。
+> 完整图文手把手指南请直接访问 **[Aura Mail 新手官网](https://liuweifeng.github.io/aura-mail/)**。
+
+1. 启动后按 `⌘,` 打开设置中心，在 **「邮箱账号」** 选择邮箱类型，填写 2–3 项必填信息即可连接（可选参数已默认折叠）。
 2. 如需开启双通道容灾，可在已添加的 EWS 账号卡片中点击 **「开启免 VPN 备用通道」** 绑定 ActiveSync 地址。
-3. AI 引擎默认关闭；如需使用，可在 **「AI 与双层模型」** 中开启，填入你的本机或企业内网 OpenAI 兼容网关 / System One 决策服务地址并测试连通（若使用公网模型服务，请先关闭「纯内网硬隔离」）。
+3. **AI 助手默认关闭**，不配置也能正常收发全部邮件；如需开启，前往 **「设置 → AI 助手」** 选择本机 Ollama / LM Studio / DeepSeek 等一键预设并点击「测试连接」即可。
 
 ---
 
@@ -150,7 +155,9 @@ aura-mail/
 
 ## 相关文档
 
+- [新手完全指南官网（GitHub Pages）](https://liuweifeng.github.io/aura-mail/)
 - [系统架构设计](./docs/ARCHITECTURE.md)
+- [发布流程与代码签名](./docs/RELEASE_AND_SIGNING.md)
 - [更新日志](./CHANGELOG.md)
 - [参与贡献](./CONTRIBUTING.md)
 - [安全政策](./SECURITY.md)

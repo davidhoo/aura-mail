@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aura Mail — 新手完全指南与产品文档</title>
+    <meta
+      name="description"
+      content="Aura Mail 是面向 macOS（Apple Silicon M1–M6 & Intel）的开源现代邮件客户端：先看今天真正要处理的事，支持 Exchange 双通道免 VPN 收发与可选 AI 邮件助手。"
+    />
+    <link rel="icon" type="image/png" href="./assets/icon.png" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <!-- 顶部通透导航 -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#top">
+          <img class="brand-icon" src="./assets/icon.png" alt="Aura Mail 图标" />
+          <span>Aura Mail</span>
+          <span class="brand-tag">新手完全指南</span>
+        </a>
+
+        <div class="topbar-actions">
+          <div class="search-box">
+            <span class="search-icon">⌕</span>
+            <input id="doc-search" type="search" placeholder="搜索功能、配置、报错…" aria-label="搜索文档" />
+          </div>
+          <a
+            class="btn btn-ghost"
+            href="https://github.com/liuweifeng/aura-mail"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+          <a
+            class="btn btn-accent"
+            href="https://github.com/liuweifeng/aura-mail/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            免费下载 macOS 版
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <div class="layout" id="top">
+      <!-- 左侧吸顶目录 -->
+      <aside class="sidebar" aria-label="文档导航">
+        <div class="sidebar-group-title">快速认识</div>
+        <a class="nav-link active" href="#intro">这是什么 & 适合谁</a>
+        <a class="nav-link" href="#install">下载与首次打开</a>
+
+        <div class="sidebar-group-title">核心功能</div>
+        <a class="nav-link" href="#features">界面与功能地图</a>
+        <a class="nav-link" href="#shortcuts">全键盘快捷键</a>
+
+        <div class="sidebar-group-title">手把手配置</div>
+        <a class="nav-link" href="#setup-mail">接入公司 / 个人邮箱</a>
+        <a class="nav-link" href="#setup-ai">配置 AI 邮件助手（可选）</a>
+
+        <div class="sidebar-group-title">安心与排障</div>
+        <a class="nav-link" href="#privacy">隐私与安全承诺</a>
+        <a class="nav-link" href="#faq">常见问题（FAQ）</a>
+      </aside>
+
+      <!-- 右侧文档主体 -->
+      <main class="content">
+        <div id="search-empty" class="search-empty">
+          没有找到匹配的内容，请换个关键词（例如「免 VPN」「Ollama」「首次打开」「快捷键」）。
+        </div>
+
+        <!-- Hero 首屏 -->
+        <section class="hero" data-searchable>
+          <div class="hero-badge">✦ 开源 · 免费 · 专为 macOS 打造（Apple Silicon M1–M6 &amp; Intel）</div>
+          <h1>像有一位细心助理，帮你把工作邮箱理得明明白白</h1>
+          <p class="hero-desc">
+            <strong>Aura Mail</strong> 是一款追求 Apple 原生通透手感的 macOS 邮箱客户端。它不强迫你在上百封抄送和通知里翻找重要邮件，而是先把「今天真正需要你处理的事」摆在眼前；同时支持公司邮箱免 VPN 随时收发，以及完全可选的本地/内网 AI 助手。
+          </p>
+          <div class="hero-cta">
+            <a
+              class="btn btn-accent"
+              href="https://github.com/liuweifeng/aura-mail/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              下载 macOS 安装包（DMG）
+            </a>
+            <a class="btn btn-primary" href="#setup-mail">5 分钟配通邮箱 →</a>
+            <a class="btn btn-ghost" href="#setup-ai">了解 AI 助手怎么配</a>
+          </div>
+          <div class="hero-shot">
+            <img
+              data-zoom
+              src="./assets/screenshots/01-today-briefing.png"
+              alt="Aura Mail 今日聚焦与 AI 阅读器主界面（虚构示例数据）"
+            />
+          </div>
+          <div class="caption">点击任意截图可放大查看 · 全站截图均基于虚构示例数据渲染</div>
+        </section>
+
+        <!-- 一、这是什么 & 适合谁 -->
+        <section class="section" id="intro" data-searchable>
+          <div class="section-kicker">01 · 一分钟读懂</div>
+          <h2>Aura Mail 是什么？适合哪些人用？</h2>
+          <p class="section-lead">
+            传统邮件客户端（Apple Mail、Outlook）只是把所有邮件按时间堆成一个长列表——重要审批、同事提问、群发抄送、系统报警全混在一起。Aura Mail 用三个简单原则彻底改变这件事：
+          </p>
+
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-title">
+                <span>🎯 先看要紧事</span>
+                <span class="pill pill-blue">今日聚焦</span>
+              </div>
+              <p>
+                打开邮箱先看到「待你行动」「系统待办」和「发出去超 48 小时还没回的邮件」，抄送和自动通知自动折叠不打扰，随时也能一键切回传统「收件箱」。
+              </p>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>📶 出差回家不断线</span>
+                <span class="pill pill-teal">双通道</span>
+              </div>
+              <p>
+                在公司连内网走高速 Exchange，回家或出差没开 VPN 时约 4 秒自动无缝切到手机同步通道（ActiveSync），同一个账号，不重复下载邮件。
+              </p>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span>🛡️ AI 帮忙不越权</span>
+                <span class="pill pill-emerald">完全可选</span>
+              </div>
+              <p>
+                不配 AI 也能 100% 正常收发邮件。开启后可连你本机 Ollama 或公司内网大模型帮总结、起草回复，<strong>绝不会自动发信或删除邮件</strong>。
+              </p>
+            </div>
+          </div>
+
+          <div class="callout callout-info">
+            <strong>最适合谁使用？</strong>
+            每天收到几十到上百封公司 Exchange / Outlook / Microsoft 365 邮件的 macOS 用户——尤其是经常在公司内网与外出办公间切换、希望兼顾隐私合规与高效处理邮件的同学。
+          </div>
+        </section>
+
+        <!-- 二、下载与首次打开 -->
+        <section class="section" id="install" data-searchable>
+          <div class="section-kicker">02 · 下载与安装</div>
+          <h2>3 步完成安装（含 macOS 首次打开提示处理）</h2>
+          <p class="section-lead">
+            整个安装包仅约 10 MB，免安装额外运行时，拖入应用程序文件夹即可启动。
+          </p>
+
+          <ol class="steps">
+            <li class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <strong>确认你的 Mac 芯片类型并下载安装包</strong>
+                <p>
+                  点击屏幕左上角 <strong> 苹果菜单 → 关于本机</strong> 查看「芯片 / 处理器」：
+                  <br />• 显示 <strong>Apple M1 / M2 / M3 / M4 / M5 / M6</strong>（任一 M 系列）→ 下载 <code>aura-mail-x.y.z-arm64.dmg</code>
+                  <br />• 显示 <strong>Intel</strong> → 下载 <code>aura-mail-x.y.z-amd64.dmg</code>
+                  <br />前往 <a href="https://github.com/liuweifeng/aura-mail/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases 最新版页面</a> 获取。
+                </p>
+              </div>
+            </li>
+
+            <li class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <strong>双击 DMG，将 Aura Mail 拖入 Applications</strong>
+                <p>打开下载好的 <code>.dmg</code> 文件，把 <strong>Aura Mail.app</strong> 图标拖到右侧的 <strong>Applications（应用程序）</strong> 文件夹中即可完成安装。</p>
+              </div>
+            </li>
+
+            <li class="step-item">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <strong>首次打开遇到「无法验证开发者」提示怎么办？（只需做一次）</strong>
+                <p>
+                  Aura Mail 作为个人免费开源项目，目前使用项目固定的自签名代码签名证书（未购买 Apple 付费公证服务），所以从浏览器下载后<strong>第一次打开</strong>会被 macOS 拦一下。以下两种方法任选其一放行一次即可：
+                </p>
+                <p style="margin-top: 8px;">
+                  <strong>方法 A（点鼠标，最简单）：</strong> 打开「访达 → 应用程序」，<strong>右键点击</strong> <code>Aura Mail.app</code> → 点菜单里的「打开」→ 在弹窗中再点一次「打开」。
+                </p>
+                <p style="margin-top: 8px;">
+                  <strong>方法 B（终端一行命令）：</strong> 打开「终端」粘贴并回车，之后就可以正常双击打开：
+                </p>
+                <div class="code-block">
+                  <button class="copy-btn" type="button">复制</button>
+                  <pre>xattr -dr com.apple.quarantine "/Applications/Aura Mail.app"</pre>
+                </div>
+              </div>
+            </li>
+          </ol>
+
+          <div class="callout callout-tip">
+            <strong>小知识：为什么以后升级不需要反复重授权钥匙串？</strong>
+            我们每次自动发版都使用同一张固定签名证书和固定包名 <code>net.liuweifeng.auramail</code>，因此跨版本覆盖安装时，macOS 能认出是同一个应用，钥匙串里的账号密码授权不会丢失。
+          </div>
+        </section>
+
+        <!-- 三、核心功能地图 -->
+        <section class="section" id="features" data-searchable>
+          <div class="section-kicker">03 · 功能一览</div>
+          <h2>每个功能在哪、能帮你省什么力？</h2>
+          <p class="section-lead">
+            Aura Mail 采用清爽的三栏布局（左：导航与账号 / 中：邮件列表或今日聚焦 / 右：阅读与操作），下面带你 2 分钟逛完核心界面。
+          </p>
+
+          <div class="grid-2">
+            <div class="shot-card">
+              <img
+                data-zoom
+                src="./assets/screenshots/01-today-briefing.png"
+                alt="今日聚焦与 AI 阅读摘要"
+              />
+              <div class="shot-meta">
+                <strong>1. 今日聚焦 &amp; AI 阅读摘要（左侧栏第 1 项）</strong>
+                <p>
+                  把邮箱自动拆成 3 块：<strong>待你行动</strong>（需拍板/待答复/会议确认，以及归档前一直保留的琥珀色「系统待办」）、<strong>等 TA 回复</strong>（发出超 48 小时未回自动浮现，支持一键催办草稿）、<strong>噪音折叠简报</strong>（抄送与系统通知默认折叠）。点开任意邮件，右侧顶部展示 AI 一句话要点与快捷意图回复草稿。
+                </p>
+              </div>
+            </div>
+
+            <div class="shot-card">
+              <img
+                data-zoom
+                src="./assets/screenshots/02-inbox-meeting.png"
+                alt="收件箱时间线与会议邀请卡片"
+              />
+              <div class="shot-meta">
+                <strong>2. 收件箱时间线 &amp; 会议邀请卡片（左侧栏第 2 项）</strong>
+                <p>
+                  习惯传统列表？随时切回「收件箱」按时间查看全部邮件。收到 Exchange 会议邀请时，正文上方会自动出现结构化日程卡片，直接点击 <strong>接受 / 暂定 / 谢绝</strong> 同步回日历，无需切回网页邮箱。
+                </p>
+              </div>
+            </div>
+
+            <div class="shot-card">
+              <img
+                data-zoom
+                src="./assets/screenshots/03-compose-ai.png"
+                alt="Markdown 分栏撰信与 AI 润色"
+              />
+              <div class="shot-meta">
+                <strong>3. Markdown 分栏撰信 &amp; AI 帮写润色（按 C 键或右上角写信）</strong>
+                <p>
+                  支持直接用 Markdown 写结构清晰的邮件，可一键切换「编写 / 分栏实时预览 / 预览」。点「AI 撰稿」输入一句大白话（如「礼貌同意并确认周五 18:00 发布」），即可一键扩写或润色，支持富文本签名、拖拽插图与草稿同步到服务器。
+                </p>
+              </div>
+            </div>
+
+            <div class="shot-card">
+              <img
+                data-zoom
+                src="./assets/screenshots/05-settings-appearance.png"
+                alt="外观与字体实时排版定制"
+              />
+              <div class="shot-meta">
+                <strong>4. 外观与字体实时定制（设置 → 外观与字体）</strong>
+                <p>
+                  内置「系统原生（SF Pro + 苹方）」「清雅衬线」「圆润柔和」及「本机自定义字体」，支持整体界面缩放（4K/5K 大屏友好）、独立调整正文阅读字号与行距，还可开启「防超小字体」把旧系统发来的微小文字自动拉齐。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <h3>还有哪些贴心的日常细节？</h3>
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-title">🔔 实时推送与 Dock 红点</div>
+              <p>支持免 VPN 实时新邮件推送（ActiveSync Ping）与定时静默同步，新邮件秒级弹出 macOS 原生通知（点击直达窗口），Dock 图标同步显示未读红点。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">🔎 全局毫秒级双轨搜索</div>
+              <p>按 <kbd>⌘K</kbd> 或点左上角搜索框即可搜索（完美兼容中文输入法拼音组合）；毫秒级命中本地缓存，同时一键检索服务器更早历史邮件。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">📄 打印、PDF 与外出自动回复</div>
+              <p>阅读器右上角支持调用 macOS 原生打印或一键导出干净的 A4 PDF；账号卡片内可直接开关与设置 Exchange「外出自动回复（OOF）」。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 全键盘快捷键 -->
+        <section class="section" id="shortcuts" data-searchable>
+          <div class="section-kicker">04 · 效率秘籍</div>
+          <h2>全键盘审阅流（长按 ⌘ 随时看提示）</h2>
+          <p class="section-lead">
+            你不需要死记硬背任何快捷键：在任意主界面<strong>长按键盘上的 <kbd>⌘ Command</kbd> 键</strong>，各个按钮旁边就会自动浮现对应的快捷键小标签，松手即消失。
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 160px;">快捷键</th>
+                  <th>做什么用</th>
+                  <th style="width: 160px;">快捷键</th>
+                  <th>做什么用</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><kbd>长按 ⌘</kbd></td>
+                  <td>浮现全界面快捷键提示</td>
+                  <td><kbd>⌘K</kbd></td>
+                  <td>聚焦顶部全局搜索框</td>
+                </tr>
+                <tr>
+                  <td><kbd>J</kbd> / <kbd>K</kbd> 或 <kbd>↓</kbd> / <kbd>↑</kbd></td>
+                  <td>切换下一封 / 上一封邮件</td>
+                  <td><kbd>⌘,</kbd></td>
+                  <td>打开「设置中心」</td>
+                </tr>
+                <tr>
+                  <td><kbd>C</kbd></td>
+                  <td>撰写新邮件</td>
+                  <td><kbd>R</kbd></td>
+                  <td>回复当前邮件</td>
+                </tr>
+                <tr>
+                  <td><kbd>E</kbd></td>
+                  <td>本地归档（从今日待办移出）</td>
+                  <td><kbd>S</kbd></td>
+                  <td>添加 / 取消星标</td>
+                </tr>
+                <tr>
+                  <td><kbd>L</kbd></td>
+                  <td>稍后处理（暂时隐藏待办）</td>
+                  <td><kbd>⌘↵</kbd></td>
+                  <td>在撰写窗口中发送邮件</td>
+                </tr>
+                <tr>
+                  <td><kbd>⌘F</kbd></td>
+                  <td>在当前邮件正文内查找文字</td>
+                  <td><kbd>Esc</kbd></td>
+                  <td>关闭弹窗或退出搜索</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 四、邮箱配置手把手 -->
+        <section class="section" id="setup-mail" data-searchable>
+          <div class="section-kicker">05 · 第一步必做</div>
+          <h2>手把手接入你的邮箱（4 种方式选一种）</h2>
+          <p class="section-lead">
+            打开 Aura Mail 后按 <kbd>⌘,</kbd>（或点左下角齿轮）进入 <strong>设置 → 邮箱账号</strong>，点击「添加新的邮箱账号」。下面按你的邮箱类型选择对应标签页照着填即可：
+          </p>
+
+          <div class="shot-card" style="margin-bottom: 18px;">
+            <img
+              data-zoom
+              src="./assets/screenshots/06-settings-accounts.png"
+              alt="邮箱账号与双通道设置界面（虚构示例数据）"
+            />
+            <div class="shot-meta">
+              <strong>账号管理与「双通道」示例（虚构账号 alex.chen@acme-cloud.example）</strong>
+              <p>可同时添加多个工作与个人邮箱，随时在卡片上修改签名、外出自动回复、外网免 VPN 备用通道或开启「只读保护锁」。</p>
+            </div>
+          </div>
+
+          <div data-tabs>
+            <div class="tabs" role="tablist">
+              <button class="tab-btn active" type="button" data-target="mail-eas">
+                ① 公司邮箱（免 VPN · 推荐）
+              </button>
+              <button class="tab-btn" type="button" data-target="mail-ews">
+                ② 公司邮箱（内网 / VPN 直连）
+              </button>
+              <button class="tab-btn" type="button" data-target="mail-oauth">
+                ③ Outlook / Microsoft 365
+              </button>
+              <button class="tab-btn" type="button" data-target="mail-token">
+                ④ 开发者临时令牌速测
+              </button>
+            </div>
+
+            <!-- Tab 1: EAS -->
+            <div class="tab-panel active" id="mail-eas">
+              <h3>公司邮箱（免 VPN 随时收发 · ActiveSync）</h3>
+              <p>
+                <strong>适合谁：</strong> 手机自带「邮件」App 能免 VPN 收公司邮件的人。这是最省心的方式，在公司、在家、在高铁上都能直接收发，还支持秒级新邮件推送。
+              </p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>去哪里找「服务器地址」？</strong>
+                    <p>
+                      如果你已经在 iPhone / iPad 自带「邮件」或手机 Outlook 配过公司邮箱，打开手机 <code>设置 → 邮件 → 账户 → 你的公司邮箱</code>，里面的「服务器」字段（例如 <code>mail.example.com</code> 或 <code>eas.example.com</code>）就是它；也可以直接问公司 IT「手机 Exchange ActiveSync 服务器地址是什么」。
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>在 Aura Mail 中填写 3 个必填项</strong>
+                    <p>
+                      • <strong>公司邮箱 *</strong>：你的完整工作邮箱，例如 <code>alex.chen@acme-cloud.example</code><br />
+                      • <strong>服务器地址 *</strong>：例如 <code>eas.acme-cloud.example</code>（只需填域名，不需要手拼后面路径）<br />
+                      • <strong>邮箱密码 *</strong>：你的邮箱登录密码（仅加密存于 macOS 钥匙串）<br />
+                      <em>如果公司登录用户名和邮箱前缀不一致，展开下方「更多选项」填写「登录用户名」即可。</em>
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">3</div>
+                  <div class="step-body">
+                    <strong>点击「验证并接入账号」（如遇设备审批放行）</strong>
+                    <p>
+                      部分公司对首次连接的新移动设备会发一封「移动设备激活确认」邮件。如果你接入后看到提示或收件箱里只有一封激活提醒，去网页邮箱点一下「允许该设备」，再回 Aura Mail 点右上角「同步」就立刻全部收齐！
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <!-- Tab 2: EWS + 双通道 -->
+            <div class="tab-panel" id="mail-ews">
+              <h3>公司邮箱（内网 / VPN 直连 · EWS）与双通道容灾</h3>
+              <p>
+                <strong>适合谁：</strong> 主要在公司内网或常开 VPN 办公，且希望同时享受内网超快速度 + 离网自动切免 VPN 备用的同学。
+              </p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>准备 EWS 服务器地址</strong>
+                    <p>
+                      一般就是公司网页版邮箱域名加上 <code>/EWS/Exchange.asmx</code>，例如：<code>https://mail.acme-cloud.example/EWS/Exchange.asmx</code>。
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>填写 3 项必填信息并接入</strong>
+                    <p>
+                      填好「公司邮箱」「EWS 服务器地址」「密码」，点击「验证并接入账号」。默认使用公司域账号最常见的 NTLM 认证；如果公司要求 Basic 认证或 Bearer Token，展开「更多选项」切换即可。
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">3</div>
+                  <div class="step-body">
+                    <strong>（强烈推荐）一键开启「外网免 VPN 备用通道」</strong>
+                    <p>
+                      接入成功后，在刚才生成的账号卡片里点击 <strong>「开启免 VPN 备用通道」</strong>，填入手机同步用的 ActiveSync 地址并点「测试并绑定」。之后：在公司自动走高速 EWS，下班回家没连 VPN 时约 4 秒自动切到备用通道，完全无感、不重复建号！
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <!-- Tab 3: Graph OAuth -->
+            <div class="tab-panel" id="mail-oauth">
+              <h3>Outlook.com / Microsoft 365（微软网页登录）</h3>
+              <p>
+                <strong>适合谁：</strong> 使用个人 Outlook / Hotmail 或企业 Microsoft 365 云邮箱的用户。采用官方 OAuth 2.0 网页授权，令牌自动续期。
+              </p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>获取 Microsoft 应用 ID（Client ID，免费且仅需一次）</strong>
+                    <p>
+                      点击设置表单里的「前往 Azure 创建应用」链接并登录微软账号 → 点击「新注册」→ 名称随便填（如 <code>Aura Mail Personal</code>）→ 受支持的账户类型选「任何组织目录中的账户和个人 Microsoft 账户」→ 重定向 URI 选择「公共客户端/本机」，填 <code>http://localhost</code> → 点注册后复制「应用程序（客户端）ID」。
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>在「身份验证」里允许公共客户端流</strong>
+                    <p>在刚建好的应用左侧菜单点「身份验证」→ 拉到最下方将「允许公共客户端流」设为<strong>是</strong>并保存。</p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">3</div>
+                  <div class="step-body">
+                    <strong>粘贴 Client ID 并点击「在浏览器中登录」</strong>
+                    <p>回到 Aura Mail 粘贴 Client ID（个人邮箱 Tenant ID 保持默认 <code>common</code> 即可），点击登录，在浏览器同意授权后自动跳回并开始同步。</p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <!-- Tab 4: Graph Token -->
+            <div class="tab-panel" id="mail-token">
+              <h3>Outlook 临时令牌速测（10 秒体验）</h3>
+              <p>
+                <strong>适合谁：</strong> 想先快速体验一下界面、暂时不想去 Azure 注册应用的开发者。
+              </p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>打开微软官方 Graph Explorer 并登录</strong>
+                    <p>点击表单右上角的「打开 Graph Explorer」，登录你的 Outlook / M365 账号，在权限面板勾选 <code>Mail.Read</code>（如需测试发信/删信再勾 <code>Mail.ReadWrite</code> 与 <code>Mail.Send</code>）。</p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>复制 Access token 粘贴回 Aura Mail</strong>
+                    <p>切到 Graph Explorer 的「Access token」标签页复制令牌，粘贴到 Aura Mail 点击「验证并接入」即可。<em>注：临时令牌约 1 小时过期，长期使用请改用上一项「网页登录」。</em></p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <!-- 五、AI 助手配置手把手 -->
+        <section class="section" id="setup-ai" data-searchable>
+          <div class="section-kicker">06 · 按需开启（完全可选）</div>
+          <h2>手把手配置 AI 邮件助手</h2>
+          <p class="section-lead">
+            <strong>先说结论：不配 AI 也能正常收发全部邮件。</strong> 当你想让 Aura Mail 帮你提炼长邮件要点、起草回复、润色文字，或者自动整理「今日聚焦」时，再到 <strong>设置 → AI 助手</strong> 按下面步骤开启即可。
+          </p>
+
+          <div class="shot-card" style="margin-bottom: 18px;">
+            <img
+              data-zoom
+              src="./assets/screenshots/04-settings-ai.png"
+              alt="全新人性化 AI 助手设置面板（虚构示例数据）"
+            />
+            <div class="shot-meta">
+              <strong>「设置 → AI 助手」界面一览</strong>
+              <p>提供 4 个常见服务一键填入预设，填写后点击右上角「测试连接」立即看到是否配通。</p>
+            </div>
+          </div>
+
+          <h3>两个 AI 能力分别做什么？（一句话分清）</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>能力模块</th>
+                  <th>是否必须</th>
+                  <th>帮你做什么？</th>
+                  <th>支持什么服务？</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>阅读摘要与写信助手</strong></td>
+                  <td><span class="pill pill-blue">推荐先配</span></td>
+                  <td>提炼长邮件要点、识别纯图通知内容、提供快捷回复建议、写信扩写与润色。</td>
+                  <td>任意 OpenAI 兼容接口：本机 <strong>Ollama</strong>、<strong>LM Studio</strong>、<strong>DeepSeek</strong>、企业内网大模型网关等。</td>
+                </tr>
+                <tr>
+                  <td><strong>邮件智能分类服务</strong></td>
+                  <td><span class="pill pill-amber">可选进阶</span></td>
+                  <td>毫秒级把收件箱自动分进「待你行动 / 系统待办 / 仅抄送 / 通知」，并监测发出邮件是否超期未回。</td>
+                  <td>高速结构化分类服务（<code>/v1/systemone</code>）。<strong>不配完全不影响阅读摘要与写信！</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>挑一种最适合你的 AI 接入方式（零基础照抄）</h3>
+          <div data-tabs>
+            <div class="tabs" role="tablist">
+              <button class="tab-btn active" type="button" data-target="ai-ollama">
+                ① 本机 Ollama（免费离线 · 推荐）
+              </button>
+              <button class="tab-btn" type="button" data-target="ai-lmstudio">
+                ② 本机 LM Studio（图形界面）
+              </button>
+              <button class="tab-btn" type="button" data-target="ai-deepseek">
+                ③ DeepSeek 等云端 API
+              </button>
+              <button class="tab-btn" type="button" data-target="ai-intranet">
+                ④ 公司内网 AI 网关
+              </button>
+            </div>
+
+            <div class="tab-panel active" id="ai-ollama">
+              <p><strong>数据 100% 留在你自己的 Mac 上，零 API 费用，无需关闭「仅限本机与公司内网」。</strong></p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>安装 Ollama 并拉取一个中文能力强的模型</strong>
+                    <p>从 <a href="https://ollama.com" target="_blank" rel="noopener noreferrer">ollama.com</a> 下载安装后，在终端运行（16GB 内存推荐 <code>qwen2.5:7b</code>，24GB+ 推荐 <code>qwen2.5:14b</code>）：</p>
+                    <div class="code-block">
+                      <button class="copy-btn" type="button">复制</button>
+                      <pre>ollama pull qwen2.5:14b</pre>
+                    </div>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>在 Aura Mail 一键套用预设</strong>
+                    <p>
+                      打开 <strong>设置 → AI 助手</strong> → 打开「开启 AI 邮件助手」→ 在「阅读摘要与写信助手」点击 <strong>「本机 Ollama」</strong> 按钮（自动填入 <code>http://127.0.0.1:11434/v1/chat/completions</code> 与 <code>qwen2.5:14b</code>，API Key 留空即可）。
+                    </p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">3</div>
+                  <div class="step-body">
+                    <strong>点「测试连接」并「保存配置」</strong>
+                    <p>看到绿色提示「阅读与写信助手连接成功」即可开始使用！</p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="tab-panel" id="ai-lmstudio">
+              <p><strong>不喜欢敲命令？用 LM Studio 图形界面点两下即可本地跑模型。</strong></p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>在 LM Studio 下载模型并开启 Local Server</strong>
+                    <p>在 LM Studio 中搜索下载任意中文模型（如 Qwen2.5 或 DeepSeek-R1 蒸馏版），进入左侧 <strong>Developer / Local Server</strong> 页面点击「Start Server」（默认端口 <code>1234</code>）。</p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>在 Aura Mail 点击「本机 LM Studio」预设</strong>
+                    <p>接口地址会自动填入 <code>http://127.0.0.1:1234/v1/chat/completions</code>，把「模型名称」改成 LM Studio 顶部显示的模型 ID，API Key 留空，点「测试连接」通过即可。</p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="tab-panel" id="ai-deepseek">
+              <p><strong>适合处理个人邮箱、或公司允许使用外部云端模型的场景，响应极快且无需占用本机内存。</strong></p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>在 Aura Mail 点击「DeepSeek 官方」预设</strong>
+                    <p>系统会自动填入 <code>https://api.deepseek.com/v1/chat/completions</code> 和 <code>deepseek-chat</code>，并自动帮你关闭「仅限本机与公司内网」开关（否则公网地址会被安全护栏拦截）。</p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>填入你的 API Key 并点「测试连接」</strong>
+                    <p>API Key 会直接加密存入 macOS 系统钥匙串，点击「测试连接」看到绿色成功提示后保存即可。<em>（OpenAI、通义千问、硅基流动等任意 OpenAI 兼容云服务同理，替换接口地址、模型名和 Key 即可。）</em></p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <div class="tab-panel" id="ai-intranet">
+              <p><strong>企业办公首选：邮件内容全程不出公司内网。</strong></p>
+              <ol class="steps">
+                <li class="step-item">
+                  <div class="step-num">1</div>
+                  <div class="step-body">
+                    <strong>保持「仅限本机与公司内网」开启</strong>
+                    <p>开启后，底层网络层会校验目标域名只能解析到私网 IP 或本机回环，并禁用系统代理、阻止 302 跳转公网，确保万无一失。</p>
+                  </div>
+                </li>
+                <li class="step-item">
+                  <div class="step-num">2</div>
+                  <div class="step-body">
+                    <strong>填入公司内网 OpenAI 兼容网关地址与模型名</strong>
+                    <p>例如 <code>https://ai.corp.example/v1/chat/completions</code>，按公司要求填写模型 ID 与内网 Key，点「测试连接」验证通过并保存。</p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <!-- 六、隐私与安全承诺 -->
+        <section class="section" id="privacy" data-searchable>
+          <div class="section-kicker">07 · 安心使用</div>
+          <h2>隐私与安全：四条写进代码里的硬红线</h2>
+          <p class="section-lead">
+            工作邮箱承载着最敏感的信息，Aura Mail 的安全边界不是口头承诺，而是底层代码级强制约束：
+          </p>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">🔐 密码与 Key 只存系统钥匙串</div>
+              <p>所有邮箱密码、OAuth 令牌与 AI API Key 全部通过 macOS 原生 Keychain（<code>net.liuweifeng.auramail</code>）加密保存，绝不明文写入数据库或配置文件。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">✋ AI 绝不自动发信或删信</div>
+              <p>AI 助手最高权限仅为生成摘要和撰写草稿，没有任何调用发信或删除邮件的接口路径；每一封发出的邮件都必须由你亲手点击「发送」或按 <kbd>⌘↵</kbd>。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">🧱 纯内网硬隔离（网络层拦死）</div>
+              <p>开启「仅限本机与公司内网」后，底层拨号阶段执行单次 DNS 校验 + 直拨私网/回环 IP、禁用系统代理、拦截一切外部重定向，杜绝数据外泄。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">♻️ 软删除保护 + 单账号只读锁</div>
+              <p>删除邮件必须二次弹窗确认，且仅移入服务器「已删除邮件」废纸篓随时可恢复；任何账号都可一键上「只读保护锁」，彻底禁止外发与删除。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 七、常见问题 FAQ -->
+        <section class="section" id="faq" data-searchable>
+          <div class="section-kicker">08 · 故障排查</div>
+          <h2>常见问题（FAQ）</h2>
+          <p class="section-lead">遇到小卡点？90% 的问题在这里 30 秒就能解决。</p>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>1. 测试 AI 连接时提示「已开启仅限本机与内网，已拦截公网域名」怎么办？</summary>
+              <div class="faq-answer">
+                这是纯内网安全护栏在保护你的邮件不外流。如果你确实希望连接 DeepSeek、OpenAI 等公网云端服务，请在 <strong>设置 → AI 助手</strong> 中取消勾选「仅限本机与公司内网」，然后重新点击「测试连接」即可。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>2. 不配置「邮件智能分类服务」，「今日聚焦」还能用吗？</summary>
+              <div class="faq-answer">
+                可以！即使不配任何 AI 服务，你的邮箱收发、搜索、会议卡片、草稿、双通道和本地「收件箱」都 100% 正常工作。如果你只配置了「阅读摘要与写信助手」（例如本机 Ollama），则打开任意邮件都能生成要点总结、意图回复建议和写信润色；再配上「邮件智能分类服务」后，则可解锁毫秒级自动分拣全量收件箱到「今日聚焦」。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>3. 公司邮箱用免 VPN（ActiveSync）接入后，提示需要移动设备激活怎么办？</summary>
+              <div class="faq-answer">
+                部分企业 Exchange 服务器默认会对首次接入的新移动设备做「隔离审批」。你通常会收到一封标题类似「新移动设备激活提醒」的邮件，请打开公司网页邮箱找到该邮件并点击确认放行，等待约 10 秒后回到 Aura Mail 点击右上角「同步」即可正常收发。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>4. 我公司邮箱既有内网 EWS 又有外网免 VPN，要添加两个账号吗？</summary>
+              <div class="faq-answer">
+                <strong>千万不要添加两个重复账号！</strong> 正确做法是：先添加内网 EWS 账号，然后在 <strong>设置 → 邮箱账号</strong> 中该账号卡片下方点击「开启免 VPN 备用通道」，把外网 ActiveSync 地址绑上去。之后在公司走内网、回家自动切外网，所有本地缓存与搜索记录完全共享一份。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>5. 我邮箱有好几万封历史邮件，会把 Mac 硬盘撑爆吗？</summary>
+              <div class="faq-answer">
+                不会！Aura Mail 采用按需缓存策略：默认只同步最近 30 天的轻量化邮件列表，邮件正文只有你点开阅读时才缓存（默认上限 200 MB，超额自动清理最久未读的本地副本），附件只有你主动点击时才下载。你也可以随时在 <strong>设置 → 同步与空间</strong> 一键清理本地缓存，绝不影响服务器原邮件。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>6. 换了公司邮箱密码后，需要删掉账号重新配置吗？</summary>
+              <div class="faq-answer">
+                不需要！前往 <strong>设置 → 邮箱账号</strong>，在对应账号卡片右上角点击「凭据」，输入新密码并点「更新并校验」即可，所有本地缓存和签名设置都会完整保留。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>7. 在 Aura Mail 删除一封邮件，还能找回来吗？</summary>
+              <div class="faq-answer">
+                可以。Aura Mail 永不调用永久硬删除，点击删除时只会把邮件移到服务器「已删除邮件（废纸篓）」，你可以在废纸篓或公司网页邮箱里随时找回。
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>8. 发现 Bug 或有新功能建议去哪里反馈？</summary>
+              <div class="faq-answer">
+                欢迎前往 <a href="https://github.com/liuweifeng/aura-mail/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a> 提交反馈（注意隐藏真实邮箱、内网域名和敏感内容）；如果是安全漏洞，请使用仓库的 <a href="https://github.com/liuweifeng/aura-mail/security/advisories/new" target="_blank" rel="noopener noreferrer">私有安全报告通道</a>。
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <footer>
+          <p>
+            <strong>Aura Mail</strong> · 基于 <a href="https://github.com/liuweifeng/aura-mail/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a> 开源 ·
+            <a href="https://github.com/liuweifeng/aura-mail" target="_blank" rel="noopener noreferrer">GitHub 仓库</a> ·
+            <a href="https://github.com/liuweifeng/aura-mail/releases" target="_blank" rel="noopener noreferrer">历史版本下载</a>
+          </p>
+        </footer>
+      </main>
+    </div>
+
+    <!-- 截图放大灯箱 -->
+    <div id="lightbox" class="lightbox" role="dialog" aria-label="截图预览">
+      <img id="lightbox-img" src="" alt="" />
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
