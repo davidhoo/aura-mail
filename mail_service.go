@@ -259,7 +259,6 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 		if inbox.ID == "" {
 			continue
 		}
-		knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
 		secret, sErr := s.resolveValidSecret(ctx, acc)
 		if sErr != nil {
 			continue
@@ -269,19 +268,30 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			continue
 		}
 		accNewCount := 0
-		for _, m := range page.Messages {
-			checkID := m.RemoteID
-			if viaEAS && m.EASRemoteID != "" {
-				checkID = m.EASRemoteID
-			}
-			if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
-				newlyArrived = append(newlyArrived, m)
-				accNewCount++
-			}
-		}
 		if hasEASFallback(acc) {
-			_ = store.UpsertMessageSummariesDual(page.Messages, viaEAS)
+			// 双通道账号必须按合并入库结果判断真正新到的邮件：外网 EAS 收取的邮件在 EWS 再同步时 remote_id 会由 eas: 指纹升级为 EWS ItemId，
+			// 按旧 remote_id 预判会把已存在邮件误当新邮件，导致未读数重复累加（2→4）与重复通知。
+			inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, viaEAS)
+			if uErr == nil {
+				for _, m := range inserted {
+					if !m.IsRead {
+						newlyArrived = append(newlyArrived, m)
+						accNewCount++
+					}
+				}
+			}
 		} else {
+			knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+			for _, m := range page.Messages {
+				checkID := m.RemoteID
+				if viaEAS && m.EASRemoteID != "" {
+					checkID = m.EASRemoteID
+				}
+				if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
+					newlyArrived = append(newlyArrived, m)
+					accNewCount++
+				}
+			}
 			_ = store.UpsertMessageSummaries(page.Messages)
 		}
 		if acc.Provider == ProviderExchangeEAS || viaEAS {
@@ -1395,7 +1405,7 @@ func (s *MailService) ReplyMail(ctx context.Context, input ReplyMailInput) error
 		_, err = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errors.New("该邮件系外网免 VPN 收取，请先点击同步对齐内网索引后再通过 EWS 回复")
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.ReplyMessage(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, input.ReplyAll, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
 			},
@@ -1424,7 +1434,12 @@ func (s *MailService) ReplyMail(ctx context.Context, input ReplyMailInput) error
 		if replySubject == "" {
 			replySubject = ensureSubjectPrefix(summary.Subject, "Re: ")
 		}
-		err = s.getEASClient().ReplyMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, acc.DisplayName, acc.Email, replyTo, replyCc, input.Bcc, replySubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			err = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
+			break
+		}
+		err = s.getEASClient().ReplyMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, easFolderRemoteID(folder), easMsgID, acc.DisplayName, acc.Email, replyTo, replyCc, input.Bcc, replySubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -1483,7 +1498,7 @@ func (s *MailService) ForwardMail(ctx context.Context, input ForwardMailInput) e
 		_, err = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errors.New("该邮件系外网免 VPN 收取，请先点击同步对齐内网索引后再通过 EWS 转发")
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.ForwardMessage(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, input.To, input.Cc, input.Bcc, input.Body, input.BodyHTML, attachments)
 			},
@@ -1504,7 +1519,12 @@ func (s *MailService) ForwardMail(ctx context.Context, input ForwardMailInput) e
 			break
 		}
 		fwdSubject := ensureSubjectPrefix(summary.Subject, "Fwd: ")
-		err = s.getEASClient().ForwardMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, fwdSubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			err = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
+			break
+		}
+		err = s.getEASClient().ForwardMessage(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, easFolderRemoteID(folder), easMsgID, acc.DisplayName, acc.Email, input.To, input.Cc, input.Bcc, fwdSubject, input.Body, input.BodyHTML, attachments, s.makeEASPolicyUpdater(acc.ID, secret))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -1547,7 +1567,7 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 		_, err = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errors.New("该邮件系外网免 VPN 收取，请先同步后再删除")
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.MoveToDeletedItems(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID)
 			},
@@ -1577,14 +1597,19 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 			err = fmt.Errorf("未找到原邮件所属目录：%w", fErr)
 			break
 		}
-		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, false)
+		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, true)
 		if deletedRemoteID == "" {
 			err = errors.New("未找到服务器「已删除邮件」文件夹，为防止不可逆删除已中止操作")
 			break
 		}
-		if srcFolder.RemoteID != deletedRemoteID {
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			err = errors.New("该邮件缺少外网通道索引，为防止不可逆删除已中止操作，请先同步账号后重试")
+			break
+		}
+		if srcEASID := easFolderRemoteID(srcFolder); srcEASID != deletedRemoteID {
 			_, err = s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
-				{SrcMsgID: summary.RemoteID, SrcFldID: srcFolder.RemoteID},
+				{SrcMsgID: easMsgID, SrcFldID: srcEASID},
 			}, deletedRemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
 		}
 	default:
@@ -1624,21 +1649,26 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 		return nil
 	}
 	acc, err := store.GetAccount(prevSummary.AccountID)
-	if err != nil || acc.ReadOnlyMode {
+	if err != nil {
+		return err
+	}
+	if acc.ReadOnlyMode {
 		return nil
 	}
 	secret, err := s.resolveValidSecret(ctx, acc)
 	if err != nil {
-		return nil
+		return fmt.Errorf("已更新本地状态，但同步至服务器失败：%w", err)
 	}
+	var syncErr error
 	switch acc.Provider {
 	case ProviderExchangeGraph:
-		return s.graphClient.SetReadStatus(ctx, acc.Endpoint, secret.AccessToken, prevSummary.RemoteID, isRead)
+		syncErr = s.graphClient.SetReadStatus(ctx, acc.Endpoint, secret.AccessToken, prevSummary.RemoteID, isRead)
 	case ProviderExchangeEWS:
-		_, err := s.runEWSDualWrite(ctx, acc,
+		_, syncErr = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(prevSummary.RemoteID, "eas:") {
-					return nil
+					// 该邮件系外网 EAS 通道收取，EWS 无法处理（未发起任何写请求），交由调度改走 EAS
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.SetReadStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, prevSummary.RemoteID, isRead)
 			},
@@ -1646,18 +1676,33 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 				easSecret := s.ensureEASSecretReady(acc, secret)
 				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, prevSummary)
 				if resolveErr != nil {
-					return nil
+					return resolveErr
 				}
-				return s.getEASClient().SetReadStatus(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, isRead, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+					return s.getEASClient().SetReadStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, isRead, updater)
+				})
 			},
 		)
-		return err
 	case ProviderExchangeEAS:
 		folder, fErr := store.GetFolder(prevSummary.FolderID)
 		if fErr != nil {
-			return nil
+			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
+			break
 		}
-		return s.getEASClient().SetReadStatus(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, prevSummary.RemoteID, isRead, s.makeEASPolicyUpdater(acc.ID, secret))
+		easMsgID := easMessageRemoteID(prevSummary)
+		if easMsgID == "" {
+			syncErr = errors.New("该邮件缺少服务器索引，请先同步账号后重试")
+			break
+		}
+		syncErr = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+			return s.getEASClient().SetReadStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, isRead, updater)
+		})
+	}
+	// EAS 自愈重试/补齐 ServerId 时会刷新目录快照并 upsert 服务器旧状态（此时服务器尚未被本次回写修改），
+	// 可能把本地刚设置的 is_read 覆盖回旧值；这里以用户本次操作为准重新落库，保证本地与最终服务器状态一致。
+	_ = store.MarkLocalRead(messageID, isRead)
+	if syncErr != nil {
+		return fmt.Errorf("已更新本地状态，但同步至服务器失败：%w", syncErr)
 	}
 	return nil
 }
@@ -1716,7 +1761,7 @@ func (s *MailService) CreateFolder(ctx context.Context, input CreateFolderInput)
 			},
 		)
 	case ProviderExchangeEAS:
-		created, err = s.getEASClient().CreateFolder(ctx, acc.ID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, parentRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+		created, err = s.getEASClient().CreateFolder(ctx, acc.ID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, parentEASRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -1789,7 +1834,18 @@ func (s *MailService) RenameFolder(ctx context.Context, input RenameFolderInput)
 			},
 		)
 	case ProviderExchangeEAS:
-		err = s.getEASClient().RenameFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, folder.ParentRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+		parentEASID := ""
+		if folder.ParentRemoteID != "" {
+			if allFolders, lErr := store.ListFolders(acc.ID); lErr == nil {
+				for _, f := range allFolders {
+					if f.RemoteID == folder.ParentRemoteID {
+						parentEASID = easFolderRemoteID(f)
+						break
+					}
+				}
+			}
+		}
+		err = s.getEASClient().RenameFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, easFolderRemoteID(folder), parentEASID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -1841,8 +1897,8 @@ func (s *MailService) DeleteFolder(ctx context.Context, input DeleteFolderInput)
 			},
 		)
 	case ProviderExchangeEAS:
-		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, false)
-		err = s.getEASClient().DeleteFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, deletedRemoteID, folder.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
+		deletedRemoteID := s.findDeletedFolderRemoteID(store, acc.ID, true)
+		err = s.getEASClient().DeleteFolder(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, easFolderRemoteID(folder), deletedRemoteID, folder.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -1899,12 +1955,14 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 	switch acc.Provider {
 	case ProviderExchangeEWS:
 		var idMap map[string]string
+		// 记录 EAS 闭包中动态解析出的 ServerId（老内网邮件初始 EASRemoteID 可能为空，经 resolveEASMessageTarget 补齐）
+		resolvedEASIDs := make(map[string]string, len(validMsgs))
 		viaEAS, mErr := s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				remoteIDs := make([]string, 0, len(validMsgs))
 				for _, m := range validMsgs {
 					if strings.HasPrefix(m.RemoteID, "eas:") {
-						return errors.New("包含外网收取的邮件，请先同步对齐索引后再通过内网移动")
+						return errEASOnlyTarget
 					}
 					remoteIDs = append(remoteIDs, m.RemoteID)
 				}
@@ -1924,6 +1982,7 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 					if resolveErr != nil {
 						return resolveErr
 					}
+					resolvedEASIDs[m.ID] = easMsgID
 					items = append(items, struct{ SrcMsgID, SrcFldID string }{
 						SrcMsgID: easMsgID,
 						SrcFldID: easFolderRemoteID(srcFld),
@@ -1940,7 +1999,11 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 		for _, m := range validMsgs {
 			key := m.RemoteID
 			if viaEAS {
-				key = easMessageRemoteID(m)
+				// 优先用本次动态解析出的 ServerId 查映射，否则老内网邮件（初始无 EASRemoteID）会丢失新 eas_remote_id
+				key = resolvedEASIDs[m.ID]
+				if key == "" {
+					key = easMessageRemoteID(m)
+				}
 			}
 			newRemote := idMap[key]
 			_ = store.MoveMessageLocalDual(m.ID, targetFolder.ID, newRemote, viaEAS)
@@ -1962,24 +2025,36 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 			}
 		}
 	case ProviderExchangeEAS:
+		targetEASID := easFolderRemoteID(targetFolder)
+		if targetEASID == "" {
+			return 0, errors.New("目标文件夹缺少外网 EAS 索引，请先点击同步后再移动")
+		}
 		items := make([]struct{ SrcMsgID, SrcFldID string }, 0, len(validMsgs))
 		for _, m := range validMsgs {
 			srcFld, fErr := store.GetFolder(m.FolderID)
-			if fErr != nil || srcFld.RemoteID == "" {
-				continue
+			if fErr != nil {
+				return 0, fmt.Errorf("未找到邮件所属目录：%w", fErr)
+			}
+			srcEASID := easFolderRemoteID(srcFld)
+			easID := easMessageRemoteID(m)
+			if srcEASID == "" || easID == "" {
+				return 0, errors.New("部分邮件缺少外网 EAS 索引，请先点击同步账号后再移动")
 			}
 			items = append(items, struct{ SrcMsgID, SrcFldID string }{
-				SrcMsgID: m.RemoteID,
-				SrcFldID: srcFld.RemoteID,
+				SrcMsgID: easID,
+				SrcFldID: srcEASID,
 			})
 		}
-		idMap, mErr := s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, items, targetFolder.RemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
+		if len(items) == 0 {
+			return 0, errors.New("没有可移动的邮件")
+		}
+		idMap, mErr := s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, items, targetEASID, s.makeEASPolicyUpdater(acc.ID, secret))
 		if mErr != nil {
 			return 0, mErr
 		}
 		for _, m := range validMsgs {
-			newRemote := idMap[m.RemoteID]
-			_ = store.MoveMessageLocal(m.ID, targetFolder.ID, newRemote)
+			newRemote := idMap[easMessageRemoteID(m)]
+			_ = store.MoveMessageLocalDual(m.ID, targetFolder.ID, newRemote, true)
 			if !m.IsRead {
 				store.AdjustFolderUnreadDelta(m.FolderID, -1)
 				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
@@ -2296,7 +2371,7 @@ func (s *MailService) LoadOlderMessages(ctx context.Context, accountID, folderID
 		)
 	case ProviderExchangeEAS:
 		viaEAS = true
-		page, err = s.fetchEASOlderBatch(ctx, store, acc, secret, folder, folder.RemoteID)
+		page, err = s.fetchEASOlderBatch(ctx, store, acc, secret, folder, easFolderRemoteID(folder))
 	default:
 		return SyncResult{}, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
@@ -2987,7 +3062,7 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 		_, _ = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return nil
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.SetFlagStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, next)
 			},
@@ -2995,16 +3070,24 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 				easSecret := s.ensureEASSecretReady(acc, secret)
 				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
 				if resolveErr != nil {
-					return nil
+					return resolveErr
 				}
-				return s.getEASClient().SetFlagStatus(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, next, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+					return s.getEASClient().SetFlagStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, next, updater)
+				})
 			},
 		)
 	case ProviderExchangeEAS:
 		if folder, fErr := store.GetFolder(summary.FolderID); fErr == nil {
-			_ = s.getEASClient().SetFlagStatus(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, next, s.makeEASPolicyUpdater(acc.ID, secret))
+			if easMsgID := easMessageRemoteID(summary); easMsgID != "" {
+				_ = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+					return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, next, updater)
+				})
+			}
 		}
 	}
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里以用户本次操作为准重新落库
+	_ = store.SetLocalStarred(messageID, next)
 	return next, nil
 }
 
@@ -3041,7 +3124,7 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 		_, syncErr = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return nil
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.UpdateCategories(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, clean)
 			},
@@ -3051,14 +3134,28 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 				if resolveErr != nil {
 					return resolveErr
 				}
-				return s.getEASClient().UpdateCategories(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), easMsgID, clean, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+					return s.getEASClient().UpdateCategories(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, clean, updater)
+				})
 			},
 		)
 	case ProviderExchangeEAS:
-		if folder, fErr := store.GetFolder(summary.FolderID); fErr == nil {
-			syncErr = s.getEASClient().UpdateCategories(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, folder.RemoteID, summary.RemoteID, clean, s.makeEASPolicyUpdater(acc.ID, secret))
+		folder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
+			break
 		}
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
+			break
+		}
+		syncErr = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+			return s.getEASClient().UpdateCategories(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, clean, updater)
+		})
 	}
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地分类，这里以用户本次修改为准重新落库
+	_, _ = store.UpdateMessageCategories(messageID, clean)
 	if syncErr != nil {
 		return clean, fmt.Errorf("已更新本地标签，但同步至服务器失败：%w", syncErr)
 	}
@@ -3135,7 +3232,7 @@ func (s *MailService) RespondToMeeting(ctx context.Context, input RespondMeeting
 		_, err = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errors.New("该会议邀请系外网收取，请先在内网同步一次后再用 EWS 回应")
+					return errEASOnlyTarget
 				}
 				return s.ewsClient.RespondMeeting(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, normResp, input.Comment)
 			},
@@ -3153,7 +3250,11 @@ func (s *MailService) RespondToMeeting(ctx context.Context, input RespondMeeting
 		if fErr != nil {
 			return MeetingInfo{}, fmt.Errorf("未找到会议邮件所属目录：%w", fErr)
 		}
-		err = callEASRespond(ctx, secret, folder, summary.RemoteID)
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			return MeetingInfo{}, errors.New("该会议邀请缺少外网通道索引，请先同步账号后重试")
+		}
+		err = callEASRespond(ctx, secret, folder, easMsgID)
 	default:
 		return MeetingInfo{}, errors.New("当前账号协议暂不支持直接回应会议邀请")
 	}
@@ -3664,7 +3765,7 @@ func (s *MailService) fetchFolderPageDual(ctx context.Context, acc Account, secr
 		)
 		return p, viaEAS, err
 	case ProviderExchangeEAS:
-		p, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, secret))
+		p, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, easFolderRemoteID(folder), acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, secret))
 		return p, true, err
 	default:
 		return RemoteMessagePage{}, false, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
@@ -3711,6 +3812,43 @@ func (s *MailService) resolveEASMessageTarget(
 		}
 	}
 	return folder, "", errors.New("该历史邮件尚未在免 VPN 通道索引中定位，请先同步或在公司内网查看")
+}
+
+// easItemWriteWithSelfHeal 通过外网 EAS 通道回写单封邮件的幂等状态（已读/星标/分类标签等）：
+// 若命中状态码 6/8（新邮件顺延导致本地 ServerId 过期）自动刷新该目录映射并静默重试一次，
+// 绝不把失败当成功。只用于幂等状态回写，不用于发信/回复等有重复投递风险的操作。
+func (s *MailService) easItemWriteWithSelfHeal(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	summary MessageSummary,
+	easMsgID string,
+	write func(c context.Context, folderRemoteID, itemRemoteID string, onPolicyUpdated func(string)) error,
+) error {
+	endpoint := easEndpointForAccount(acc)
+	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	fldEASID := easFolderRemoteID(folder)
+	wErr := write(ctx, fldEASID, easMsgID, updater)
+	if wErr == nil {
+		return nil
+	}
+	if !isEASStaleServerIDError(wErr) {
+		return wErr
+	}
+	// 状态码 6/8：旧目录 SyncState 下的 ServerId 已失效，刷新该目录映射后重试一次
+	if page, pErr := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, updater); pErr == nil && len(page.Messages) > 0 {
+		_ = store.UpsertMessageSummariesDual(page.Messages, true)
+		if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+			if newEASID := easMessageRemoteID(refreshed); newEASID != "" {
+				if rErr := write(ctx, fldEASID, newEASID, updater); rErr == nil {
+					return nil
+				}
+			}
+		}
+	}
+	return wErr
 }
 
 // fetchEASMessageBodyWithSelfHeal 拉取 EAS 正文并在命中状态码 6/8（过期 ServerId）时自动刷新目录映射或通过 Search LongId 自愈重试。

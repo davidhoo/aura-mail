@@ -1497,6 +1497,22 @@ func (c *EASClient) MoveMessages(
 	return mapping, nil
 }
 
+// easWriteStatusError 表示 EAS 单条回写（Sync Commands/Change）返回非成功状态码，
+// 便于上层区分 ServerId 过期（状态码 6/8）并触发自愈重试，避免把失败当成功继续。
+type easWriteStatusError struct {
+	Status string
+}
+
+func (e *easWriteStatusError) Error() string {
+	return fmt.Sprintf("EAS 回写邮件状态失败（状态码 %s）", e.Status)
+}
+
+// isEASStaleServerIDError 判断错误是否为 EAS ServerId 失效（状态码 6 Not found / 8 Object not found）。
+func isEASStaleServerIDError(err error) bool {
+	var se *easWriteStatusError
+	return errors.As(err, &se) && (se.Status == "6" || se.Status == "8")
+}
+
 // applySyncChange 通过 EAS AirSync:Sync Commands/Change 回写已读或星标状态。
 func (c *EASClient) applySyncChange(
 	ctx context.Context,
@@ -1520,8 +1536,14 @@ func (c *EASClient) applySyncChange(
 	}
 	syncKey := ""
 	if initTree != nil {
+		if topSt := strings.TrimSpace(initTree.childText("Status")); topSt != "" && topSt != "1" {
+			return &easWriteStatusError{Status: topSt}
+		}
 		if cols := initTree.child("Collections"); cols != nil {
 			if col := cols.child("Collection"); col != nil {
+				if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
+					return &easWriteStatusError{Status: st}
+				}
 				syncKey = strings.TrimSpace(col.childText("SyncKey"))
 			}
 		}
@@ -1550,12 +1572,30 @@ func (c *EASClient) applySyncChange(
 	if err != nil {
 		return err
 	}
-	if tree != nil {
-		if cols := tree.child("Collections"); cols != nil {
-			if col := cols.child("Collection"); col != nil {
-				if st := col.childText("Status"); st != "" && st != "1" {
-					return fmt.Errorf("EAS 回写邮件状态失败（状态码 %s）", st)
-				}
+	if tree == nil {
+		return errors.New("EAS 回写邮件状态未收到服务器响应，无法确认是否成功")
+	}
+	// 顶层全局错误（如 Status=12/110 目录结构变更）时响应不含 Collections，必须显式判错，不能静默当作成功
+	topSt := strings.TrimSpace(tree.childText("Status"))
+	if topSt != "" && topSt != "1" {
+		return &easWriteStatusError{Status: topSt}
+	}
+	cols := tree.child("Collections")
+	if cols == nil || cols.child("Collection") == nil {
+		if topSt == "1" {
+			return nil
+		}
+		return errors.New("EAS 回写邮件状态未收到目录响应，无法确认是否成功")
+	}
+	col := cols.child("Collection")
+	if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
+		return &easWriteStatusError{Status: st}
+	}
+	// 集合级 Status=1 不代表单条 Change 成功：必须检查 Responses/Change/Status（状态码 6/8 表示 ServerId 已失效）
+	if resps := col.child("Responses"); resps != nil {
+		for _, ch := range resps.children("Change") {
+			if st := strings.TrimSpace(ch.childText("Status")); st != "" && st != "1" {
+				return &easWriteStatusError{Status: st}
 			}
 		}
 	}

@@ -1782,21 +1782,33 @@ VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE m
 
 // UpsertMessageSummariesDual 双通道邮件无重复合并：按协议 ID + 16 字节 ConversationGUID + 秒级时间 + 发件人双向精准去重，保留已有 L2/L3 缓存。
 func (s *MailStore) UpsertMessageSummariesDual(messages []MessageSummary, viaEAS bool) error {
+	_, err := s.upsertMessageSummariesDual(messages, viaEAS)
+	return err
+}
+
+// UpsertMessageSummariesDualTracked 与 UpsertMessageSummariesDual 合并规则完全一致，但额外返回本次真正新插入（非合并更新）的邮件摘要，
+// 供后台轮询/实时推送精确识别真正新到的邮件，避免双通道切换（EAS 收取后 EWS 再同步导致 remote_id 变化）时重复计未读或重复通知。
+func (s *MailStore) UpsertMessageSummariesDualTracked(messages []MessageSummary, viaEAS bool) ([]MessageSummary, error) {
+	return s.upsertMessageSummariesDual(messages, viaEAS)
+}
+
+func (s *MailStore) upsertMessageSummariesDual(messages []MessageSummary, viaEAS bool) ([]MessageSummary, error) {
+	inserted := make([]MessageSummary, 0)
 	if len(messages) == 0 {
-		return nil
+		return inserted, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return inserted, err
 	}
 	defer tx.Rollback()
 
 	delFTS, err := tx.Prepare(`DELETE FROM messages_fts WHERE message_id = ?`)
 	if err != nil {
-		return err
+		return inserted, err
 	}
 	defer delFTS.Close()
 
@@ -1805,7 +1817,7 @@ INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_e
 VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE message_id = ?), ''))
 `)
 	if err != nil {
-		return err
+		return inserted, err
 	}
 	defer insFTS.Close()
 
@@ -1870,12 +1882,14 @@ SET eas_remote_id = ?,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
 WHERE id = ?`, easID, convGUID, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON), m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.LocalStarred),
 					flagSt, flagSt, imp, imp, lastVerb, lastVerb, string(catsJSON), string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
-					return err
+					return inserted, err
 				}
 				continue
 			}
 			newRemote := easStableRemoteKey(m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject)
 			newID := messageLocalID(m.AccountID, newRemote)
+			var conflictID string
+			_ = tx.QueryRow(`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`, m.AccountID, newRemote).Scan(&conflictID)
 			if _, err := tx.Exec(`
 INSERT INTO messages (
 	id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
@@ -1900,13 +1914,27 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 				boolToInt(m.LocalStarred), flagSt, imp, lastVerb, string(catsJSON), meetingJSON,
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
-				return err
+				return inserted, err
 			}
 			if _, err := delFTS.Exec(newID); err != nil {
-				return err
+				return inserted, err
 			}
 			if _, err := insFTS.Exec(newID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, newID); err != nil {
-				return err
+				return inserted, err
+			}
+			if conflictID == "" {
+				inserted = append(inserted, MessageSummary{
+					ID:          newID,
+					AccountID:   m.AccountID,
+					FolderID:    m.FolderID,
+					RemoteID:    newRemote,
+					EASRemoteID: easID,
+					Subject:     m.Subject,
+					SenderName:  m.SenderName,
+					SenderEmail: m.SenderEmail,
+					ReceivedAt:  m.ReceivedAt,
+					IsRead:      m.IsRead,
+				})
 			}
 		} else {
 			// EWS 同步：先查同 remote_id，未命中则在同目录下查外网 EAS 先收下的同指纹记录并原地升级其 EWS remote_id（保留原 id 与缓存）
@@ -1944,13 +1972,13 @@ WHERE id = ?`,
 					m.Subject, m.SenderName, m.SenderEmail, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON),
 					m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 					boolToInt(m.LocalStarred), flagSt, flagSt, imp, lastVerb, lastVerb, string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
-					return err
+					return inserted, err
 				}
 				if _, err := delFTS.Exec(existingID); err != nil {
-					return err
+					return inserted, err
 				}
 				if _, err := insFTS.Exec(existingID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, existingID); err != nil {
-					return err
+					return inserted, err
 				}
 				continue
 			}
@@ -1966,17 +1994,18 @@ INSERT INTO messages (
 				m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 				boolToInt(m.LocalStarred), flagSt, imp, lastVerb, string(catsJSON), meetingJSON,
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
-				return err
+				return inserted, err
 			}
 			if _, err := delFTS.Exec(m.ID); err != nil {
-				return err
+				return inserted, err
 			}
 			if _, err := insFTS.Exec(m.ID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, m.ID); err != nil {
-				return err
+				return inserted, err
 			}
+			inserted = append(inserted, m)
 		}
 	}
-	return tx.Commit()
+	return inserted, tx.Commit()
 }
 
 func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
@@ -2090,6 +2119,14 @@ func (s *MailStore) ToggleLocalStar(messageID string) (bool, error) {
 	}
 	_, err := s.db.Exec(`UPDATE messages SET local_starred = ? WHERE id = ?`, next, messageID)
 	return next != 0, err
+}
+
+// SetLocalStarred 直接设置本地星标状态（用于远端回写后纠正自愈刷新快照可能覆盖的本地星标）。
+func (s *MailStore) SetLocalStarred(messageID string, starred bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE messages SET local_starred = ? WHERE id = ?`, boolToInt(starred), messageID)
+	return err
 }
 
 func (s *MailStore) SetLocalArchived(messageID string, archived bool) error {

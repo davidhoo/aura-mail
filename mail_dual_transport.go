@@ -211,10 +211,15 @@ func isLikelyEASAttachmentID(remoteID string) bool {
 	return false
 }
 
+// errEASOnlyTarget 是写操作 EWS 闭包返回的哨兵错误：目标邮件/目录系外网 EAS 通道收取（remote_id 以 "eas:" 开头），
+// EWS 本地判定不可处理、未发起任何网络写请求；runEWSDualWrite 应安全地改走 EAS，而不是把它当成成功/失败短路。
+var errEASOnlyTarget = errors.New("该目标仅可通过外网 ActiveSync 通道操作")
+
 // runEWSDualWrite 为双通道 EWS 账号执行「内网优先 EWS -> 不可达快速熔断切 EAS」调度，专供写操作使用。
 // 与只读操作的 runEWSDual 不同：写操作绝不用短探测超时包裹，也不会在超时 / 网络错误后自动切换通道重试，
 // 因为此时服务端可能已经受理请求，重试会导致重复投递（重复发信 / 重复移动等）。
-// 仅当明确的「连接建立前不可达」错误（拨号/解析失败）才自动熔断切换，其余结果未知一律直接返回错误。
+// 仅当明确的「连接建立前不可达」错误（拨号/解析失败）或「目标仅 EAS 通道可达」（EWS 未发起任何写请求）才自动切 EAS，
+// 其余结果未知一律直接返回错误。
 func (s *MailService) runEWSDualWrite(
 	ctx context.Context,
 	acc Account,
@@ -250,6 +255,14 @@ func (s *MailService) runEWSDualWrite(
 	if ewsErr == nil {
 		s.markTransportActive(acc.ID, "ews", 0)
 		return false, nil
+	}
+	if errors.Is(ewsErr, errEASOnlyTarget) {
+		// 目标系外网 EAS 收取：EWS 闭包已在本地判定不可处理、未发起任何网络写请求，安全改走 EAS
+		s.markTransportActive(acc.ID, "eas", easFallbackTTL)
+		if easErr := easFn(ctx); easErr != nil {
+			return true, easErr
+		}
+		return true, nil
 	}
 	// 仅当明确连接建立前不可达（非超时）才熔断切 EAS；超时等结果未知错误直接返回，避免重复投递
 	if !isDefiniteNetUnreachableError(ewsErr) {

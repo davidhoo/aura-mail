@@ -236,9 +236,15 @@ export function App() {
         if (reqId !== detailReqIdRef.current) return;
         setMessageDetail(detail);
         setSelectedSummary(detail);
-        // 标记为已读（未开启只读锁时会同步至服务器）
+        // 标记为已读（未开启只读锁时会同步至服务器）；同步失败必须给出可见反馈，不再静默吞错
         if (!detail.isRead) {
-          void mailClient.setMessageRead(detail.id, true).catch(() => {});
+          void mailClient.setMessageRead(detail.id, true).catch((err) => {
+            showToast(
+              err instanceof Error
+                ? `已读状态同步失败：${err.message}`
+                : '已读状态同步失败，请检查网络后重试'
+            );
+          });
           setMessages((prev) =>
             prev.map((m) => (m.id === detail.id ? { ...m, isRead: true, bodyCached: true } : m))
           );
@@ -259,7 +265,7 @@ export function App() {
         }
       }
     },
-    []
+    [showToast]
   );
 
   const handleSyncAllOrActive = useCallback(async () => {

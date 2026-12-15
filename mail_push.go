@@ -293,7 +293,6 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
 	page, err := s.getEASClient().FetchFolderMessages(
 		syncCtx,
 		acc.ID,
@@ -314,19 +313,27 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		return
 	}
 	var newlyArrived []MessageSummary
-	for _, m := range page.Messages {
-		checkID := m.EASRemoteID
-		if checkID == "" {
-			checkID = m.RemoteID
-		}
-		if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
-			newlyArrived = append(newlyArrived, m)
-		}
-	}
 	if len(page.Messages) > 0 {
 		if hasEASFallback(acc) {
-			_ = store.UpsertMessageSummariesDual(page.Messages, true)
+			// 按合并入库结果识别真正新到邮件，避免 ServerId 顺延或与 EWS 已合并记录冲突时误判为新邮件重复通知
+			if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
+				for _, m := range inserted {
+					if !m.IsRead {
+						newlyArrived = append(newlyArrived, m)
+					}
+				}
+			}
 		} else {
+			knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+			for _, m := range page.Messages {
+				checkID := m.EASRemoteID
+				if checkID == "" {
+					checkID = m.RemoteID
+				}
+				if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
+					newlyArrived = append(newlyArrived, m)
+				}
+			}
 			_ = store.UpsertMessageSummaries(page.Messages)
 		}
 		store.RecalculateFolderUnreadCount(inbox.ID)
