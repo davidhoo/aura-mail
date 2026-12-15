@@ -18,9 +18,6 @@ jobs:
   release-macos:
     name: 构建并发布 macOS Release
     runs-on: macos-15
-    env:
-      KEYCHAIN_PATH: ${{ runner.temp }}/aura-mail-build.keychain-db
-      CERT_PATH: ${{ runner.temp }}/aura-mail-cert.p12
     steps:
       - name: 确定发布 Tag 与版本号
         id: meta
@@ -75,6 +72,8 @@ jobs:
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/aura-mail-build.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/aura-mail-cert.p12"
           if [[ -n "${MACOS_CERT_P12_BASE64:-}" && -n "${MACOS_CERT_PASSWORD:-}" && -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
             echo "==> 检测到仓库固定签名证书 Secrets，导入临时 Keychain..."
             KEYCHAIN_PASS="$(openssl rand -hex 24)"
@@ -140,5 +139,5 @@ jobs:
         if: always()
         shell: bash
         run: |
-          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
-          rm -f "$CERT_PATH"
+          security delete-keychain "${RUNNER_TEMP}/aura-mail-build.keychain-db" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/aura-mail-cert.p12"
