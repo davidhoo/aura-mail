@@ -1059,7 +1059,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {section === 'safety' &&
                   '支持真实发送、回复与移入废纸篓，同时彻底规避不可逆硬删与自动误发'}
                 {section === 'ai-roadmap' &&
-                  '当前优先打磨邮件客户端基础能力，AI 分流与 MCP 将在下一阶段接入'}
+                  '配置 System 1 决策模型与 System 2 大模型，支持纯内网硬隔离（Draft-Only）'}
               </p>
             </div>
             <button

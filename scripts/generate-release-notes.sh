@@ -100,7 +100,7 @@ cat <<EOF
 
 | 架构 | 适用机型 | 推荐安装包 |
 | :--- | :--- | :--- |
-| **Apple Silicon (\`arm64\`)** | M1 / M2 / M3 / M4 系列 Mac | \`aura-mail-${VERSION}-arm64.dmg\`（或 \`.zip\`） |
+| **Apple Silicon (\`arm64\`)** | M1–M6 等 Apple Silicon 系列 Mac | \`aura-mail-${VERSION}-arm64.dmg\`（或 \`.zip\`） |
 | **Intel (\`amd64\`)** | x86_64 Intel Mac | \`aura-mail-${VERSION}-amd64.dmg\`（或 \`.zip\`） |
 
 - 安装方式：双击 \`.dmg\` 并将 **Aura Mail.app** 拖入 **Applications（应用程序）** 目录即可。

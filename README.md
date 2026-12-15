@@ -9,6 +9,20 @@
 
 **Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）与可选的双层本地/内网 AI 模型。
 
+![Aura Mail 今日聚焦与 AI 阅读器主界面](./docs/screenshots/01-today-briefing.png)
+
+> *注：所有界面截图均基于虚构示例数据渲染。*
+
+---
+
+## 界面预览
+
+| 收件箱时间线 & 会议邀请卡片 | Markdown 分栏撰信 & AI 扩写润色 |
+| :---: | :---: |
+| ![收件箱时间线与会议邀请](./docs/screenshots/02-inbox-meeting.png) | ![Markdown 撰信与 AI 润色](./docs/screenshots/03-compose-ai.png) |
+| **AI 双层推理引擎 & 纯内网硬隔离** | **外观与字体实时排版定制** |
+| ![AI 双层推理设置](./docs/screenshots/04-settings-ai.png) | ![外观与字体定制](./docs/screenshots/05-settings-appearance.png) |
+
 ---
 
 ## 核心特性
@@ -42,7 +56,7 @@
 
 前往 [GitHub Releases](https://github.com/liuweifeng/aura-mail/releases) 下载对应芯片架构的安装包：
 
-- **Apple Silicon（M1 / M2 / M3 / M4）**：`aura-mail-<version>-arm64.dmg`（或 `.zip`）
+- **Apple Silicon（M1–M6 等全系芯片）**：`aura-mail-<version>-arm64.dmg`（或 `.zip`）
 - **Intel Mac**：`aura-mail-<version>-amd64.dmg`（或 `.zip`）
 
 将 `Aura Mail.app` 拖入 `/Applications` 即可使用。
