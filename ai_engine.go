@@ -161,17 +161,17 @@ func resolveIntranetIPs(host string) ([]net.IP, error) {
 		if isIntranetIP(ip) {
 			return []net.IP{ip}, nil
 		}
-		return nil, fmt.Errorf("纯内网隔离模式已拦截外部 IP 地址（%s）：如需访问公网模型请在「设置 → AI 与双层模型」关闭纯内网隔离", host)
+		return nil, fmt.Errorf("已开启「仅限本机与内网」，已拦截外部 IP 地址（%s）。如需连接公网 AI 服务，请前往「设置 → AI 助手」关闭该开关", host)
 	}
 	// 域名只解析一次；解析失败或任一结果落在公网均拦截
 	ips, err := net.LookupIP(h)
 	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("纯内网隔离模式无法解析内网主机（%s）：如需访问公网模型请在「设置 → AI 与双层模型」关闭纯内网隔离", host)
+		return nil, fmt.Errorf("已开启「仅限本机与内网」，无法解析内网地址（%s）。请检查地址拼写，或前往「设置 → AI 助手」关闭仅限内网开关", host)
 	}
 	allowed := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
 		if !isIntranetIP(ip) {
-			return nil, fmt.Errorf("纯内网隔离模式已拦截外部域名（%s）：仅允许本机回环或内网地址（私网 IP / 可解析到私网的域名）", host)
+			return nil, fmt.Errorf("已开启「仅限本机与内网」，已拦截公网域名（%s）。如需连接公网 AI 服务，请前往「设置 → AI 助手」关闭该开关", host)
 		}
 		allowed = append(allowed, ip)
 	}
@@ -389,24 +389,24 @@ func (s *MailService) callSystemOne(
 	resp, err := s.getAIHTTPClient(cfg.IntranetOnly).Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		return systemOneResponse{}, latency, fmt.Errorf("连接 System 1 决策模型失败：%w", err)
+		return systemOneResponse{}, latency, fmt.Errorf("无法连接「邮件智能分类」服务，请检查「设置 → AI 助手」中的服务地址或本机服务是否已启动：%w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return systemOneResponse{}, latency, fmt.Errorf("读取 System 1 响应失败：%w", err)
+		return systemOneResponse{}, latency, fmt.Errorf("读取「邮件智能分类」服务响应失败：%w", err)
 	}
 	var parsed systemOneResponse
 	_ = json.Unmarshal(raw, &parsed)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if parsed.Error != nil && parsed.Error.Message != "" {
-			return systemOneResponse{}, latency, fmt.Errorf("System 1 返回错误（HTTP %d）：%s", resp.StatusCode, parsed.Error.Message)
+			return systemOneResponse{}, latency, fmt.Errorf("「邮件智能分类」服务返回错误（HTTP %d，请检查模型名称或 API Key）：%s", resp.StatusCode, parsed.Error.Message)
 		}
-		return systemOneResponse{}, latency, fmt.Errorf("System 1 返回异常状态 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return systemOneResponse{}, latency, fmt.Errorf("「邮件智能分类」服务返回异常状态（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if len(parsed.Answers) == 0 {
-		return systemOneResponse{}, latency, errors.New("System 1 未返回有效判断结果")
+		return systemOneResponse{}, latency, errors.New("「邮件智能分类」服务未返回有效分类结果，请确认接口地址正确")
 	}
 	return parsed, latency, nil
 }
@@ -479,13 +479,13 @@ func (s *MailService) callChatCompletionsWithImages(
 	resp, err := s.getAIHTTPClient(cfg.IntranetOnly).Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		return "", "", latency, fmt.Errorf("连接大模型服务失败：%w", err)
+		return "", "", latency, fmt.Errorf("无法连接「阅读与写信助手」服务，请检查「设置 → AI 助手」中的接口地址或本机服务是否已启动：%w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", "", latency, fmt.Errorf("读取大模型响应失败：%w", err)
+		return "", "", latency, fmt.Errorf("读取「阅读与写信助手」服务响应失败：%w", err)
 	}
 	var parsed struct {
 		Model   string `json:"model"`
@@ -505,12 +505,12 @@ func (s *MailService) callChatCompletionsWithImages(
 			return s.callChatCompletionsWithImages(ctx, cfg, systemPrompt, userPrompt, nil, jsonMode, maxTokens)
 		}
 		if parsed.Error != nil && parsed.Error.Message != "" {
-			return "", "", latency, fmt.Errorf("大模型返回错误（HTTP %d）：%s", resp.StatusCode, parsed.Error.Message)
+			return "", "", latency, fmt.Errorf("「阅读与写信助手」服务返回错误（HTTP %d，请检查模型名称或 API Key）：%s", resp.StatusCode, parsed.Error.Message)
 		}
-		return "", "", latency, fmt.Errorf("大模型返回异常状态 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", "", latency, fmt.Errorf("「阅读与写信助手」服务返回异常状态（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if len(parsed.Choices) == 0 {
-		return "", parsed.Model, latency, errors.New("大模型返回空回复")
+		return "", parsed.Model, latency, errors.New("「阅读与写信助手」未返回有效内容，请检查模型名称是否正确")
 	}
 	return strings.TrimSpace(parsed.Choices[0].Message.Content), parsed.Model, latency, nil
 }
@@ -558,14 +558,14 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 		_ = s.saveAIAPIKey(keychainAIDecisionKey, "")
 	} else if strings.TrimSpace(input.DecisionAPIKey) != "" {
 		if err := s.saveAIAPIKey(keychainAIDecisionKey, input.DecisionAPIKey); err != nil {
-			return AIConfig{}, fmt.Errorf("保存决策模型 API Key 失败：%w", err)
+			return AIConfig{}, fmt.Errorf("保存「邮件智能分类」API Key 至系统钥匙串失败：%w", err)
 		}
 	}
 	if input.ClearLLMKey {
 		_ = s.saveAIAPIKey(keychainAILLMKey, "")
 	} else if strings.TrimSpace(input.LLMAPIKey) != "" {
 		if err := s.saveAIAPIKey(keychainAILLMKey, input.LLMAPIKey); err != nil {
-			return AIConfig{}, fmt.Errorf("保存大模型 API Key 失败：%w", err)
+			return AIConfig{}, fmt.Errorf("保存「阅读与写信助手」API Key 至系统钥匙串失败：%w", err)
 		}
 	}
 	saved, err := store.SaveAIConfig(cfg)
@@ -588,7 +588,7 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 
 	switch strings.ToLower(strings.TrimSpace(target)) {
 	case "decision":
-		resp, latency, callErr := s.callSystemOne(
+		_, latency, callErr := s.callSystemOne(
 			tCtx,
 			cfg,
 			map[string]any{
@@ -605,16 +605,12 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 		if callErr != nil {
 			return AITestResult{OK: false, Target: "decision", Model: cfg.DecisionModel, LatencyMs: latency, Message: callErr.Error()}, nil
 		}
-		prob := 0.0
-		if ans, ok := resp.Answers["needs_action"]; ok && ans.Noul != nil {
-			prob = *ans.Noul
-		}
 		return AITestResult{
 			OK:        true,
 			Target:    "decision",
 			Model:     cfg.DecisionModel,
 			LatencyMs: latency,
-			Message:   fmt.Sprintf("决策模型连通成功（校准概率 %.0f%%，耗时 %dms）", prob*100, latency),
+			Message:   fmt.Sprintf("「邮件智能分类」连接成功（耗时 %dms，可自动整理今日聚焦）", latency),
 		}, nil
 
 	case "llm":
@@ -622,7 +618,7 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 			tCtx,
 			cfg,
 			"你是 Aura Mail 内置助手，请用不超过 12 个字的简体中文回答。",
-			"请回复：大模型连通成功",
+			"请回复：连接成功",
 			false,
 			32,
 		)
@@ -637,7 +633,7 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 			Target:    "llm",
 			Model:     model,
 			LatencyMs: latency,
-			Message:   fmt.Sprintf("大模型连通成功（回复「%s」，耗时 %dms）", reply, latency),
+			Message:   fmt.Sprintf("「阅读与写信助手」连接成功（回复「%s」，耗时 %dms）", reply, latency),
 		}, nil
 	default:
 		return AITestResult{}, fmt.Errorf("未知的测试目标：%s", target)

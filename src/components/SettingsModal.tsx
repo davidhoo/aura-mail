@@ -2,9 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Code2,
   ExternalLink,
   HardDrive,
+  HelpCircle,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -631,7 +634,7 @@ const AccountConfigCard: React.FC<{
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-teal-900">
               <Smartphone className="h-3.5 w-3.5 text-teal-600" />
-              <span>外网免 VPN 备用通道（ActiveSync · 模拟 iPadOS Mail）</span>
+              <span>外网免 VPN 备用通道（离网自动切换，无需重复建号）</span>
             </div>
             {acc.easFallbackEndpoint && !easEditing ? (
               <div className="flex items-center gap-1.5">
@@ -794,11 +797,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [adding, setAdding] = useState(false);
   const [connectMode, setConnectMode] = useState<ConnectMode>('eas');
+  const [showAdvancedConnect, setShowAdvancedConnect] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 免 VPN Exchange ActiveSync (EAS) 表单（模拟 iPadOS Mail）
-  const [easLabel, setEasLabel] = useState('公司 Exchange (免 VPN)');
+  // 公司邮箱（免 VPN 随时收发 / ActiveSync）表单
+  const [easLabel, setEasLabel] = useState('公司邮箱');
   const [easDisplayName, setEasDisplayName] = useState('');
   const [easEndpoint, setEasEndpoint] = useState('');
   const [easEmail, setEasEmail] = useState('');
@@ -951,10 +955,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (acc.lastSyncError) {
         onToast(acc.lastSyncError);
       } else {
-        onToast(`已通过 ActiveSync (iPad) 免 VPN 接入：${acc.email}`);
+        onToast(`已成功接入公司邮箱（免 VPN）：${acc.email}`);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'ActiveSync 连接失败');
+      setErrorMsg(err instanceof Error ? err.message : '连接失败，请核对邮箱地址、服务器地址和密码');
     } finally {
       setSubmitting(false);
     }
@@ -983,11 +987,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const navTabs: { id: SettingsSection; label: string; icon: React.ReactNode }[] = [
-    { id: 'accounts', label: '账号与发件人', icon: <Mail className="h-4 w-4" /> },
+    { id: 'accounts', label: '邮箱账号', icon: <Mail className="h-4 w-4" /> },
+    { id: 'ai-roadmap', label: 'AI 助手', icon: <Sparkles className="h-4 w-4" /> },
     { id: 'appearance', label: '外观与字体', icon: <Type className="h-4 w-4" /> },
-    { id: 'cache', label: '按需同步与缓存', icon: <HardDrive className="h-4 w-4" /> },
-    { id: 'safety', label: '安全护栏说明', icon: <ShieldCheck className="h-4 w-4" /> },
-    { id: 'ai-roadmap', label: 'AI 引擎', icon: <Sparkles className="h-4 w-4" /> },
+    { id: 'cache', label: '同步与空间', icon: <HardDrive className="h-4 w-4" /> },
+    { id: 'safety', label: '隐私与安全', icon: <ShieldCheck className="h-4 w-4" /> },
   ];
 
   return (
@@ -1051,15 +1055,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </h2>
               <p className="mt-0.5 text-[12px] text-zinc-400">
                 {section === 'accounts' &&
-                  '管理邮箱账号、配置发件人展示姓名、切换只读保护锁与更新钥匙串凭据'}
+                  '添加和管理公司邮箱与个人邮箱，设置发件人姓名、签名与只读保护'}
+                {section === 'ai-roadmap' &&
+                  '可选配置 AI 摘要、写信润色与智能分类；不开启也能正常收发全部邮件'}
                 {section === 'appearance' &&
                   '定制界面字体风格、全局缩放比例，以及邮件正文阅读与撰写排版'}
                 {section === 'cache' &&
-                  '滑动时间窗元数据 + 正文 LRU 按需缓存 + 附件按需下载，告别大邮箱爆盘'}
+                  '管理新邮件提醒频率、桌面通知与本地缓存空间（仅按需下载，不爆盘）'}
                 {section === 'safety' &&
-                  '支持真实发送、回复与移入废纸篓，同时彻底规避不可逆硬删与自动误发'}
-                {section === 'ai-roadmap' &&
-                  '配置 System 1 决策模型与 System 2 大模型，支持纯内网硬隔离（Draft-Only）'}
+                  '所有删除均进废纸篓可恢复，密码仅存系统钥匙串，AI 绝不自动发信'}
               </p>
             </div>
             <button
@@ -1088,9 +1092,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {adding ? (
                   <div className="rounded-2xl border border-blue-500/25 bg-blue-50/30 p-4">
                     <div className="mb-3 flex items-center justify-between">
-                      <span className="text-[13.5px] font-semibold text-zinc-900">
-                        接入 Exchange / Outlook 账号
-                      </span>
+                      <div>
+                        <span className="text-[13.5px] font-semibold text-zinc-900">
+                          添加邮箱账号
+                        </span>
+                        <span className="ml-2 text-[11.5px] text-zinc-500">
+                          第 1 步选邮箱类型 → 第 2 步填必填项即可连接
+                        </span>
+                      </div>
                       {accounts.length > 0 && (
                         <button
                           onClick={() => setAdding(false)}
@@ -1106,26 +1115,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         [
                           {
                             id: 'eas',
-                            title: '公司 Exchange 移动协议 (ActiveSync)',
-                            sub: '免 VPN · 模拟 iPadOS Mail · 第一阶段只读验证',
+                            title: '公司邮箱（免 VPN 随时收发）',
+                            sub: '推荐 · 手机能配就能用（ActiveSync）',
                             icon: <Smartphone className="h-3.5 w-3.5 text-teal-600" />,
                           },
                           {
                             id: 'ews',
-                            title: '公司自建 Exchange (EWS)',
-                            sub: '内网 / VPN · NTLM / Basic / Bearer',
+                            title: '公司邮箱（内网 / VPN 直连）',
+                            sub: '高速直连 Exchange，支持绑定免 VPN 备用',
                             icon: <Server className="h-3.5 w-3.5 text-indigo-600" />,
                           },
                           {
                             id: 'graph-oauth',
-                            title: 'Outlook / M365 网页登录',
-                            sub: 'OAuth 2.0 PKCE · 自动续期',
+                            title: 'Outlook / Microsoft 365',
+                            sub: '通过微软网页安全授权登录（自动续期）',
                             icon: <KeyRound className="h-3.5 w-3.5 text-blue-600" />,
                           },
                           {
                             id: 'graph-token',
-                            title: 'Outlook 临时 Token 速测',
-                            sub: 'Graph Explorer · 10 秒体验',
+                            title: 'Outlook 临时令牌速测',
+                            sub: '适合开发者粘贴临时 Token 快速体验',
                             icon: <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" />,
                           },
                         ] as const
@@ -1134,6 +1143,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           key={m.id}
                           onClick={() => {
                             setConnectMode(m.id);
+                            setShowAdvancedConnect(false);
                             setErrorMsg(null);
                           }}
                           className={`rounded-xl border p-2.5 text-left transition ${
@@ -1153,90 +1163,126 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     {connectMode === 'eas' && (
                       <div className="space-y-2.5">
-                        <div className="rounded-xl border border-teal-500/20 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
-                          <div className="font-medium text-zinc-800">
-                            模拟 iPadOS 原生 Mail 客户端（固定设备 ID 存钥匙串，第一阶段默认只读保护）
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-zinc-500">
-                            首次接入后若收到公司发来的移动设备确认邮件，请在邮件中确认放行，再点「同步」即可免 VPN 收信。
+                        <div className="flex items-start gap-2 rounded-xl border border-teal-500/20 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
+                          <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-600" />
+                          <div>
+                            <div className="font-medium text-zinc-800">
+                              填这 3 项即可：服务器地址一般与手机自带邮件里填的 Exchange 服务器相同（如 mail.example.com）
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-zinc-500">
+                              首次接入若收到「新移动设备确认」邮件，在网页邮箱确认放行后再点同步即可；密码仅加密存 macOS 钥匙串。
+                            </div>
                           </div>
                         </div>
-
-                        <div className="grid grid-cols-3 gap-2">
-                          <input
-                            value={easLabel}
-                            onChange={(e) => setEasLabel(e.target.value)}
-                            placeholder="账号别名（如：公司 Exchange 免 VPN）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            value={easDisplayName}
-                            onChange={(e) => setEasDisplayName(e.target.value)}
-                            placeholder="发件人姓名（如：张明）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            inputMode="email"
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={easEmail}
-                            onChange={(e) => setEasEmail(e.target.value)}
-                            placeholder="公司邮箱（name@example.com）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                          />
-                        </div>
-
-                        <input
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={easEndpoint}
-                          onChange={(e) => setEasEndpoint(e.target.value)}
-                          placeholder="ActiveSync 服务器（如：mail.example.com）"
-                          className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                        />
 
                         <div className="grid grid-cols-2 gap-2">
-                          <input
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={easUsername}
-                            onChange={(e) => setEasUsername(e.target.value)}
-                            placeholder="登录用户名（邮箱或域账号，留空默认同邮箱）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                          />
+                          <label className="block">
+                            <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                              公司邮箱 <span className="text-rose-500">*</span>
+                            </span>
+                            <input
+                              inputMode="email"
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={easEmail}
+                              onChange={(e) => setEasEmail(e.target.value)}
+                              placeholder="name@example.com"
+                              className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                              服务器地址 <span className="text-rose-500">*</span>
+                            </span>
+                            <input
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={easEndpoint}
+                              onChange={(e) => setEasEndpoint(e.target.value)}
+                              placeholder="例如：mail.example.com"
+                              className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                          </label>
+                        </div>
+
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                            邮箱密码 <span className="text-rose-500">*</span>
+                          </span>
                           <input
                             type="password"
                             autoComplete="off"
                             value={easPassword}
                             onChange={(e) => setEasPassword(e.target.value)}
-                            placeholder="邮箱密码（仅加密存 macOS 钥匙串）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                            placeholder="输入邮箱密码（仅加密存入 macOS 系统钥匙串）"
+                            className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
                           />
-                        </div>
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedConnect((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-500 hover:text-zinc-800"
+                        >
+                          {showAdvancedConnect ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <span>更多选项（可选：登录用户名、发件人姓名、同步天数）</span>
+                        </button>
+
+                        {showAdvancedConnect && (
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/[0.06] bg-white/80 p-3">
+                            <input
+                              value={easLabel}
+                              onChange={(e) => setEasLabel(e.target.value)}
+                              placeholder="侧边栏别名（如：公司邮箱）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              value={easDisplayName}
+                              onChange={(e) => setEasDisplayName(e.target.value)}
+                              placeholder="发件人姓名（如：张明）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={easUsername}
+                              onChange={(e) => setEasUsername(e.target.value)}
+                              placeholder="登录用户名（留空默认同邮箱）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <select
+                              value={easWindowDays}
+                              onChange={(e) => setEasWindowDays(Number(e.target.value))}
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-700"
+                            >
+                              <option value={7}>默认同步近 7 天</option>
+                              <option value={14}>默认同步近 14 天</option>
+                              <option value={30}>默认同步近 30 天（推荐）</option>
+                            </select>
+                          </div>
+                        )}
 
                         <div className="flex items-center justify-between pt-1">
-                          <select
-                            value={easWindowDays}
-                            onChange={(e) => setEasWindowDays(Number(e.target.value))}
-                            className="rounded-xl border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-700"
-                          >
-                            <option value={7}>默认同步近 7 天</option>
-                            <option value={14}>默认同步近 14 天</option>
-                            <option value={30}>默认同步近 30 天（推荐）</option>
-                          </select>
+                          <span className="text-[11px] text-zinc-400">
+                            默认同步近 {easWindowDays} 天邮件，接入后可随时在卡片上调整
+                          </span>
                           <button
                             disabled={submitting || !easEndpoint.trim() || !easPassword}
                             onClick={handleEASConnect}
                             className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-[12.5px] font-medium text-white transition hover:bg-teal-700 disabled:opacity-50"
                           >
                             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                            <span>{submitting ? '以 iPad 身份握手中…' : '验证并只读接入'}</span>
+                            <span>{submitting ? '正在验证并连接…' : '验证并接入账号'}</span>
                           </button>
                         </div>
                       </div>
@@ -1245,9 +1291,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {connectMode === 'graph-oauth' && (
                       <div className="space-y-2.5">
                         <div className="rounded-xl border border-blue-500/15 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="font-medium text-zinc-800">
-                              申请 Mail.ReadWrite + Mail.Send（支持收发/回复/移入废纸篓）
+                              通过微软官方登录页授权（需填写微软应用 Client ID，支持自动续期）
                             </span>
                             <button
                               onClick={() =>
@@ -1257,37 +1303,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               }
                               className="inline-flex shrink-0 items-center gap-1 font-medium text-blue-600 hover:underline"
                             >
-                              <span>打开 Azure 应用注册</span>
+                              <span>前往 Azure 创建应用</span>
                               <ExternalLink className="h-3 w-3" />
                             </button>
                           </div>
+                          <div className="mt-1 text-[11px] text-zinc-500">
+                            注册应用时将重定向 URI 设为本机回环 <code className="rounded bg-zinc-100 px-1">http://localhost</code>，并允许公共客户端流即可。
+                          </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
-                          <input
-                            value={oauthLabel}
-                            onChange={(e) => setOauthLabel(e.target.value)}
-                            placeholder="账号别名（如：私人 Outlook）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            value={oauthDisplayName}
-                            onChange={(e) => setOauthDisplayName(e.target.value)}
-                            placeholder="发件人姓名（展示用，可选）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={oauthTenant}
-                            onChange={(e) => setOauthTenant(e.target.value)}
-                            placeholder="Tenant ID（个人填 common）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                          />
-                        </div>
-                        <div className="grid grid-cols-3 gap-2">
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                            Microsoft 应用 ID (Client ID) <span className="text-rose-500">*</span>
+                          </span>
                           <input
                             autoComplete="off"
                             autoCorrect="off"
@@ -1295,21 +1323,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             spellCheck={false}
                             value={oauthClientId}
                             onChange={(e) => setOauthClientId(e.target.value)}
-                            placeholder="Microsoft Entra Application (client) ID"
-                            className="col-span-2 rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                            placeholder="例如：11111111-2222-3333-4444-555555555555"
+                            className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
                           />
-                          <select
-                            value={oauthWindowDays}
-                            onChange={(e) => setOauthWindowDays(Number(e.target.value))}
-                            className="rounded-xl border border-black/[0.08] bg-white px-2.5 py-2 text-[12px] text-zinc-800"
-                          >
-                            <option value={14}>同步近 14 天</option>
-                            <option value={30}>同步近 30 天</option>
-                            <option value={90}>同步近 90 天</option>
-                          </select>
-                        </div>
+                        </label>
 
-                        <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedConnect((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-500 hover:text-zinc-800"
+                        >
+                          {showAdvancedConnect ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <span>更多选项（可选：组织 Tenant ID、别名、同步天数）</span>
+                        </button>
+
+                        {showAdvancedConnect && (
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/[0.06] bg-white/80 p-3">
+                            <input
+                              value={oauthLabel}
+                              onChange={(e) => setOauthLabel(e.target.value)}
+                              placeholder="侧边栏别名（如：个人 Outlook）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              value={oauthDisplayName}
+                              onChange={(e) => setOauthDisplayName(e.target.value)}
+                              placeholder="发件人姓名（可选）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={oauthTenant}
+                              onChange={(e) => setOauthTenant(e.target.value)}
+                              placeholder="Tenant ID（个人保持 common）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <select
+                              value={oauthWindowDays}
+                              onChange={(e) => setOauthWindowDays(Number(e.target.value))}
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-800"
+                            >
+                              <option value={14}>同步近 14 天</option>
+                              <option value={30}>同步近 30 天（推荐）</option>
+                              <option value={90}>同步近 90 天</option>
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-[11px] text-zinc-400">
+                            点击后将在默认浏览器中打开微软安全登录页
+                          </span>
                           <button
                             disabled={submitting || !oauthClientId.trim()}
                             onClick={handleGraphOAuthLogin}
@@ -1325,9 +1396,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {connectMode === 'graph-token' && (
                       <div className="space-y-2.5">
                         <div className="rounded-xl border border-sky-500/20 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="font-medium text-zinc-800">
-                              使用 Graph Explorer 临时 Token（测试发信/删除需勾选 Mail.ReadWrite 与 Mail.Send）
+                              在微软 Graph Explorer 登录后复制 Access Token，10 秒快速体验（有效期约 1 小时）
                             </span>
                             <button
                               onClick={() =>
@@ -1343,57 +1414,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                            Access Token <span className="text-rose-500">*</span>
+                          </span>
                           <input
-                            value={tokenLabel}
-                            onChange={(e) => setTokenLabel(e.target.value)}
-                            placeholder="账号别名"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            value={tokenDisplayName}
-                            onChange={(e) => setTokenDisplayName(e.target.value)}
-                            placeholder="发件人姓名（展示用）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
+                            type="password"
                             autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={tokenEndpoint}
-                            onChange={(e) => setTokenEndpoint(e.target.value)}
-                            placeholder="https://graph.microsoft.com/v1.0"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                            value={accessToken}
+                            onChange={(e) => setAccessToken(e.target.value)}
+                            placeholder="粘贴临时 Access Token（仅加密存入系统钥匙串）"
+                            className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
                           />
-                        </div>
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          value={accessToken}
-                          onChange={(e) => setAccessToken(e.target.value)}
-                          placeholder="粘贴 Microsoft Graph Access Token（仅写入 macOS 钥匙串）"
-                          className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                        />
-                        <div className="flex items-center justify-between pt-1">
-                          <input
-                            inputMode="email"
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={tokenMailbox}
-                            onChange={(e) => setTokenMailbox(e.target.value)}
-                            placeholder="指定邮箱（默认留空走 /me）"
-                            className="w-[240px] rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
-                          />
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedConnect((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-500 hover:text-zinc-800"
+                        >
+                          {showAdvancedConnect ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <span>更多选项（可选：别名、自定义接口地址、指定邮箱）</span>
+                        </button>
+
+                        {showAdvancedConnect && (
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/[0.06] bg-white/80 p-3">
+                            <input
+                              value={tokenLabel}
+                              onChange={(e) => setTokenLabel(e.target.value)}
+                              placeholder="账号别名"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              value={tokenDisplayName}
+                              onChange={(e) => setTokenDisplayName(e.target.value)}
+                              placeholder="发件人姓名（可选）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={tokenEndpoint}
+                              onChange={(e) => setTokenEndpoint(e.target.value)}
+                              placeholder="https://graph.microsoft.com/v1.0"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              inputMode="email"
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={tokenMailbox}
+                              onChange={(e) => setTokenMailbox(e.target.value)}
+                              placeholder="指定邮箱（默认留空自动识别）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex justify-end pt-1">
                           <button
                             disabled={submitting || !accessToken.trim()}
                             onClick={handleGraphTokenConnect}
                             className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-[12.5px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50"
                           >
                             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                            <span>{submitting ? '验证并同步中…' : '验证并接入'}</span>
+                            <span>{submitting ? '正在验证并同步…' : '验证并接入'}</span>
                           </button>
                         </div>
                       </div>
@@ -1401,92 +1494,140 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     {connectMode === 'ews' && (
                       <div className="space-y-2.5">
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="flex items-start gap-2 rounded-xl border border-indigo-500/20 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
+                          <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                          <div>
+                            <div className="font-medium text-zinc-800">
+                              适合在公司内网或连着 VPN 使用，接入后还可在账号卡片一键绑定「外网免 VPN 备用通道」
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-zinc-500">
+                              EWS 地址通常为公司网页邮箱域名加上 <code className="rounded bg-zinc-100 px-1">/EWS/Exchange.asmx</code>（可向公司 IT 确认）。
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="block">
+                            <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                              公司邮箱 <span className="text-rose-500">*</span>
+                            </span>
+                            <input
+                              inputMode="email"
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={ewsEmail}
+                              onChange={(e) => setEwsEmail(e.target.value)}
+                              placeholder="name@example.com"
+                              className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                              密码 / Token <span className="text-rose-500">*</span>
+                            </span>
+                            <input
+                              type="password"
+                              value={ewsPassword}
+                              onChange={(e) => setEwsPassword(e.target.value)}
+                              placeholder="邮箱密码（仅加密存钥匙串）"
+                              className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                          </label>
+                        </div>
+
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                            EWS 服务器地址 <span className="text-rose-500">*</span>
+                          </span>
                           <input
-                            value={ewsLabel}
-                            onChange={(e) => setEwsLabel(e.target.value)}
-                            placeholder="账号别名（如：公司 Exchange）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            value={ewsDisplayName}
-                            onChange={(e) => setEwsDisplayName(e.target.value)}
-                            placeholder="发件人姓名（如：张明）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            inputMode="email"
                             autoComplete="off"
                             autoCorrect="off"
                             autoCapitalize="none"
                             spellCheck={false}
-                            value={ewsEmail}
-                            onChange={(e) => setEwsEmail(e.target.value)}
-                            placeholder="公司邮箱（name@company.com）"
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                            value={ewsEndpoint}
+                            onChange={(e) => setEwsEndpoint(e.target.value)}
+                            placeholder="https://mail.example.com/EWS/Exchange.asmx"
+                            className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
                           />
-                        </div>
-                        <input
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={ewsEndpoint}
-                          onChange={(e) => setEwsEndpoint(e.target.value)}
-                          placeholder="EWS 地址（如：https://mail.example.com/EWS/Exchange.asmx）"
-                          className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                        />
-                        <div className="grid grid-cols-3 gap-2">
-                          <select
-                            value={ewsAuthType}
-                            onChange={(e) =>
-                              setEwsAuthType(e.target.value as 'ntlm' | 'basic' | 'bearer')
-                            }
-                            className="rounded-xl border border-black/[0.08] bg-white px-2.5 py-2 text-[12px] text-zinc-800"
-                          >
-                            <option value="ntlm">NTLM（域账号推荐）</option>
-                            <option value="basic">Basic Auth (HTTPS)</option>
-                            <option value="bearer">OAuth Bearer Token</option>
-                          </select>
-                          <input
-                            autoComplete="off"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={ewsUsername}
-                            onChange={(e) => setEwsUsername(e.target.value)}
-                            placeholder={
-                              ewsAuthType === 'bearer'
-                                ? '用户名（可选）'
-                                : '域账号（CORP\\user 或邮箱）'
-                            }
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                          />
-                          <input
-                            type="password"
-                            value={ewsPassword}
-                            onChange={(e) => setEwsPassword(e.target.value)}
-                            placeholder={ewsAuthType === 'bearer' ? 'Bearer Token' : '密码（存钥匙串）'}
-                            className="rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
-                          />
-                        </div>
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedConnect((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-500 hover:text-zinc-800"
+                        >
+                          {showAdvancedConnect ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <span>更多选项（可选：认证方式、域账号、发件人姓名、同步天数）</span>
+                        </button>
+
+                        {showAdvancedConnect && (
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/[0.06] bg-white/80 p-3">
+                            <input
+                              value={ewsLabel}
+                              onChange={(e) => setEwsLabel(e.target.value)}
+                              placeholder="侧边栏别名（如：公司邮箱）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              value={ewsDisplayName}
+                              onChange={(e) => setEwsDisplayName(e.target.value)}
+                              placeholder="发件人姓名（如：张明）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <select
+                              value={ewsAuthType}
+                              onChange={(e) =>
+                                setEwsAuthType(e.target.value as 'ntlm' | 'basic' | 'bearer')
+                              }
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-800"
+                            >
+                              <option value="ntlm">NTLM（公司域账号推荐）</option>
+                              <option value="basic">Basic Auth (HTTPS)</option>
+                              <option value="bearer">OAuth Bearer Token</option>
+                            </select>
+                            <input
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={ewsUsername}
+                              onChange={(e) => setEwsUsername(e.target.value)}
+                              placeholder={
+                                ewsAuthType === 'bearer'
+                                  ? '用户名（可选）'
+                                  : '登录用户名（留空默认同邮箱）'
+                              }
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <select
+                              value={ewsWindowDays}
+                              onChange={(e) => setEwsWindowDays(Number(e.target.value))}
+                              className="col-span-2 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-700"
+                            >
+                              <option value={14}>默认同步近 14 天</option>
+                              <option value={30}>默认同步近 30 天（推荐）</option>
+                              <option value={90}>默认同步近 90 天</option>
+                            </select>
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between pt-1">
-                          <select
-                            value={ewsWindowDays}
-                            onChange={(e) => setEwsWindowDays(Number(e.target.value))}
-                            className="rounded-xl border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-zinc-700"
-                          >
-                            <option value={14}>默认同步近 14 天</option>
-                            <option value={30}>默认同步近 30 天</option>
-                            <option value={90}>默认同步近 90 天</option>
-                          </select>
+                          <span className="text-[11px] text-zinc-400">
+                            默认认证：{ewsAuthType.toUpperCase()} · 同步近 {ewsWindowDays} 天
+                          </span>
                           <button
                             disabled={submitting || !ewsEndpoint.trim() || !ewsPassword}
                             onClick={handleEWSConnect}
                             className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-[12.5px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50"
                           >
                             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                            <span>{submitting ? '验证并同步中…' : '验证并接入'}</span>
+                            <span>{submitting ? '正在验证并同步…' : '验证并接入账号'}</span>
                           </button>
                         </div>
                       </div>
@@ -1505,7 +1646,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-dashed border-zinc-300 py-3 text-[12.5px] font-medium text-zinc-600 transition hover:border-blue-400 hover:bg-blue-50/30 hover:text-blue-700"
                   >
                     <Plus className="h-4 w-4" />
-                    <span>添加 Exchange / Outlook 账号</span>
+                    <span>添加新的邮箱账号</span>
                   </button>
                 )}
               </div>
@@ -1516,7 +1657,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-4">
                 <div className="grid grid-cols-3 gap-3">
                   <div className="rounded-2xl border border-black/[0.06] bg-white p-3.5">
-                    <div className="text-[11px] text-zinc-400">L1 滑动窗口元数据</div>
+                    <div className="text-[11px] text-zinc-400">已索引邮件列表</div>
                     <div className="mt-1 text-[20px] font-semibold tabular-nums text-zinc-900">
                       {cacheStats.metadataCount} 封
                     </div>
@@ -1525,7 +1666,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                   <div className="rounded-2xl border border-black/[0.06] bg-white p-3.5">
-                    <div className="text-[11px] text-zinc-400">L2 正文按需 LRU 缓存</div>
+                    <div className="text-[11px] text-zinc-400">已缓存邮件正文</div>
                     <div className="mt-1 text-[20px] font-semibold tabular-nums text-zinc-900">
                       {formatBytes(cacheStats.bodyCacheBytes)}
                     </div>
@@ -1534,7 +1675,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                   <div className="rounded-2xl border border-black/[0.06] bg-white p-3.5">
-                    <div className="text-[11px] text-zinc-400">L3 附件按需缓存</div>
+                    <div className="text-[11px] text-zinc-400">已下载附件文件</div>
                     <div className="mt-1 text-[20px] font-semibold tabular-nums text-zinc-900">
                       {formatBytes(cacheStats.attachmentCacheBytes)}
                     </div>
@@ -1639,20 +1780,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-3">
                 {[
                   {
-                    title: '安全软删除：仅移入服务器「已删除邮件」，严禁永久硬删',
-                    desc: '点击删除必须经过界面二次确认，底层仅调用 EWS MoveToDeletedItems 或 Graph Move(deleteditems)，不会调用 HardDelete，随时可在废纸篓恢复。',
+                    title: '删除邮件仅移入废纸篓，绝不永久硬删',
+                    desc: '点击删除前都会弹窗二次确认，且仅将邮件移入邮箱「已删除邮件」文件夹，随时可找回，不会发生不可逆误删。',
                   },
                   {
-                    title: '人工显式确认发送与回复（Human-in-the-Loop）',
-                    desc: '发送新邮件、回复与回复全部必须由用户在界面显式点击「发送邮件」或按 ⌘↵ 才会触发，且支持随时「存为本地草稿」。',
+                    title: '发信必须由您亲手确认，AI 绝不擅自发送',
+                    desc: 'AI 助手最多只能帮您生成回复草稿或润色内容；真正发出邮件必须由您在界面点击「发送邮件」或按下 ⌘↵。',
                   },
                   {
-                    title: '单账号可随时一键开启「只读保护锁」',
-                    desc: '在「账号与发件人」中可为任意账号单独开启只读保护锁；锁定后后端会强制拦截该账号的一切发送、回复、删除与已读回写操作。',
+                    title: '随时为任意账号开启「只读保护锁」',
+                    desc: '在「邮箱账号」中可随时给任意账号上锁；锁定后，该账号仅允许浏览与搜索，彻底禁止发送、回复与删除操作。',
                   },
                   {
-                    title: '凭据隔离存入 macOS 系统钥匙串（Keychain）',
-                    desc: '所有 OAuth Token、Refresh Token 与 EWS 密码均通过系统原生 Keychain 加密存储，绝不写入本地 SQLite 或明文配置文件。',
+                    title: '密码与密钥只存 macOS 系统钥匙串',
+                    desc: '所有邮箱密码、登录令牌与 AI API Key 均交由 macOS 原生钥匙串加密保存，绝不以明文形式写入本地数据库或配置文件。',
                   },
                 ].map((item) => (
                   <div

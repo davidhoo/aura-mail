@@ -87,7 +87,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
             type="button"
             disabled={triaging}
             onClick={() => onRunTriage(true)}
-            title="使用 System 1 决策模型对近 80 封收件箱邮件重新执行毫秒级分流"
+            title="重新使用 AI 整理近期收件箱邮件"
             className="inline-flex h-6 items-center gap-1 rounded-lg border border-indigo-500/20 bg-indigo-50/80 px-2 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100/80 disabled:opacity-50"
           >
             {triaging ? (
@@ -95,7 +95,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
             ) : (
               <Sparkles className="h-3 w-3" />
             )}
-            <span>智能分流</span>
+            <span>智能分类</span>
           </button>
           <button
             type="button"
@@ -126,7 +126,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
           </p>
           {data && data.unanalyzedCount > 0 && (
             <div className="mt-2 flex items-center justify-between border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
-              <span>尚有 {data.unanalyzedCount} 封近期收件箱邮件未分流</span>
+              <span>还有 {data.unanalyzedCount} 封近期邮件待 AI 分类</span>
               <button
                 type="button"
                 disabled={triaging}

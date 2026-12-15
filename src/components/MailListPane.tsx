@@ -455,7 +455,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               {msg.ai?.oneLineAsk || msg.bodyPreview || '（无预览文本，点击按需拉取正文）'}
             </p>
             <span
-              title={msg.bodyCached ? '正文已缓存在本地 L2' : '正文按需拉取（不占本地空间）'}
+              title={msg.bodyCached ? '正文已缓存到本地，离线可读' : '打开时按需拉取正文（节省本地空间）'}
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                 msg.bodyCached ? 'bg-emerald-400' : 'bg-zinc-300'
               }`}
@@ -466,7 +466,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <div className="mt-1 flex flex-wrap items-center gap-1">
               {msg.ai?.intentLabel && (
                 <span
-                  title={msg.ai.reason || `System 1 决策分流（置信度 ${msg.ai.confidence ?? 0}%）`}
+                  title={msg.ai.reason || `AI 智能分类（置信度 ${msg.ai.confidence ?? 0}%）`}
                   className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
                     msg.ai.intentLabel === '系统待办'
                       ? 'bg-amber-500/12 text-amber-700'
@@ -532,7 +532,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               type="button"
               disabled={aiTriaging}
               onClick={onRunAITriage}
-              title="使用 System 1 决策模型对当前列表执行毫秒级智能分流"
+              title="使用 AI 自动整理当前列表中的邮件"
               className="inline-flex h-6 items-center gap-1 rounded-lg border border-black/[0.06] bg-white/80 px-2 text-[11px] font-medium text-zinc-600 transition hover:border-blue-500/30 hover:bg-blue-50/70 hover:text-blue-700 disabled:opacity-50"
             >
               {aiTriaging ? (
@@ -540,7 +540,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               ) : (
                 <Sparkles className="h-3 w-3 text-indigo-500" />
               )}
-              <span>AI 分流</span>
+              <span>智能分类</span>
             </button>
           )}
         </div>

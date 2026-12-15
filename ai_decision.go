@@ -202,7 +202,7 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 			meta.IntentLabel = "系统通知"
 			meta.Priority = "low"
 			meta.Confidence = int(math.Round(math.Max(pAuto, intentConf) * 100))
-			meta.Reason = "决策模型识别为系统自动通知或周期播报"
+			meta.Reason = "AI 识别为系统自动通知或周期播报"
 		}
 		return meta
 	}

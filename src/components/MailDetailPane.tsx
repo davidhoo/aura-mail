@@ -652,7 +652,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           </div>
           <p className="text-[13.5px] font-medium text-zinc-700">选择一封邮件开始阅读</p>
           <p className="mt-1 max-w-[320px] text-[12px] text-zinc-400">
-            点击邮件时会自动按需拉取正文并进入本地 LRU 缓存；使用 J / K 上下切换，⌘K 快速搜索本地与历史邮件。
+            点击左侧邮件即可阅读正文（支持按需缓存）；使用 J / K 上下切换，⌘K 快速搜索邮件。
           </p>
         </div>
       </div>
@@ -887,7 +887,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
               ) : (
                 <>
                   <HardDrive className="h-3 w-3 text-emerald-600" />
-                  <span>命中本地 L2 缓存</span>
+                  <span>本地已缓存</span>
                 </>
               )}
             </span>

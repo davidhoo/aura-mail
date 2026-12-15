@@ -233,7 +233,7 @@ func (s *MailService) SummarizeMessageWithAI(ctx context.Context, messageID stri
 		IntentReplies   []AIIntentReply    `json:"intentReplies"`
 	}
 	if err := json.Unmarshal([]byte(extractJSONObject(content)), &parsed); err != nil {
-		return MessageAIMeta{}, fmt.Errorf("解析大模型摘要 JSON 失败：%w", err)
+		return MessageAIMeta{}, fmt.Errorf("AI 摘要结果格式解析失败，请稍后重试或更换模型：%w", err)
 	}
 
 	existing, _, _ := store.GetMessageAIMeta(messageID)

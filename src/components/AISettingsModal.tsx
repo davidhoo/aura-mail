@@ -290,7 +290,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
               </h2>
               <p className="mt-0.5 text-[12px] text-zinc-400">
                 {tab === 'providers' &&
-                  '接入公司内网大模型、轻量决策模型（System 1）与本机 Apple Silicon 引擎'}
+                  '接入公司内网大模型、智能分类模型与本机 Apple Silicon 引擎'}
                 {tab === 'routing' &&
                   '按延迟与推理复杂度，为不同邮件能力分配最合适的模型'}
                 {tab === 'mcp' &&
@@ -336,7 +336,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                             }`}
                           >
                             {p.type === 'decision-model'
-                              ? '决策模型'
+                              ? '智能分类'
                               : p.type === 'intranet-llm'
                                 ? '内网大模型'
                                 : '本机端侧'}
@@ -420,7 +420,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                 {addingNew ? (
                   <div className="rounded-2xl border border-indigo-500/25 bg-indigo-50/35 p-4">
                     <div className="mb-3 text-[13px] font-semibold text-zinc-900">
-                      新增自定义内网 / 决策模型
+                      新增自定义内网 / 分类模型
                     </div>
                     <div className="grid grid-cols-2 gap-2.5">
                       <input
@@ -437,7 +437,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                         className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12.5px] focus:outline-none"
                       >
                         <option value="intranet-llm">公司内网大模型</option>
-                        <option value="decision-model">轻量决策模型 (System 1)</option>
+                        <option value="decision-model">高速智能分类模型</option>
                         <option value="local-mlx">本机端侧模型</option>
                       </select>
                       <input
@@ -474,7 +474,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                     className="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-dashed border-zinc-300 py-3 text-[12.5px] font-medium text-zinc-500 transition hover:border-indigo-400 hover:bg-indigo-50/30 hover:text-indigo-700"
                   >
                     <Plus className="h-4 w-4" />
-                    <span>接入新的内网或决策模型端点</span>
+                    <span>接入新的内网或智能分类服务端点</span>
                   </button>
                 )}
               </div>
@@ -494,7 +494,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                     </span>
                     <ArrowRight className="h-3 w-3 shrink-0 text-indigo-400" />
                     <span className="whitespace-nowrap rounded-lg bg-indigo-600 px-2 py-1 font-medium text-white shadow-xs">
-                      决策模型（分类/意图）
+                      智能分类（待办/抄送/通知）
                     </span>
                     <ArrowRight className="h-3 w-3 shrink-0 text-indigo-400" />
                     <span className="whitespace-nowrap rounded-lg bg-blue-600 px-2 py-1 font-medium text-white shadow-xs">
@@ -513,7 +513,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                       {
                         key: 'classificationAndIntent',
                         title: '自动分类、意图识别与跟进监测',
-                        desc: '高频实时任务：判定是否需要你回复、提取截止时间、识别 CC 噪音。推荐绑定毫秒级决策模型。',
+                        desc: '高频实时任务：判定是否需要你回复、提取截止时间、识别 CC 噪音。推荐绑定高速分类模型。',
                       },
                       {
                         key: 'summaryAndDigest',
@@ -1011,8 +1011,8 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
                     },
                     {
                       key: 'showDecisionConfidence',
-                      title: '界面展示决策模型置信度与判定依据',
-                      desc: '在邮件卡片与摘要区显示决策模型的置信度百分比与判定原因，便于核查与纠偏。',
+                      title: '界面展示 AI 分类置信度与判定依据',
+                      desc: '在邮件卡片与摘要区显示 AI 分类的置信度百分比与判定原因，便于核查与纠偏。',
                     },
                   ] as const
                 ).map((item) => (

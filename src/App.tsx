@@ -508,9 +508,13 @@ export function App() {
       if (activeView === 'today') {
         await refreshTodayBriefing(activeAccountId);
       }
-      showToast(count > 0 ? `智能决策模型已完成 ${count} 封邮件分流` : '暂无可分流的邮件（请先在设置中启用 AI 引擎）');
+      showToast(
+        count > 0
+          ? `AI 已完成 ${count} 封邮件智能分类`
+          : '暂无待分类邮件（如需开启自动分类，请前往「设置 → AI 助手」）'
+      );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'AI 分流失败');
+      showToast(err instanceof Error ? err.message : 'AI 智能分类失败，请检查「设置 → AI 助手」');
     } finally {
       setAiTriaging(false);
     }

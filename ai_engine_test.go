@@ -68,8 +68,8 @@ func TestAIConfigGuardrailAndConnectivity(t *testing.T) {
 	}
 
 	res1, err := svc.TestAIConnection(context.Background(), "decision")
-	if err != nil || !res1.OK || !strings.Contains(res1.Message, "95%") {
-		t.Fatalf("决策模型连通测试失败：%+v err=%v", res1, err)
+	if err != nil || !res1.OK || !strings.Contains(res1.Message, "连接成功") {
+		t.Fatalf("邮件智能分类连接测试失败：%+v err=%v", res1, err)
 	}
 	res2, err := svc.TestAIConnection(context.Background(), "llm")
 	if err != nil || !res2.OK || !strings.Contains(res2.Message, "大模型连通成功") {
