@@ -1026,7 +1026,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
               <button
                 onClick={() => onReply(detail, false)}
                 title="回复发件人"
-                className="relative ml-1 inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+                className="relative ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
               >
                 <Reply className="h-3.5 w-3.5" />
                 <span>回复</span>
@@ -1035,7 +1035,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
               <button
                 onClick={() => onReply(detail, true)}
                 title="回复全部收件人与抄送"
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
               >
                 <ReplyAll className="h-3.5 w-3.5" />
                 <span>回复全部</span>
@@ -1043,7 +1043,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
               <button
                 onClick={() => onForward(detail)}
                 title="转发邮件（保留原正文与原附件）"
-                className="relative inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50"
+                className="relative inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
               >
                 <Forward className="h-3.5 w-3.5" />
                 <span>转发</span>
@@ -1059,7 +1059,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                       ? '重新调用 DeepSeek 生成 AI 摘要与快捷回复草稿'
                       : '调用 DeepSeek 生成一句话诉求、要点摘要与快捷意图草稿'
                   }
-                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[12px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
                     current.ai?.oneLineAsk
                       ? 'border-indigo-500/25 bg-indigo-50/80 text-indigo-700 hover:bg-indigo-100/70'
                       : 'border-black/[0.07] bg-white text-zinc-700 hover:border-indigo-500/25 hover:bg-indigo-50/60 hover:text-indigo-700'
@@ -1079,7 +1079,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
 
         <div className="app-no-drag flex items-center gap-1.5">
           {detail && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] text-zinc-500">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] whitespace-nowrap text-zinc-500">
               {detail.fetchedFromRemote ? (
                 <>
                   <CloudDownload className="h-3 w-3 text-blue-500" />
@@ -1136,7 +1136,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
             <button
               onClick={() => setViewMode((m) => (m === 'rich' ? 'plain' : 'rich'))}
               title="切换富文本 / 纯文本视图"
-              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px] text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] whitespace-nowrap text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
             >
               <Code2 className="h-3.5 w-3.5" />
               <span>{viewMode === 'rich' ? '纯文本' : '富文本'}</span>

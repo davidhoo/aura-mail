@@ -10,6 +10,7 @@ import { FLOATING_HOST_ID, Portal, Z_LAYER } from './components/FloatingLayer';
 import { useCommandHints } from './hooks/useCommandHints';
 import { loadTypographySettings } from './services/typography';
 import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
+import { useListPaneWidth } from './hooks/useListPaneWidth';
 import {
   Account,
   AttachmentMeta,
@@ -99,6 +100,19 @@ export function App() {
 
   // 长按 Command 键柔和浮现全局快捷键提示
   const rawCommandHints = useCommandHints(320);
+
+  // 列表与详情可拖拽分栏宽度（保持原尺寸为最小值，持久化偏好）
+  const {
+    mainRef,
+    listPaneRef,
+    listWidth,
+    minWidth: listMinWidth,
+    maxWidth: listMaxWidth,
+    isResizing: isResizingListPane,
+    handleResizeStart: handleListPaneResizeStart,
+    resetListWidth: resetListPaneWidth,
+    handleSeparatorKeyDown: handleListPaneSeparatorKeyDown,
+  } = useListPaneWidth();
 
   // 弹窗状态
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1540,8 +1554,12 @@ export function App() {
       />
 
       {/* 中栏 + 右栏：两栏自适应邮件列表与按需阅读器 */}
-      <main className="flex min-w-0 flex-1 overflow-hidden">
-        <div className="h-full w-[356px] shrink-0 xl:w-[392px]">
+      <main ref={mainRef} className="flex min-w-0 flex-1 overflow-hidden">
+        <div
+          ref={listPaneRef}
+          style={{ width: `${listWidth}px` }}
+          className={`h-full shrink-0 ${isResizingListPane ? 'pointer-events-none' : ''}`}
+        >
           {activeView === 'today' && !isSearchActive ? (
             <TodayBriefingPane
               data={todayBriefing}
@@ -1615,7 +1633,35 @@ export function App() {
           )}
         </div>
 
-        <div className="min-w-0 flex-1">
+        {/* 列表与详情之间的可拖拽分栏手柄（覆盖边界，零额外宽度占用与零布局抖动） */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整列表与详情分栏宽度"
+          aria-valuemin={listMinWidth}
+          aria-valuemax={listMaxWidth}
+          aria-valuenow={listWidth}
+          tabIndex={0}
+          onPointerDown={handleListPaneResizeStart}
+          onDoubleClick={resetListPaneWidth}
+          onKeyDown={handleListPaneSeparatorKeyDown}
+          title="拖动调整列表宽度（双击恢复默认）"
+          className="app-no-drag group relative z-20 -mr-[6px] -ml-[2px] h-full w-[8px] shrink-0 cursor-col-resize select-none focus:outline-none"
+        >
+          <div
+            className={`pointer-events-none absolute inset-y-0 left-[1px] w-[2px] transition-colors duration-150 ${
+              isResizingListPane
+                ? 'bg-blue-500/75'
+                : 'bg-transparent group-hover:bg-blue-500/40 group-focus-visible:bg-blue-500/60'
+            }`}
+          />
+        </div>
+
+        <div
+          className={`h-full min-w-0 flex-1 overflow-hidden ${
+            isResizingListPane ? 'pointer-events-none' : ''
+          }`}
+        >
           <MailDetailPane
             selectedSummary={selectedSummary}
             detail={messageDetail}
