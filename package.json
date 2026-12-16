@@ -4,28 +4,28 @@
   "version": "0.2.1",
   "type": "module",
   "scripts": {
-    "dev": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12 dev",
+    "dev": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 dev",
     "dev:web": "vite",
     "build": "tsc -b && vite build",
     "build:web": "tsc -b && vite build",
-    "mygo:build": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12 build --skip-dmg",
-    "mygo:generate": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12 generate",
-    "mygo:doctor": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12 doctor",
+    "mygo:build": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 build --skip-dmg",
+    "mygo:generate": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 generate",
+    "mygo:doctor": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 doctor",
     "preview": "vite preview"
   },
   "dependencies": {
-    "lucide-react": "^0.468.0",
-    "mygo-runtime": "1.0.0-beta.12",
+    "lucide-react": "^1.92.0",
+    "mygo-runtime": "1.0.0-beta.13",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.7.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.0.0",
-    "typescript": "^5.7.2",
-    "vite": "^6.0.7"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.3"
   }
 }
