@@ -839,6 +839,8 @@ export const MailService = {
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
   /** SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。 */
   saveAIConfig: bind<[SaveAIConfigInput], AIConfig>("MailService.SaveAIConfig", (input: SaveAIConfigInput) => [input]),
+  /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */
+  saveAttachmentAs: bind<[string], string>("MailService.SaveAttachmentAs", (attachmentID: string) => [attachmentID]),
   saveDraft: bind<[LocalDraft], LocalDraft>("MailService.SaveDraft", (draft: LocalDraft) => [draft]),
   /** SavePastedImage 将前端粘贴或插入的 Base64 图片安全落盘至本地缓存目录，用于撰写内联图预览与发信附件上传。 */
   savePastedImage: bind<[string, string], OutgoingAttachment>("MailService.SavePastedImage", (base64Data: string, mimeType: string) => [base64Data, mimeType]),

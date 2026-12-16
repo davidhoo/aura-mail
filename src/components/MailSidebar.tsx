@@ -11,9 +11,12 @@ import {
   Inbox,
   Layers,
   Loader2,
+  MailCheck,
   MailOpen,
+  Pause,
   Pencil,
   PenSquare,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -34,6 +37,8 @@ import {
   MailDragPayload,
 } from '../services/mailClient';
 import { ShortcutHint } from './ShortcutHint';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { closeAllFloatingLayers } from './FloatingLayer';
 
 export type SidebarView =
   | 'today'
@@ -73,6 +78,10 @@ interface MailSidebarProps {
   onRequestRenameFolder: (folder: Folder) => void;
   onRequestDeleteFolder: (folder: Folder) => void;
   onDropMessagesToFolder: (payload: MailDragPayload, targetFolder: Folder) => void;
+  onSyncFolder?: (accountId: string, folderId: string) => void;
+  onMarkFolderRead?: (folder: Folder) => void;
+  onSyncAccount?: (accountId: string) => void;
+  onToggleAccountPaused?: (account: Account) => void;
 }
 
 interface FolderTreeNode {
@@ -142,6 +151,10 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
   onRequestRenameFolder,
   onRequestDeleteFolder,
   onDropMessagesToFolder,
+  onSyncFolder,
+  onMarkFolderRead,
+  onSyncAccount,
+  onToggleAccountPaused,
 }) => {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
@@ -151,17 +164,11 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
     y: number;
     folder: Folder;
   } | null>(null);
-
-  useEffect(() => {
-    if (!folderMenu) return;
-    const close = () => setFolderMenu(null);
-    window.addEventListener('click', close);
-    window.addEventListener('contextmenu', close);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('contextmenu', close);
-    };
-  }, [folderMenu]);
+  const [accountMenu, setAccountMenu] = useState<{
+    x: number;
+    y: number;
+    account: Account;
+  } | null>(null);
 
   const navItems: {
     id: Exclude<SidebarView, 'folder'>;
@@ -260,6 +267,8 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            closeAllFloatingLayers();
+            setAccountMenu(null);
             setFolderMenu({ x: e.clientX, y: e.clientY, folder });
           }}
           className={`group flex w-full items-center justify-between gap-1 rounded-xl pr-1.5 py-1 text-[12.5px] transition ${
@@ -335,6 +344,95 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
   const totalCacheBytes = cacheStats.bodyCacheBytes + cacheStats.attachmentCacheBytes;
   const allReadOnly =
     activeAccounts.length > 0 && activeAccounts.every((a) => a.readOnlyMode);
+
+  const folderMenuItems: ContextMenuItem[] = (() => {
+    if (!folderMenu) return [];
+    const target = folderMenu.folder;
+    const ownerAccount = accounts.find((a) => a.id === target.accountId);
+    const ownerPaused = ownerAccount?.paused ?? false;
+    const readOnly = ownerAccount?.readOnlyMode ?? false;
+    // 只读保护模式 / 暂停账号下禁用服务器写操作；暂停账号下额外禁用同步（只读同步仍允许）
+    const folderMutationBlocked = !ownerAccount || ownerPaused || readOnly;
+    const items: ContextMenuItem[] = [
+      {
+        id: 'create-subfolder',
+        label: '新建子文件夹…',
+        icon: <FolderPlus className="h-3.5 w-3.5" />,
+        disabled: folderMutationBlocked,
+        onSelect: () => onRequestCreateFolder(target.accountId, target),
+      },
+    ];
+    if (target.folderType === 'custom') {
+      items.push(
+        {
+          id: 'rename-folder',
+          label: '重命名…',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: folderMutationBlocked,
+          onSelect: () => onRequestRenameFolder(target),
+        },
+        {
+          id: 'delete-folder',
+          label: '删除文件夹…',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          disabled: folderMutationBlocked,
+          onSelect: () => onRequestDeleteFolder(target),
+        }
+      );
+    }
+    items.push(
+      { id: 'folder-sep', separator: true },
+      {
+        id: 'mark-folder-read',
+        label: '标为全部已读',
+        icon: <MailCheck className="h-3.5 w-3.5" />,
+        disabled:
+          target.unreadCount <= 0 || !onMarkFolderRead || folderMutationBlocked,
+        onSelect: () => onMarkFolderRead?.(target),
+      },
+      {
+        id: 'sync-folder',
+        label: '同步此文件夹',
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        disabled: !onSyncFolder || ownerPaused,
+        onSelect: () => onSyncFolder?.(target.accountId, target.id),
+      }
+    );
+    return items;
+  })();
+
+  const accountMenuItems: ContextMenuItem[] = (() => {
+    if (!accountMenu) return [];
+    const target = accountMenu.account;
+    return [
+      {
+        id: 'sync-account',
+        label: '立即同步该账号',
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        disabled: target.paused || syncing || !onSyncAccount,
+        onSelect: () => onSyncAccount?.(target.id),
+      },
+      {
+        id: 'toggle-pause',
+        label: target.paused ? '恢复账号' : '暂停账号',
+        icon: target.paused ? (
+          <Play className="h-3.5 w-3.5" />
+        ) : (
+          <Pause className="h-3.5 w-3.5" />
+        ),
+        disabled: !onToggleAccountPaused,
+        onSelect: () => onToggleAccountPaused?.(target),
+      },
+      { id: 'account-sep', separator: true },
+      {
+        id: 'account-settings',
+        label: '打开账号设置',
+        icon: <Settings2 className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenSettings('accounts'),
+      },
+    ];
+  })();
 
   return (
     <aside className="glass-sidebar flex h-full w-[248px] shrink-0 flex-col border-r border-black/[0.06] select-none">
@@ -515,6 +613,13 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                   onClick={() =>
                     acc.paused ? onOpenSettings('accounts') : onSelectAccount(acc.id)
                   }
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeAllFloatingLayers();
+                    setFolderMenu(null);
+                    setAccountMenu({ x: e.clientX, y: e.clientY, account: acc });
+                  }}
                   title={
                     acc.paused
                       ? `${acc.email} · 已暂停使用，点击前往设置恢复`
@@ -639,56 +744,20 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
         </button>
       </div>
 
-      {/* 文件夹右键菜单 */}
-      {folderMenu && (
-        <div
-          style={{
-            left: Math.min(folderMenu.x, window.innerWidth - 200),
-            top: Math.min(folderMenu.y, window.innerHeight - 150),
-          }}
-          onClick={(e) => e.stopPropagation()}
-          className="glass-capsule fixed z-50 w-[184px] rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg"
-        >
-          <button
-            onClick={() => {
-              const target = folderMenu.folder;
-              setFolderMenu(null);
-              onRequestCreateFolder(target.accountId, target);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-500/10 hover:text-blue-700"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-            <span>新建子文件夹…</span>
-          </button>
-          {folderMenu.folder.folderType === 'custom' && (
-            <>
-              <button
-                onClick={() => {
-                  const target = folderMenu.folder;
-                  setFolderMenu(null);
-                  onRequestRenameFolder(target);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-                <span>重命名…</span>
-              </button>
-              <div className="my-1 border-t border-black/[0.06]" />
-              <button
-                onClick={() => {
-                  const target = folderMenu.folder;
-                  setFolderMenu(null);
-                  onRequestDeleteFolder(target);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除文件夹…</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      {/* 文件夹统一右键菜单（Portal 顶层渲染，脱离玻璃侧栏层叠上下文） */}
+      <ContextMenu
+        position={folderMenu ? { x: folderMenu.x, y: folderMenu.y } : null}
+        onClose={() => setFolderMenu(null)}
+        items={folderMenuItems}
+        ariaLabel="文件夹操作"
+      />
+      {/* 邮箱账号统一右键菜单 */}
+      <ContextMenu
+        position={accountMenu ? { x: accountMenu.x, y: accountMenu.y } : null}
+        onClose={() => setAccountMenu(null)}
+        items={accountMenuItems}
+        ariaLabel="账号操作"
+      />
     </aside>
   );
 };

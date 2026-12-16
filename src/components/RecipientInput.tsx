@@ -7,6 +7,7 @@ import {
   parseRecipientEntries,
   RecipientEntry,
 } from '../services/mailClient';
+import { CLOSE_FLOATING_EVENT, Portal, useAnchoredLayerStyle } from './FloatingLayer';
 
 interface RecipientInputProps {
   label: string;
@@ -36,6 +37,8 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // 下拉建议已通过 Portal 挂到顶层浮层容器，需要单独判断点击是否落在建议面板内
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   const chips = parseRecipientEntries(value);
 
@@ -59,12 +62,21 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const insideAnchor = Boolean(containerRef.current?.contains(target));
+      const insideDropdown = Boolean(dropdownRef.current?.contains(target));
+      if (!insideAnchor && !insideDropdown) {
         setDropdownOpen(false);
       }
     };
+    // 正文 iframe 内点击/右键等需要统一关闭浮层的场景
+    const closeAll = () => setDropdownOpen(false);
     window.addEventListener('mousedown', onOutside);
-    return () => window.removeEventListener('mousedown', onOutside);
+    window.addEventListener(CLOSE_FLOATING_EVENT, closeAll);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener(CLOSE_FLOATING_EVENT, closeAll);
+    };
   }, []);
 
   const commitEntries = (entries: RecipientEntry[]) => {
@@ -139,6 +151,11 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
     }
   };
 
+  const dropdownStyle = useAnchoredLayerStyle(dropdownOpen && suggestions.length > 0, containerRef, {
+    offset: 4,
+    maxHeight: 220,
+  });
+
   return (
     <div ref={containerRef} className="relative">
       <div
@@ -210,10 +227,15 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
         {rightSlot}
       </div>
 
-      {/* 自动补全候选下拉 */}
-      {dropdownOpen && suggestions.length > 0 && (
-        <div className="glass-capsule absolute top-full left-0 z-50 mt-1 max-h-[220px] w-full overflow-y-auto rounded-xl border border-black/[0.08] p-1 shadow-lg">
-          {suggestions.map((item, idx) => (
+      {/* 自动补全候选下拉：Portal 挂到顶层容器，避免被撰写弹窗的滚动容器裁剪或被模态框遮挡 */}
+      {dropdownOpen && suggestions.length > 0 && dropdownStyle && (
+        <Portal>
+          <div
+            ref={dropdownRef}
+            style={dropdownStyle}
+            className="glass-capsule overflow-y-auto rounded-xl border border-black/[0.08] p-1 shadow-lg"
+          >
+            {suggestions.map((item, idx) => (
             <button
               key={item.email}
               type="button"
@@ -246,9 +268,10 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
                   </>
                 )}
               </span>
-            </button>
-          ))}
-        </div>
+              </button>
+            ))}
+          </div>
+        </Portal>
       )}
     </div>
   );

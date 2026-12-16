@@ -129,6 +129,9 @@ func main() {
 		})
 		mainWin = win
 
+		// 屏幕页面默认右键菜单：编辑区保留原生编辑项，非编辑区去掉浏览器式的返回/重新加载/检查元素
+		installNativeContextMenuPolicy(win.Page())
+
 		// 拦截邮件正文沙箱 iframe 中点击的 http/https 外部链接，交由 macOS 默认浏览器安全打开
 		win.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
 			if parsed, err := url.Parse(strings.TrimSpace(req.URL)); err == nil &&

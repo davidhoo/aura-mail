@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   Check,
   CheckCircle2,
@@ -1097,10 +1098,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   ];
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[5px]"
-    >
+    <Portal>
+      <div
+        onClick={onClose}
+        style={{ zIndex: Z_LAYER.modal }}
+        className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[5px]"
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         className="glass-capsule flex h-[660px] w-full max-w-[900px] overflow-hidden rounded-3xl border border-black/[0.08]"
@@ -2192,6 +2195,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Portal>
   );
 };

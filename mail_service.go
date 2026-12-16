@@ -3400,6 +3400,45 @@ func (s *MailService) RevealAttachment(ctx context.Context, attachmentID string)
 	return att, nil
 }
 
+// SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。
+func (s *MailService) SaveAttachmentAs(ctx context.Context, attachmentID string) (string, error) {
+	att, err := s.DownloadAttachment(ctx, attachmentID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(att.LocalPath) == "" {
+		return "", errors.New("附件尚未下载到本地缓存")
+	}
+	baseName := sanitizeFileName(strings.TrimSpace(att.Name))
+	if baseName == "" || baseName == "attachment.bin" {
+		baseName = "attachment.bin"
+	}
+	defaultPath := baseName
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultPath = filepath.Join(home, "Downloads", baseName)
+	}
+	savePath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:            mygo.CallerWindow(ctx),
+		Title:             "附件另存为",
+		DefaultPath:       defaultPath,
+		CreateDirectories: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(savePath) == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(att.LocalPath)
+	if err != nil {
+		return "", fmt.Errorf("读取附件缓存失败：%w", err)
+	}
+	if err := os.WriteFile(savePath, data, 0o600); err != nil {
+		return "", fmt.Errorf("写入附件失败：%w", err)
+	}
+	return savePath, nil
+}
+
 // ---- 双轨搜索（本地 SQLite + Exchange 服务端历史全量检索） ----
 
 // SearchMessages 先在本地 SQLite 中秒级匹配，可选并发调用 Exchange 服务端全文检索覆盖多年历史邮件。
@@ -4164,6 +4203,7 @@ func (s *MailService) PrintMailHTML(ctx context.Context, title, htmlContent stri
 		printWin.Close()
 		return errors.New("初始化打印预览窗口失败")
 	}
+	installNativeContextMenuPolicy(page)
 	var once sync.Once
 	page.OnDidFinishLoad(func() {
 		once.Do(func() {
