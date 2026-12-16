@@ -418,11 +418,12 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 				AttachmentID struct {
 					ID string `xml:"Id,attr"`
 				} `xml:"AttachmentId"`
-				Name        string `xml:"Name"`
-				ContentType string `xml:"ContentType"`
-				ContentID   string `xml:"ContentId"`
-				Size        int64  `xml:"Size"`
-				IsInline    bool   `xml:"IsInline"`
+				Name            string `xml:"Name"`
+				ContentType     string `xml:"ContentType"`
+				ContentID       string `xml:"ContentId"`
+				ContentLocation string `xml:"ContentLocation"`
+				Size            int64  `xml:"Size"`
+				IsInline        bool   `xml:"IsInline"`
 			} `xml:"FileAttachment"`
 		} `xml:"Attachments"`
 	}
@@ -506,14 +507,15 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 			continue
 		}
 		res.Attachments = append(res.Attachments, AttachmentMeta{
-			ID:          attachmentLocalID(messageID, a.AttachmentID.ID),
-			MessageID:   messageID,
-			RemoteID:    a.AttachmentID.ID,
-			Name:        a.Name,
-			ContentType: a.ContentType,
-			SizeBytes:   a.Size,
-			IsInline:    a.IsInline,
-			ContentID:   a.ContentID,
+			ID:              attachmentLocalID(messageID, a.AttachmentID.ID),
+			MessageID:       messageID,
+			RemoteID:        a.AttachmentID.ID,
+			Name:            a.Name,
+			ContentType:     a.ContentType,
+			SizeBytes:       a.Size,
+			IsInline:        a.IsInline,
+			ContentID:       a.ContentID,
+			ContentLocation: a.ContentLocation,
 		})
 	}
 	return res, nil

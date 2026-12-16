@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 	size_bytes INTEGER NOT NULL DEFAULT 0,
 	is_inline INTEGER NOT NULL DEFAULT 0,
 	content_id TEXT NOT NULL DEFAULT '',
+	content_location TEXT NOT NULL DEFAULT '',
 	local_path TEXT NOT NULL DEFAULT '',
 	UNIQUE(message_id, remote_id),
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
@@ -276,6 +277,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN last_verb TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN meeting_json TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE attachments ADD COLUMN content_location TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_eas_remote ON messages(account_id, eas_remote_id)`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_conv_guid ON messages(account_id, conversation_guid, received_at)`)
 
@@ -2437,14 +2439,15 @@ func (s *MailStore) UpsertAttachments(messageID string, items []AttachmentMeta) 
 	}
 
 	stmt, err := tx.Prepare(`
-INSERT INTO attachments (id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, local_path)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO attachments (id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, content_location, local_path)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(message_id, remote_id) DO UPDATE SET
 	name = excluded.name,
 	content_type = CASE WHEN excluded.content_type != '' THEN excluded.content_type ELSE attachments.content_type END,
 	size_bytes = excluded.size_bytes,
 	is_inline = excluded.is_inline,
-	content_id = CASE WHEN excluded.content_id != '' THEN excluded.content_id ELSE attachments.content_id END
+	content_id = CASE WHEN excluded.content_id != '' THEN excluded.content_id ELSE attachments.content_id END,
+	content_location = CASE WHEN excluded.content_location != '' THEN excluded.content_location ELSE attachments.content_location END
 `)
 	if err != nil {
 		return err
@@ -2474,15 +2477,16 @@ SET remote_id = ?,
 	content_type = CASE WHEN ? != '' THEN ? ELSE content_type END,
 	size_bytes = ?,
 	is_inline = ?,
-	content_id = CASE WHEN ? != '' THEN ? ELSE content_id END
-WHERE id = ?`, a.RemoteID, a.Name, a.ContentType, a.ContentType, a.SizeBytes, inInt, a.ContentID, a.ContentID, matchedID); err != nil {
+	content_id = CASE WHEN ? != '' THEN ? ELSE content_id END,
+	content_location = CASE WHEN ? != '' THEN ? ELSE content_location END
+WHERE id = ?`, a.RemoteID, a.Name, a.ContentType, a.ContentType, a.SizeBytes, inInt, a.ContentID, a.ContentID, a.ContentLocation, a.ContentLocation, matchedID); err != nil {
 				return err
 			}
 			continue
 		}
 		if _, err := stmt.Exec(
 			a.ID, messageID, a.RemoteID, a.Name, a.ContentType,
-			a.SizeBytes, inInt, a.ContentID, a.LocalPath,
+			a.SizeBytes, inInt, a.ContentID, a.ContentLocation, a.LocalPath,
 		); err != nil {
 			return err
 		}
@@ -2494,7 +2498,7 @@ func (s *MailStore) ListAttachments(messageID string) ([]AttachmentMeta, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`
-SELECT id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, local_path
+SELECT id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, content_location, local_path
 FROM attachments WHERE message_id = ? ORDER BY is_inline ASC, name ASC`, messageID)
 	if err != nil {
 		return nil, err
@@ -2507,7 +2511,7 @@ FROM attachments WHERE message_id = ? ORDER BY is_inline ASC, name ASC`, message
 		var isInline int
 		if err := rows.Scan(
 			&a.ID, &a.MessageID, &a.RemoteID, &a.Name, &a.ContentType,
-			&a.SizeBytes, &isInline, &a.ContentID, &a.LocalPath,
+			&a.SizeBytes, &isInline, &a.ContentID, &a.ContentLocation, &a.LocalPath,
 		); err != nil {
 			return nil, err
 		}
@@ -2530,10 +2534,10 @@ func (s *MailStore) GetAttachment(attachmentID string) (AttachmentMeta, error) {
 	var a AttachmentMeta
 	var isInline int
 	err := s.db.QueryRow(`
-SELECT id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, local_path
+SELECT id, message_id, remote_id, name, content_type, size_bytes, is_inline, content_id, content_location, local_path
 FROM attachments WHERE id = ?`, attachmentID).Scan(
 		&a.ID, &a.MessageID, &a.RemoteID, &a.Name, &a.ContentType,
-		&a.SizeBytes, &isInline, &a.ContentID, &a.LocalPath,
+		&a.SizeBytes, &isInline, &a.ContentID, &a.ContentLocation, &a.LocalPath,
 	)
 	if err != nil {
 		return AttachmentMeta{}, err

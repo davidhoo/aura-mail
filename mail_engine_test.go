@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/image/tiff"
 )
 
 func TestCredentialStoreChunkingForLargeEnterpriseToken(t *testing.T) {
@@ -348,10 +353,10 @@ func TestMailServiceExchangeEWSReadOnlyFlow(t *testing.T) {
 
 func TestMailServiceWriteOperationsAndDisplayName(t *testing.T) {
 	var (
-		gotSend    bool
-		gotReply   bool
-		gotMoveDel bool
-		gotReadUpd bool
+		gotSend     bool
+		gotReply    bool
+		gotMoveDel  bool
+		gotReadUpd  bool
 		gotFromName string
 	)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -573,11 +578,11 @@ func TestMailServiceFolderManagementAndMoveMessages(t *testing.T) {
 
 func TestMailServiceForwardAttachmentBCCAndSignature(t *testing.T) {
 	var (
-		gotSaveOnly   bool
-		gotCreateAtt  bool
-		gotSendItem   bool
-		gotForward    bool
-		gotBcc        bool
+		gotSaveOnly  bool
+		gotCreateAtt bool
+		gotSendItem  bool
+		gotForward   bool
+		gotBcc       bool
 	)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes := make([]byte, 128<<10)
@@ -2932,5 +2937,119 @@ func TestResolveMalformedPrefixedCIDInlineImages(t *testing.T) {
 	wantPrefix := `src="data:image/png;base64,`
 	if strings.Count(rendered, wantPrefix) != 2 {
 		t.Fatalf("期望两处 img 均被替换为合法 data URI，实际结果：%s", rendered)
+	}
+}
+
+func TestResolveOutlookFileURLInlineImages(t *testing.T) {
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "logo.png")
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	if err := os.WriteFile(imgPath, pngBytes, 0o600); err != nil {
+		t.Fatalf("写入测试图片失败：%v", err)
+	}
+	svc := &MailService{}
+	fileSrc := `file:///C:/Users/example/AppData/Local/Microsoft/Windows/INetCache/Content.MSO/F48213B7.tmp`
+	htmlBody := `<p>签名</p><img border="0" width="178" height="60" id="_x0000_i1025" src="` + fileSrc + `" style="width: 1.8541in; height: 0.625in;">` +
+		`<span id="cid:image001.jpg@01DD0000.AABBCCDD">&lt;image001.jpg&gt;</span>` +
+		`<img src="https://cdn.example.com/remote.png" alt="remote">` +
+		`<img src="data:image/png;base64,Y2lkOmZvbw==" alt="embedded">`
+	atts := []AttachmentMeta{
+		{
+			ID:              "att-logo",
+			Name:            "image001.png",
+			ContentType:     "image/png",
+			ContentLocation: fileSrc,
+			IsInline:        true,
+			SizeBytes:       int64(len(pngBytes)),
+			Downloaded:      true,
+			LocalPath:       imgPath,
+		},
+		{
+			ID:          "att-shot",
+			Name:        "image001.jpg",
+			ContentType: "image/jpeg",
+			ContentID:   "image001.jpg@01DD0000.AABBCCDD",
+			IsInline:    true,
+			SizeBytes:   int64(len(pngBytes)),
+			Downloaded:  true,
+			LocalPath:   imgPath,
+		},
+	}
+
+	rendered := svc.resolveInlineCIDImages(context.Background(), MessageSummary{}, htmlBody, atts)
+	if strings.Contains(strings.ToLower(rendered), "file:") || strings.Contains(rendered, "&lt;image001.jpg&gt;") {
+		t.Fatalf("本地路径或 Outlook 占位未被替换：%s", rendered)
+	}
+	if strings.Count(rendered, `src="data:image/`) < 2 {
+		t.Fatalf("期望 file:// 与 cid 占位都换成内联图片，实际：%s", rendered)
+	}
+	if !strings.Contains(rendered, `src="https://cdn.example.com/remote.png"`) || !strings.Contains(rendered, `src="data:image/png;base64,Y2lkOmZvbw=="`) {
+		t.Fatalf("远程图片和已内嵌的 data URI 不应被改写：%s", rendered)
+	}
+}
+
+func TestPastedTIFFCIDLinkRendersAsImage(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 3))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var tiffBuf bytes.Buffer
+	if err := tiff.Encode(&tiffBuf, img, nil); err != nil {
+		t.Fatalf("编码 TIFF 失败：%v", err)
+	}
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "pasted.tiff")
+	if err := os.WriteFile(imgPath, tiffBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("写入测试图片失败：%v", err)
+	}
+	cid := "1E2CFD2E-AC47-4997-890E-98FCEC9383FD"
+	htmlBody := `<p>通知截图如下。</p><a href="cid:` + cid + `">粘贴的图形-1.tiff</a><a href="https://example.com/note">说明</a>`
+	atts := []AttachmentMeta{{
+		ID:          "att-tiff",
+		Name:        "粘贴的图形-1.tiff",
+		ContentType: "image/tiff",
+		ContentID:   cid,
+		IsInline:    false,
+		SizeBytes:   int64(tiffBuf.Len()),
+		Downloaded:  true,
+		LocalPath:   imgPath,
+	}}
+
+	rendered := (&MailService{}).resolveInlineCIDImages(context.Background(), MessageSummary{}, htmlBody, atts)
+	if strings.Contains(rendered, "href=\"cid:") || strings.Contains(rendered, "粘贴的图形-1.tiff</a>") {
+		t.Fatalf("粘贴的 TIFF 仍是附件链接：%s", rendered)
+	}
+	if !strings.Contains(rendered, `alt="粘贴的图形-1.tiff"`) || !strings.Contains(rendered, `href="https://example.com/note"`) {
+		t.Fatalf("图片说明或无关链接不正确：%s", rendered)
+	}
+	const prefix = `src="data:image/png;base64,`
+	i := strings.Index(rendered, prefix)
+	if i < 0 {
+		t.Fatalf("TIFF 未转成 PNG：%s", rendered)
+	}
+	raw := rendered[i+len(prefix):]
+	if end := strings.Index(raw, `"`); end >= 0 {
+		raw = raw[:end]
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		t.Fatalf("PNG data URI 无法解码：%v", err)
+	}
+	got, err := png.Decode(bytes.NewReader(decoded))
+	if err != nil {
+		t.Fatalf("PNG data URI 无法解码为图片：%v", err)
+	}
+	if got.Bounds().Dx() != 4 || got.Bounds().Dy() != 3 {
+		t.Fatalf("期望 4x3 PNG，实际 %v", got.Bounds())
+	}
+}
+
+func TestUnresolvedOutlookFileImageUsesPlaceholder(t *testing.T) {
+	svc := &MailService{}
+	htmlBody := `<img border="0" width="178" height="60" src="file:///C:/Users/example/AppData/Local/Microsoft/Windows/INetCache/Content.MSO/F48213B7.tmp" style="width: 1.8541in; height: 0.625in;">`
+	rendered := svc.resolveInlineCIDImages(context.Background(), MessageSummary{}, htmlBody, nil)
+	if strings.Contains(strings.ToLower(rendered), "file:") {
+		t.Fatalf("无法解析的本地图片仍指向 file://：%s", rendered)
+	}
+	if !strings.Contains(rendered, missingInlineImageSrc) || !strings.Contains(rendered, `width="178"`) {
+		t.Fatalf("应保留原尺寸并换成占位图，实际：%s", rendered)
 	}
 }
