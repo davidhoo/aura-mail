@@ -324,6 +324,11 @@ export const mailClient = {
     return MailService.revealAttachment(attachmentId);
   },
 
+  async saveAttachmentAs(attachmentId: string): Promise<string> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中另存附件');
+    return MailService.saveAttachmentAs(attachmentId);
+  },
+
   async searchMessages(req: SearchRequest): Promise<SearchResult> {
     if (!isMyGo()) {
       return {

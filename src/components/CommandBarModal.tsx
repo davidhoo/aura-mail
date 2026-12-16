@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   ArrowRight,
   Cpu,
@@ -85,10 +86,12 @@ export const CommandBarModal: React.FC<CommandBarModalProps> = ({
   };
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-zinc-950/20 px-4 pt-[11vh] backdrop-blur-[4px]"
-    >
+    <Portal>
+      <div
+        onClick={onClose}
+        style={{ zIndex: Z_LAYER.modal }}
+        className="fixed inset-0 flex items-start justify-center bg-zinc-950/20 px-4 pt-[11vh] backdrop-blur-[4px]"
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         className="glass-capsule w-full max-w-[620px] overflow-hidden rounded-2xl border border-black/[0.08]"
@@ -229,6 +232,7 @@ export const CommandBarModal: React.FC<CommandBarModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Portal>
   );
 };

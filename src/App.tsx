@@ -6,7 +6,10 @@ import { MailListPane } from './components/MailListPane';
 import { MailSidebar, SettingsSection, SidebarView } from './components/MailSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { TodayBriefingPane } from './components/TodayBriefingPane';
+import { FLOATING_HOST_ID, Portal, Z_LAYER } from './components/FloatingLayer';
 import { useCommandHints } from './hooks/useCommandHints';
+import { loadTypographySettings } from './services/typography';
+import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
 import {
   Account,
   AttachmentMeta,
@@ -16,6 +19,7 @@ import {
   formatRecipientEntry,
   ForwardMailInput,
   LocalDraft,
+  isDesktopRuntime,
   mailClient,
   MailDragPayload,
   MessageDetail,
@@ -339,6 +343,90 @@ export function App() {
     [refreshMessages, refreshMetadata, showToast]
   );
 
+  const handleSyncFolderFromSidebar = useCallback(
+    async (accountId: string, folderId: string) => {
+      try {
+        const res = await mailClient.syncFolder(accountId, folderId);
+        await refreshMetadata();
+        await refreshMessages();
+        showToast(res.message);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '同步文件夹失败');
+      }
+    },
+    [refreshMessages, refreshMetadata, showToast]
+  );
+
+  const handleMarkFolderRead = useCallback(
+    async (folder: Folder) => {
+      try {
+        const all: MessageSummary[] = [];
+        const pageSize = 500;
+        for (let offset = 0; offset < 5000; offset += pageSize) {
+          const page = await mailClient.listMessages({
+            accountId: folder.accountId,
+            folderId: folder.id,
+            view: 'folder',
+            limit: pageSize,
+            offset,
+          });
+          all.push(...page);
+          if (page.length < pageSize) break;
+        }
+        const unreadIds = all.filter((m) => !m.isRead).map((m) => m.id);
+        if (unreadIds.length === 0) {
+          showToast(`「${folder.displayName}」中没有未读邮件`);
+          return;
+        }
+        await mailClient.batchSetRead({ messageIds: unreadIds, isRead: true });
+        await refreshMetadata();
+        if (activeView === 'folder' && activeFolderId === folder.id) {
+          await refreshMessages();
+        }
+        showToast(`已将「${folder.displayName}」中 ${unreadIds.length} 封邮件标为已读`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '标为全部已读失败');
+      }
+    },
+    [activeFolderId, activeView, refreshMessages, refreshMetadata, showToast]
+  );
+
+  const handleToggleAccountPaused = useCallback(
+    async (acc: Account) => {
+      try {
+        const updated = await mailClient.setAccountPaused(acc.id, !acc.paused);
+        setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+        if (updated.paused && activeAccountId === updated.id) {
+          activeQueryRef.current = { accountId: 'all', folderId: null, view: 'inbox' };
+          setActiveAccountId('all');
+          setActiveFolderId(null);
+          setActiveView('inbox');
+          setSelectedMessageId(null);
+          setSelectedSummary(null);
+          setMessageDetail(null);
+          void refreshMessages({ accountId: 'all', folderId: null, view: 'inbox' });
+        } else {
+          if (updated.paused && selectedSummary?.accountId === updated.id) {
+            setSelectedMessageId(null);
+            setSelectedSummary(null);
+            setMessageDetail(null);
+          }
+          void refreshMessages();
+        }
+        void refreshMetadata();
+        void mailClient.getCacheStats().then(setCacheStats);
+        showToast(
+          updated.paused
+            ? `已暂停账号「${updated.label}」，不再自动同步`
+            : `已恢复账号「${updated.label}」`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '更新账号暂停状态失败');
+      }
+    },
+    [activeAccountId, refreshMessages, refreshMetadata, selectedSummary?.accountId, showToast]
+  );
+
   const activeFolder = useMemo(
     () => folders.find((f) => f.id === activeFolderId) ?? null,
     [folders, activeFolderId]
@@ -388,6 +476,13 @@ export function App() {
     setSearchQuery('');
     setCommittedSearchQuery('');
     setSearchResult(null);
+  }, []);
+
+  const handleSearchSender = useCallback((query: string) => {
+    const q = query.trim();
+    if (!q) return;
+    setSearchQuery(q);
+    setCommittedSearchQuery(q);
   }, []);
 
   const handleSearchQueryChange = useCallback((q: string, isComposing: boolean) => {
@@ -458,6 +553,39 @@ export function App() {
       );
     },
     []
+  );
+
+  const handleBatchStar = useCallback(
+    async (msgs: MessageSummary[], starred: boolean) => {
+      if (msgs.length === 0) return;
+      try {
+        const changedIds = new Set<string>();
+        for (const m of msgs) {
+          if (m.localStarred === starred) continue;
+          const next = await mailClient.toggleLocalStar(m.id);
+          if (next === starred) changedIds.add(m.id);
+        }
+        if (changedIds.size > 0) {
+          setMessages((prev) =>
+            prev.map((m) => (changedIds.has(m.id) ? { ...m, localStarred: starred } : m))
+          );
+          setMessageDetail((prev) =>
+            prev && changedIds.has(prev.id) ? { ...prev, localStarred: starred } : prev
+          );
+          setSelectedSummary((prev) =>
+            prev && changedIds.has(prev.id) ? { ...prev, localStarred: starred } : prev
+          );
+        }
+        showToast(
+          changedIds.size > 0
+            ? `已${starred ? '为' : '取消'} ${changedIds.size} 封邮件${starred ? '加星标' : '星标'}`
+            : '星标状态无需变更'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '批量更新星标失败');
+      }
+    },
+    [showToast]
   );
 
   const handleUpdateCategories = useCallback(
@@ -570,6 +698,38 @@ export function App() {
       }
       await refreshMessages();
       showToast(archived ? '已仅在本地归档（服务器原邮件保持不变）' : '已取消本地归档');
+    },
+    [activeView, refreshMessages, selectedMessageId, showToast]
+  );
+
+  const handleBatchArchiveLocal = useCallback(
+    async (ids: string[], archived: boolean) => {
+      if (ids.length === 0) return;
+      try {
+        for (const id of ids) {
+          await mailClient.setLocalArchived(id, archived);
+        }
+        const idSet = new Set(ids);
+        setCheckedMessageIds((prev) => prev.filter((id) => !idSet.has(id)));
+        if (
+          archived &&
+          selectedMessageId &&
+          idSet.has(selectedMessageId) &&
+          activeView !== 'archived'
+        ) {
+          setSelectedMessageId(null);
+          setSelectedSummary(null);
+          setMessageDetail(null);
+        }
+        await refreshMessages();
+        showToast(
+          archived
+            ? `已将 ${ids.length} 封邮件仅在本地归档（服务器原邮件保持不变）`
+            : `已取消 ${ids.length} 封邮件的本地归档`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '批量归档失败');
+      }
     },
     [activeView, refreshMessages, selectedMessageId, showToast]
   );
@@ -790,6 +950,47 @@ export function App() {
         await mailClient.revealAttachment(att.id);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打开访达失败');
+      }
+    },
+    [showToast]
+  );
+
+  const handleSaveAttachmentAs = useCallback(
+    async (att: AttachmentMeta) => {
+      try {
+        const savedPath = await mailClient.saveAttachmentAs(att.id);
+        if (!savedPath) return; // 用户取消保存对话框
+        setMessageDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                attachments: prev.attachments.map((a) =>
+                  a.id === att.id ? { ...a, downloaded: true } : a
+                ),
+              }
+            : prev
+        );
+        showToast(`已另存附件「${att.name}」`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '另存附件失败');
+      }
+    },
+    [showToast]
+  );
+
+  const handlePrintMessage = useCallback(
+    async (msg: MessageSummary) => {
+      try {
+        const detail = await mailClient.getMessageDetail(msg.id);
+        const typography = loadTypographySettings();
+        if (isDesktopRuntime()) {
+          const html = buildPrintableMailHtml(detail, false, typography);
+          await mailClient.printMailHTML(detail.subject || msg.subject || '邮件打印', html);
+        } else {
+          printMailDetail(detail, false);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打印邮件失败');
       }
     },
     [showToast]
@@ -1332,6 +1533,10 @@ export function App() {
         }}
         onRequestDeleteFolder={(folder) => setPendingDeleteFolder(folder)}
         onDropMessagesToFolder={handleDropMessagesToFolder}
+        onSyncFolder={(accId, folderId) => void handleSyncFolderFromSidebar(accId, folderId)}
+        onMarkFolderRead={(folder) => void handleMarkFolderRead(folder)}
+        onSyncAccount={(accId) => void handleSyncSingleAccount(accId)}
+        onToggleAccountPaused={(acc) => void handleToggleAccountPaused(acc)}
       />
 
       {/* 中栏 + 右栏：两栏自适应邮件列表与按需阅读器 */}
@@ -1402,6 +1607,10 @@ export function App() {
             }}
             onRunAITriage={() => void handleRunAITriage()}
             aiTriaging={aiTriaging}
+            onBatchStar={(msgs, starred) => void handleBatchStar(msgs, starred)}
+            onBatchArchiveLocal={(ids, archived) => void handleBatchArchiveLocal(ids, archived)}
+            onPrintMessage={(msg) => void handlePrintMessage(msg)}
+            onToast={showToast}
           />
           )}
         </div>
@@ -1454,6 +1663,8 @@ export function App() {
             onSelectThreadMessage={(msg) => void loadMessageDetail(msg)}
             onOpenAttachment={(att) => void handleOpenAttachment(att)}
             onRevealAttachment={(att) => void handleRevealAttachment(att)}
+            onSaveAttachmentAs={(att) => void handleSaveAttachmentAs(att)}
+            onSearchSender={handleSearchSender}
             onNotify={showToast}
           />
         </div>
@@ -1532,10 +1743,12 @@ export function App() {
 
       {/* 安全软删除二次确认弹窗（支持单封与批量） */}
       {pendingDeleteMsgs.length > 0 && (
-        <div
-          onClick={() => !deleting && setPendingDeleteMsgs([])}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
-        >
+        <Portal>
+          <div
+            onClick={() => !deleting && setPendingDeleteMsgs([])}
+            style={{ zIndex: Z_LAYER.modal }}
+            className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+          >
           <div
             onClick={(e) => e.stopPropagation()}
             className="glass-capsule w-full max-w-[420px] rounded-2xl border border-black/[0.08] p-5"
@@ -1578,15 +1791,18 @@ export function App() {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </Portal>
       )}
 
       {/* 新建 / 重命名文件夹弹窗 */}
       {folderDialog && (
-        <div
-          onClick={() => !folderSubmitting && setFolderDialog(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
-        >
+        <Portal>
+          <div
+            onClick={() => !folderSubmitting && setFolderDialog(null)}
+            style={{ zIndex: Z_LAYER.modal }}
+            className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+          >
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1635,15 +1851,18 @@ export function App() {
               </button>
             </div>
           </form>
-        </div>
+          </div>
+        </Portal>
       )}
 
       {/* 删除自定义文件夹二次确认弹窗 */}
       {pendingDeleteFolder && (
-        <div
-          onClick={() => !folderSubmitting && setPendingDeleteFolder(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
-        >
+        <Portal>
+          <div
+            onClick={() => !folderSubmitting && setPendingDeleteFolder(null)}
+            style={{ zIndex: Z_LAYER.modal }}
+            className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+          >
           <div
             onClick={(e) => e.stopPropagation()}
             className="glass-capsule w-full max-w-[410px] rounded-2xl border border-black/[0.08] p-5"
@@ -1679,7 +1898,8 @@ export function App() {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </Portal>
       )}
 
       {/* 移动到文件夹选择器弹窗（支持关键词搜索与从废纸篓恢复到收件箱） */}
@@ -1697,9 +1917,11 @@ export function App() {
         const isFromDeleted = activeFolder?.folderType === 'deleted';
 
         return (
+          <Portal>
           <div
             onClick={() => !movingBusy && setMovingMsgs([])}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+            style={{ zIndex: Z_LAYER.modal }}
+            className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -1777,13 +1999,16 @@ export function App() {
               </div>
             </div>
           </div>
+          </Portal>
         );
       })()}
 
       {/* 长按 Command 键时浮现的底部轻量导航快捷键提示 */}
+      <Portal>
       <div
         aria-hidden="true"
-        className={`pointer-events-none fixed bottom-5 left-1/2 z-40 -translate-x-1/2 transition-all duration-150 ${
+        style={{ zIndex: Z_LAYER.hintBar }}
+        className={`pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2 transition-all duration-150 ${
           showShortcutHints && !toast
             ? 'translate-y-0 scale-100 opacity-100'
             : 'translate-y-1 scale-95 opacity-0'
@@ -1804,15 +2029,24 @@ export function App() {
           </span>
         </div>
       </div>
+      </Portal>
 
       {/* 轻提示 Toast */}
       {toast && (
-        <div className="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2">
-          <div className="glass-capsule pointer-events-auto rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
-            {toast}
+        <Portal>
+          <div
+            style={{ zIndex: Z_LAYER.toast }}
+            className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2"
+          >
+            <div className="glass-capsule pointer-events-auto rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
+              {toast}
+            </div>
           </div>
-        </div>
+        </Portal>
       )}
+
+      {/* 全站统一浮层挂载点（Portal 目标）：位于根容器顶层、脱离侧栏与主内容区的层叠上下文/裁剪 */}
+      <div id={FLOATING_HOST_ID} aria-hidden="true" className="contents" />
     </div>
   );
 }

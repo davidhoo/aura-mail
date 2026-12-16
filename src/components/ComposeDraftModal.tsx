@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   Bold,
   CheckCircle2,
@@ -805,11 +806,13 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     : '未接入账号';
 
   return (
-    <div
-      onClick={handleSafeClose}
-      onKeyDown={handleKeyDown}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
-    >
+    <Portal>
+      <div
+        onClick={handleSafeClose}
+        onKeyDown={handleKeyDown}
+        style={{ zIndex: Z_LAYER.modal }}
+        className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         className={`glass-capsule flex max-h-[88vh] w-full flex-col rounded-2xl border border-black/[0.08] p-4 transition-[max-width] duration-200 ${
@@ -1468,6 +1471,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Portal>
   );
 };

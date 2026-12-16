@@ -1,4 +1,5 @@
 import React from 'react';
+import { Z_LAYER } from './FloatingLayer';
 
 interface ShortcutHintProps {
   keys: string;
@@ -32,7 +33,8 @@ export const ShortcutHint: React.FC<ShortcutHintProps> = ({
   return (
     <kbd
       aria-hidden="true"
-      className={`pointer-events-none absolute z-40 inline-flex shrink-0 items-center justify-center rounded-md border border-zinc-900/15 bg-zinc-900/88 px-1.5 py-0.5 font-sans text-[10px] leading-none font-medium tracking-tight whitespace-nowrap text-white shadow-[0_4px_12px_rgba(15,23,42,0.22)] backdrop-blur-md transition-all duration-150 ${posClass} ${
+      style={{ zIndex: Z_LAYER.inlineHint }}
+      className={`pointer-events-none absolute inline-flex shrink-0 items-center justify-center rounded-md border border-zinc-900/15 bg-zinc-900/88 px-1.5 py-0.5 font-sans text-[10px] leading-none font-medium tracking-tight whitespace-nowrap text-white shadow-[0_4px_12px_rgba(15,23,42,0.22)] backdrop-blur-md transition-all duration-150 ${posClass} ${
         visible ? 'scale-100 opacity-100' : 'scale-95 opacity-0'
       } ${className}`}
     >

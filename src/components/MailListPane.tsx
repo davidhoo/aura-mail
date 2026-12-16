@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
   Calendar,
@@ -7,6 +7,7 @@ import {
   Clock,
   Cloud,
   CloudDownload,
+  Copy,
   FileEdit,
   FolderInput,
   Forward,
@@ -16,6 +17,7 @@ import {
   MailOpen,
   Paperclip,
   Plus,
+  Printer,
   Reply,
   ReplyAll,
   Search,
@@ -38,6 +40,8 @@ import {
 } from '../services/mailClient';
 import { useContactProfiles } from '../services/contactProfiles';
 import { SidebarView } from './MailSidebar';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface MailListPaneProps {
   activeView: SidebarView;
@@ -74,6 +78,10 @@ interface MailListPaneProps {
   onOpenConnectAccount: () => void;
   onRunAITriage?: () => void;
   aiTriaging?: boolean;
+  onBatchStar?: (msgs: MessageSummary[], starred: boolean) => void;
+  onBatchArchiveLocal?: (ids: string[], archived: boolean) => void;
+  onPrintMessage?: (msg: MessageSummary) => void;
+  onToast?: (msg: string) => void;
 }
 
 const VIEW_LABELS: Record<SidebarView, string> = {
@@ -122,6 +130,10 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   onOpenConnectAccount,
   onRunAITriage,
   aiTriaging = false,
+  onBatchStar,
+  onBatchArchiveLocal,
+  onPrintMessage,
+  onToast,
 }) => {
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -130,17 +142,6 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     targetMsgs: MessageSummary[];
     primary: MessageSummary;
   } | null>(null);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    window.addEventListener('click', close);
-    window.addEventListener('contextmenu', close);
-    return () => {
-      window.removeEventListener('click', close);
-      window.removeEventListener('contextmenu', close);
-    };
-  }, [contextMenu]);
 
   // 键盘上下切换邮件时，让选中行自动滚入列表可视区
   useEffect(() => {
@@ -270,6 +271,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         onClick={(e) => handleRowClick(e, msg)}
         onContextMenu={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           const targets =
             checkedSet.has(msg.id) && checkedMsgs.length > 1 ? checkedMsgs : [msg];
           setContextMenu({
@@ -502,6 +504,163 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       </div>
     );
   };
+
+  const copyWithToast = useCallback(
+    (text: string, okMsg: string) => {
+      void copyTextToClipboard(text).then((ok) => {
+        onToast?.(ok ? okMsg : '复制失败，请重试');
+      });
+    },
+    [onToast]
+  );
+
+  const contextMenuItems: ContextMenuItem[] = (() => {
+    if (!contextMenu) return [];
+    const { targetMsgs, primary } = contextMenu;
+    const ids = targetMsgs.map((m) => m.id);
+    if (targetMsgs.length > 1) {
+      const allStarred = targetMsgs.every((m) => m.localStarred);
+      const allArchived = targetMsgs.every((m) => m.localArchived);
+      return [
+        {
+          id: 'batch-read',
+          label: `将 ${targetMsgs.length} 封标为${primary.isRead ? '未读' : '已读'}`,
+          icon: primary.isRead ? (
+            <MailOpen className="h-3.5 w-3.5" />
+          ) : (
+            <MailCheck className="h-3.5 w-3.5" />
+          ),
+          onSelect: () => onBatchSetRead(ids, !primary.isRead),
+        },
+        {
+          id: 'batch-star',
+          label: allStarred
+            ? `取消 ${targetMsgs.length} 封星标`
+            : `为 ${targetMsgs.length} 封加星标`,
+          icon: <Star className="h-3.5 w-3.5" />,
+          disabled: !onBatchStar,
+          onSelect: () => onBatchStar?.(targetMsgs, !allStarred),
+        },
+        {
+          id: 'batch-archive',
+          label: allArchived ? '取消本地归档' : '归档（仅本地）',
+          icon: <Archive className="h-3.5 w-3.5" />,
+          disabled: !onBatchArchiveLocal,
+          onSelect: () => onBatchArchiveLocal?.(ids, !allArchived),
+        },
+        {
+          id: 'batch-move',
+          label: `移动 ${targetMsgs.length} 封到文件夹…`,
+          icon: <FolderInput className="h-3.5 w-3.5" />,
+          onSelect: () => onRequestMove(targetMsgs),
+        },
+        { id: 'batch-sep', separator: true },
+        {
+          id: 'batch-delete',
+          label: `删除 ${targetMsgs.length} 封邮件…`,
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onSelect: () => onRequestDelete(targetMsgs),
+        },
+      ];
+    }
+    return [
+      {
+        id: 'open',
+        label: '打开邮件',
+        icon: <Mail className="h-3.5 w-3.5" />,
+        onSelect: () => onSelectMessage(primary),
+      },
+      { id: 'sep-1', separator: true },
+      {
+        id: 'reply',
+        label: '回复',
+        icon: <Reply className="h-3.5 w-3.5" />,
+        onSelect: () => onQuickReply(primary, false),
+      },
+      {
+        id: 'reply-all',
+        label: '回复全部',
+        icon: <ReplyAll className="h-3.5 w-3.5" />,
+        onSelect: () => onQuickReply(primary, true),
+      },
+      {
+        id: 'forward',
+        label: '转发',
+        icon: <Forward className="h-3.5 w-3.5" />,
+        onSelect: () => onQuickForward(primary),
+      },
+      { id: 'sep-2', separator: true },
+      {
+        id: 'toggle-read',
+        label: primary.isRead ? '标为未读' : '标为已读',
+        icon: primary.isRead ? (
+          <MailOpen className="h-3.5 w-3.5" />
+        ) : (
+          <MailCheck className="h-3.5 w-3.5" />
+        ),
+        onSelect: () => onToggleRead(primary.id, !primary.isRead),
+      },
+      {
+        id: 'toggle-star',
+        label: primary.localStarred ? '取消星标' : '加星标',
+        icon: <Star className="h-3.5 w-3.5" />,
+        shortcut: 'S',
+        onSelect: () => onToggleStar(primary.id),
+      },
+      {
+        id: 'snooze',
+        label: '稍后处理',
+        icon: <Clock className="h-3.5 w-3.5" />,
+        shortcut: 'L',
+        onSelect: () => onSnoozeLocal(primary.id),
+      },
+      {
+        id: 'archive',
+        label: primary.localArchived ? '取消归档（仅本地）' : '归档（仅本地）',
+        icon: <Archive className="h-3.5 w-3.5" />,
+        shortcut: 'E',
+        onSelect: () => onArchiveLocal(primary.id, !primary.localArchived),
+      },
+      {
+        id: 'move',
+        label: '移动到文件夹…',
+        icon: <FolderInput className="h-3.5 w-3.5" />,
+        onSelect: () => onRequestMove(targetMsgs),
+      },
+      { id: 'sep-3', separator: true },
+      {
+        id: 'copy-sender',
+        label: '复制发件人',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        disabled: !primary.senderEmail?.trim(),
+        onSelect: () => copyWithToast(primary.senderEmail.trim(), '已复制发件人地址'),
+      },
+      {
+        id: 'copy-subject',
+        label: '复制主题',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        disabled: !primary.subject?.trim(),
+        onSelect: () => copyWithToast(primary.subject, '已复制邮件主题'),
+      },
+      {
+        id: 'print',
+        label: '打印…',
+        icon: <Printer className="h-3.5 w-3.5" />,
+        shortcut: '⌘P',
+        disabled: !onPrintMessage,
+        onSelect: () => onPrintMessage?.(primary),
+      },
+      { id: 'sep-4', separator: true },
+      {
+        id: 'delete',
+        label: '删除到已删除邮件…',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onSelect: () => onRequestDelete(targetMsgs),
+      },
+    ];
+  })();
 
   return (
     <section className="flex h-full flex-col border-r border-black/[0.06] bg-white/50">
@@ -830,140 +989,14 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         )}
       </div>
 
-      {/* 邮件列表右键上下文菜单 */}
-      {contextMenu && (
-        <div
-          style={{
-            left: Math.min(contextMenu.x, window.innerWidth - 208),
-            top: Math.min(contextMenu.y, window.innerHeight - 250),
-          }}
-          onClick={(e) => e.stopPropagation()}
-          className="glass-capsule fixed z-50 w-[196px] rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg"
-        >
-          {contextMenu.targetMsgs.length === 1 && (
-            <>
-              <button
-                onClick={() => {
-                  const target = contextMenu.primary;
-                  setContextMenu(null);
-                  onQuickReply(target, false);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <Reply className="h-3.5 w-3.5 text-zinc-500" />
-                <span>回复</span>
-              </button>
-              <button
-                onClick={() => {
-                  const target = contextMenu.primary;
-                  setContextMenu(null);
-                  onQuickReply(target, true);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <ReplyAll className="h-3.5 w-3.5 text-zinc-500" />
-                <span>回复全部</span>
-              </button>
-              <button
-                onClick={() => {
-                  const target = contextMenu.primary;
-                  setContextMenu(null);
-                  onQuickForward(target);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <Forward className="h-3.5 w-3.5 text-zinc-500" />
-                <span>转发</span>
-              </button>
-              <div className="my-1 border-t border-black/[0.06]" />
-            </>
-          )}
-
-          <button
-            onClick={() => {
-              const ids = contextMenu.targetMsgs.map((m) => m.id);
-              const nextRead = !contextMenu.primary.isRead;
-              setContextMenu(null);
-              if (ids.length === 1) onToggleRead(ids[0], nextRead);
-              else onBatchSetRead(ids, nextRead);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-          >
-            {contextMenu.primary.isRead ? (
-              <MailOpen className="h-3.5 w-3.5 text-zinc-500" />
-            ) : (
-              <MailCheck className="h-3.5 w-3.5 text-zinc-500" />
-            )}
-            <span>
-              {contextMenu.targetMsgs.length > 1
-                ? `将 ${contextMenu.targetMsgs.length} 封标为${contextMenu.primary.isRead ? '未读' : '已读'}`
-                : contextMenu.primary.isRead
-                  ? '标为未读'
-                  : '标为已读'}
-            </span>
-          </button>
-
-          {contextMenu.targetMsgs.length === 1 && (
-            <>
-              <button
-                onClick={() => {
-                  const id = contextMenu.primary.id;
-                  setContextMenu(null);
-                  onToggleStar(id);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <Star className="h-3.5 w-3.5 text-zinc-500" />
-                <span>{contextMenu.primary.localStarred ? '取消星标' : '加星标'}</span>
-              </button>
-              <button
-                onClick={() => {
-                  const id = contextMenu.primary.id;
-                  setContextMenu(null);
-                  onSnoozeLocal(id);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-black/[0.05]"
-              >
-                <Clock className="h-3.5 w-3.5 text-zinc-500" />
-                <span>稍后处理</span>
-              </button>
-            </>
-          )}
-
-          <button
-            onClick={() => {
-              const list = contextMenu.targetMsgs;
-              setContextMenu(null);
-              onRequestMove(list);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-500/10 hover:text-blue-700"
-          >
-            <FolderInput className="h-3.5 w-3.5" />
-            <span>
-              {contextMenu.targetMsgs.length > 1
-                ? `移动 ${contextMenu.targetMsgs.length} 封到文件夹…`
-                : '移动到文件夹…'}
-            </span>
-          </button>
-
-          <div className="my-1 border-t border-black/[0.06]" />
-          <button
-            onClick={() => {
-              const list = contextMenu.targetMsgs;
-              setContextMenu(null);
-              onRequestDelete(list);
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>
-              {contextMenu.targetMsgs.length > 1
-                ? `删除 ${contextMenu.targetMsgs.length} 封邮件…`
-                : '删除到已删除邮件…'}
-            </span>
-          </button>
-        </div>
-      )}
+      {/* 邮件列表统一右键菜单：Portal 顶层渲染，脱离滚动容器/overflow/层叠上下文 */}
+      <ContextMenu
+        position={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
+        onClose={() => setContextMenu(null)}
+        items={contextMenuItems}
+        minWidth={204}
+        ariaLabel="邮件操作"
+      />
     </section>
   );
 };

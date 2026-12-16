@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   Activity,
   ArrowRight,
@@ -227,10 +228,12 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
   const enabledProviders = providers.filter((p) => p.enabled);
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[5px]"
-    >
+    <Portal>
+      <div
+        onClick={onClose}
+        style={{ zIndex: Z_LAYER.modal }}
+        className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-6 backdrop-blur-[5px]"
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         className="glass-capsule flex h-[640px] w-full max-w-[860px] overflow-hidden rounded-3xl border border-black/[0.08]"
@@ -1113,6 +1116,7 @@ export const AISettingsModal: React.FC<AISettingsModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Portal>
   );
 };
