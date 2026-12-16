@@ -76,6 +76,8 @@ func newMailService() *MailService {
 // EnableDesktopIntegration 在桌面主循环就绪后启用 macOS Dock 未读红点与系统通知联动。
 func (s *MailService) EnableDesktopIntegration() {
 	s.desktopReady.Store(true)
+	// 启动时先对旧库中历史遗留的未读计数漂移做一次自愈，再刷新 Dock 红点
+	s.healStoredUnreadCountsOnStartup()
 	s.RefreshDockBadge()
 }
 
@@ -207,6 +209,61 @@ func (s *MailService) Close() error {
 	return store.Close()
 }
 
+// healExchangeAccountUnreadCounts 对 Exchange EWS/EAS 账号（含双通道）按本地实际未读自愈文件夹计数漂移：
+// 仅当本地已同步邮件覆盖完整文件夹时修正（见 MailStore.HealFolderUnreadCountIfComplete），本地只覆盖窗口子集时不改动。
+// Graph / IMAP 的未读总数来自服务器权威统计（Graph 本地通常只是同步窗口子集，IMAP 直接采用 STATUS 未读数），
+// 不做本地重算，避免把服务器未读数改小。folderIDs 为空表示该账号全部文件夹。返回是否发生了修正。
+func (s *MailService) healExchangeAccountUnreadCounts(store *MailStore, acc Account, folderIDs ...string) bool {
+	if acc.Provider != ProviderExchangeEWS && acc.Provider != ProviderExchangeEAS {
+		return false
+	}
+	healed := false
+	if len(folderIDs) > 0 {
+		for _, fid := range folderIDs {
+			if store.HealFolderUnreadCountIfComplete(fid) {
+				healed = true
+			}
+		}
+		return healed
+	}
+	folders, err := store.ListFolders(acc.ID)
+	if err != nil {
+		return false
+	}
+	for _, f := range folders {
+		if store.HealFolderUnreadCountIfComplete(f.ID) {
+			healed = true
+		}
+	}
+	return healed
+}
+
+// healStoredUnreadCountsOnStartup 启动时对本地已覆盖完整的 Exchange EWS/EAS 账号文件夹做一次未读计数自愈，
+// 修复旧版本遗留的 folders.unread_count 漂移；发生修正时通知前端刷新。
+func (s *MailService) healStoredUnreadCountsOnStartup() {
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	accounts, err := store.ListAccounts()
+	if err != nil {
+		return
+	}
+	healed := false
+	for _, acc := range accounts {
+		if acc.Paused {
+			continue
+		}
+		if s.healExchangeAccountUnreadCounts(store, acc) {
+			healed = true
+		}
+	}
+	if healed {
+		s.RefreshDockBadge()
+		_ = MailUpdated.Broadcast("unread-heal")
+	}
+}
+
 // StartBackgroundSync 启动轻量后台定时增量同步（受 SyncSettings.AutoSyncMinutes 控制）。
 func (s *MailService) StartBackgroundSync() {
 	s.mu.Lock()
@@ -264,6 +321,7 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 	defer cancel()
 
 	var newlyArrived []MessageSummary
+	healedAny := false
 	for _, acc := range accounts {
 		if acc.Paused {
 			continue
@@ -287,41 +345,47 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			continue
 		}
 		page, viaEAS, pErr := s.fetchFolderPageDual(ctx, acc, secret, inbox, "", 25)
-		if pErr != nil || len(page.Messages) == 0 {
+		if pErr != nil {
 			continue
 		}
-		accNewCount := 0
-		if hasEASFallback(acc) {
-			// 双通道账号必须按合并入库结果判断真正新到的邮件：外网 EAS 收取的邮件在 EWS 再同步时 remote_id 会由 eas: 指纹升级为 EWS ItemId，
-			// 按旧 remote_id 预判会把已存在邮件误当新邮件，导致未读数重复累加（2→4）与重复通知。
-			inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, viaEAS)
-			if uErr == nil {
-				for _, m := range inserted {
-					if !m.IsRead {
+		if len(page.Messages) > 0 {
+			accNewCount := 0
+			if hasEASFallback(acc) {
+				// 双通道账号必须按合并入库结果判断真正新到的邮件：外网 EAS 收取的邮件在 EWS 再同步时 remote_id 会由 eas: 指纹升级为 EWS ItemId，
+				// 按旧 remote_id 预判会把已存在邮件误当新邮件，导致未读数重复累加（2→4）与重复通知。
+				inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, viaEAS)
+				if uErr == nil {
+					for _, m := range inserted {
+						if !m.IsRead {
+							newlyArrived = append(newlyArrived, m)
+							accNewCount++
+						}
+					}
+				}
+			} else {
+				knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+				for _, m := range page.Messages {
+					checkID := m.RemoteID
+					if viaEAS && m.EASRemoteID != "" {
+						checkID = m.EASRemoteID
+					}
+					if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
 						newlyArrived = append(newlyArrived, m)
 						accNewCount++
 					}
 				}
+				_ = store.UpsertMessageSummaries(page.Messages)
 			}
-		} else {
-			knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
-			for _, m := range page.Messages {
-				checkID := m.RemoteID
-				if viaEAS && m.EASRemoteID != "" {
-					checkID = m.EASRemoteID
-				}
-				if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
-					newlyArrived = append(newlyArrived, m)
-					accNewCount++
-				}
+			if acc.Provider == ProviderExchangeEAS || viaEAS {
+				store.RecalculateFolderUnreadCount(inbox.ID)
+			} else if accNewCount > 0 && acc.Provider != ProviderIMAP {
+				// IMAP 的未读数已在同步对账时按服务器统计直接写入，不再叠加增量
+				store.AdjustFolderUnreadDelta(inbox.ID, accNewCount)
 			}
-			_ = store.UpsertMessageSummaries(page.Messages)
 		}
-		if acc.Provider == ProviderExchangeEAS || viaEAS {
-			store.RecalculateFolderUnreadCount(inbox.ID)
-		} else if accNewCount > 0 && acc.Provider != ProviderIMAP {
-			// IMAP 的未读数已在同步对账时按服务器统计直接写入，不再叠加增量
-			store.AdjustFolderUnreadDelta(inbox.ID, accNewCount)
+		// 轮询后自愈历史遗留的未读计数漂移（仅 EWS/EAS 且本地覆盖完整时生效）；收件箱返回空时也执行，避免空文件夹残留脏计数无法修复
+		if s.healExchangeAccountUnreadCounts(store, acc, inbox.ID) {
+			healedAny = true
 		}
 		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	}
@@ -339,6 +403,10 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			s.triggerAutoDecisionAsync(m.AccountID)
 		}
 	} else {
+		if healedAny {
+			// 本轮无新邮件但自愈修正了历史未读数：通知前端刷新侧边栏角标
+			_ = MailUpdated.Broadcast("unread-heal")
+		}
 		s.RefreshDockBadge()
 	}
 }
@@ -2352,6 +2420,8 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 			store.RecalculateFolderUnreadCount(fid)
 		}
 	}
+	// 同步后自愈历史遗留的未读计数漂移（仅 EWS/EAS 且本地覆盖完整的文件夹；Graph/IMAP 以服务器统计为准）
+	s.healExchangeAccountUnreadCounts(store, acc)
 
 	now := time.Now().UnixMilli()
 	_ = store.UpdateAccountSyncStatus(accountID, "idle", "", now)
@@ -2411,6 +2481,7 @@ func (s *MailService) SyncFolder(ctx context.Context, accountID, folderID string
 	if acc.Provider == ProviderExchangeEAS || viaEAS {
 		store.RecalculateFolderUnreadCount(folder.ID)
 	}
+	s.healExchangeAccountUnreadCounts(store, acc, folder.ID)
 	s.RefreshDockBadge()
 	return SyncResult{
 		AccountID:    accountID,
@@ -2505,6 +2576,7 @@ func (s *MailService) LoadOlderMessages(ctx context.Context, accountID, folderID
 	if acc.Provider == ProviderExchangeEAS || viaEAS {
 		store.RecalculateFolderUnreadCount(folder.ID)
 	}
+	s.healExchangeAccountUnreadCounts(store, acc, folder.ID)
 	addedCount := store.CountLocalFolderMessages(folder.ID) - localCount
 	if addedCount < 0 {
 		addedCount = 0

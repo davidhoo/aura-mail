@@ -578,6 +578,43 @@ SET
 WHERE account_id = ?`, accountID)
 }
 
+// HealFolderUnreadCountIfComplete 在本地已同步邮件覆盖整个文件夹时，按本地实际未读修正 folders.unread_count，
+// 用于修复旧版本遗留的未读计数漂移（例如双通道 EAS→EWS 归并时被重复累加的残留）。
+// 只有当本地邮件总数（含本地已归档，排除零散远端搜索缓存）不少于 folders.total_count 时才修正，
+// 避免本地仅同步窗口子集时（如 Graph/EWS 只拉了最近部分邮件）把服务器权威未读数改小。
+// 只修正 unread_count，不改动 total_count；返回是否实际发生了修正。
+func (s *MailStore) HealFolderUnreadCountIfComplete(folderID string) bool {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var totalCount, unreadCount int
+	if err := s.db.QueryRow(`SELECT total_count, unread_count FROM folders WHERE id = ?`, folderID).Scan(&totalCount, &unreadCount); err != nil {
+		return false
+	}
+	var localTotal, localUnread int
+	if err := s.db.QueryRow(`
+SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_read = 0 AND local_archived = 0 THEN 1 ELSE 0 END), 0)
+FROM messages
+WHERE folder_id = ? AND source != 'remote-search'`, folderID).Scan(&localTotal, &localUnread); err != nil {
+		return false
+	}
+	// 本地仅覆盖窗口子集：本地未读可能少于服务器未读，不做本地重算
+	if localTotal < totalCount {
+		return false
+	}
+	if localUnread == unreadCount {
+		return false
+	}
+	if _, err := s.db.Exec(`UPDATE folders SET unread_count = ? WHERE id = ?`, localUnread, folderID); err != nil {
+		return false
+	}
+	return true
+}
+
 // CountLocalFolderMessages 统计指定目录中正常同步下来的连续邮件数（不含零散远端历史搜索缓存）。
 func (s *MailStore) CountLocalFolderMessages(folderID string) int {
 	if strings.TrimSpace(folderID) == "" {

@@ -424,6 +424,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		}
 		store.RecalculateFolderUnreadCount(inbox.ID)
 	}
+	s.healExchangeAccountUnreadCounts(store, acc, inbox.ID)
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	_ = MailUpdated.Broadcast("eas-push")
 	s.triggerAutoDecisionAsync(acc.ID)
