@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+### 🐛 问题修复
+- **Outlook 内嵌图片显示**（由 @davidhoo 贡献）：正文以 `file://` 本地路径引用的 Outlook 图片按文件名 / Content-ID / Content-Location 匹配内联附件并转为 data URI 显示；只有引用没有图片数据时显示「图片未随邮件附带」占位而不是裂图；Apple 邮件以 `cid:` 链接粘贴的 TIFF 截图自动转 PNG 显示（原 TIFF 仍留在附件中）。
+- **未读计数历史漂移自愈**：新增 `HealFolderUnreadCountIfComplete` 与账号级自愈，在启动及各同步路径对「本地已完整覆盖」的 EWS / EAS 文件夹按本地实际未读重算 `unread_count`（修正如 2→0 的历史脏值），并广播 `MailUpdated` 刷新侧边栏角标；Graph / IMAP 账号保留服务器权威计数不受影响。
+
 ## [0.2.0] - 2026-12-16
 
 ### ✨ 新增功能
