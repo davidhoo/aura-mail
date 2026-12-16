@@ -156,7 +156,12 @@ export function buildPrintableMailHtml(
     color: #18181b;
     background: #ffffff;
     word-break: break-word;
-    -webkit-font-smoothing: antialiased;
+  }
+  @media screen and (min-resolution: 2dppx) {
+    html, body {
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
   }
   .mail-print-header {
     padding-bottom: 14px;

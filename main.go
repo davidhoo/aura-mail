@@ -93,6 +93,28 @@ func buildAppMenu() *mygo.Menu {
 	})
 }
 
+func buildMainWindowOptions() mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title:                "Aura Mail",
+		Width:                1380,
+		Height:               880,
+		MinWidth:             960,
+		MinHeight:            640,
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
+		TitleBarHeight:       46,
+		BackgroundColor:      "#f1f4f9",
+		StateKey:             "main-window",
+		// 页面缩放默认固定 100%，且不开放手势/滚轮缩放，避免残留非整数缩放导致 1x 屏文字发虚
+		Page: mygo.PageOptions{
+			ZoomFactor:  1,
+			PinchZoom:   false,
+			ZoomControl: false,
+		},
+		URL: "/",
+	}
+}
+
 func main() {
 	mygo.App.SetName("Aura Mail")
 
@@ -114,19 +136,7 @@ func main() {
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(buildAppMenu())
 
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:                "Aura Mail",
-			Width:                1380,
-			Height:               880,
-			MinWidth:             960,
-			MinHeight:            640,
-			TitleBarStyle:        mygo.TitleBarHiddenInset,
-			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
-			TitleBarHeight:       46,
-			BackgroundColor:      "#f1f4f9",
-			StateKey:             "main-window",
-			URL:                  "/",
-		})
+		win := mygo.NewWindow(buildMainWindowOptions())
 		mainWin = win
 
 		// 屏幕页面默认右键菜单：编辑区保留原生编辑项，非编辑区去掉浏览器式的返回/重新加载/检查元素

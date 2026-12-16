@@ -24,9 +24,6 @@
     margin: 0;
     padding: 0;
     font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     color: #18181b;
     overflow: hidden;
@@ -34,6 +31,17 @@
 
   #root {
     zoom: var(--aura-ui-zoom, 1);
+  }
+}
+
+/* 仅在 2x 及以上高分屏使用灰度字体平滑；1x 屏沿用 macOS 系统默认抗锯齿与字体加重，
+   避免关闭次像素/笔画平滑后中文与正文字形变细、发虚。text-rendering 保持默认 auto。 */
+@media (min-resolution: 2dppx) {
+  html,
+  body,
+  #root {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 }
 
