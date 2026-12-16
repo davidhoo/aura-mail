@@ -21,6 +21,8 @@ import {
   EASConnectInput,
   EmailAddress,
   EWSConnectInput,
+  IMAPConnectInput,
+  IMAPOAuthLoginInput,
   events,
   Folder,
   ForwardMailInput,
@@ -77,6 +79,8 @@ export type {
   EASConnectInput,
   EmailAddress,
   EWSConnectInput,
+  IMAPConnectInput,
+  IMAPOAuthLoginInput,
   Folder,
   ForwardMailInput,
   GraphOAuthLoginInput,
@@ -154,6 +158,16 @@ export const mailClient = {
   async connectExchangeEAS(input: EASConnectInput): Promise<Account> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中接入 ActiveSync 邮箱');
     return MailService.connectExchangeEAS(input);
+  },
+
+  async connectIMAP(input: IMAPConnectInput): Promise<Account> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中接入 IMAP 邮箱');
+    return MailService.connectIMAP(input);
+  },
+
+  async loginIMAPOAuth(input: IMAPOAuthLoginInput): Promise<Account> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中授权 IMAP 邮箱');
+    return MailService.loginIMAPOAuth(input);
   },
 
   async removeAccount(accountId: string): Promise<void> {

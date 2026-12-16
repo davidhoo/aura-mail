@@ -9,6 +9,7 @@ import {
   HardDrive,
   HelpCircle,
   ImagePlus,
+  Inbox,
   KeyRound,
   Loader2,
   Lock,
@@ -35,6 +36,8 @@ import {
   CacheStats,
   EASConnectInput,
   EWSConnectInput,
+  IMAPConnectInput,
+  IMAPOAuthLoginInput,
   formatBytes,
   formatFullDateTime,
   GraphOAuthLoginInput,
@@ -248,7 +251,7 @@ interface SettingsModalProps {
   onToast: (msg: string) => void;
 }
 
-type ConnectMode = 'eas' | 'ews' | 'graph-oauth' | 'graph-token';
+type ConnectMode = 'eas' | 'ews' | 'graph-oauth' | 'graph-token' | 'imap';
 
 /** 单个已接入账号的可编辑配置卡片（含发件人姓名、只读保护开关、同步窗口与凭据更新）。 */
 const AccountConfigCard: React.FC<{
@@ -444,13 +447,15 @@ const AccountConfigCard: React.FC<{
               {acc.label}
             </span>
             <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-700">
-              {acc.provider === 'exchange-graph'
-                ? 'Exchange Graph'
-                : acc.provider === 'exchange-eas'
-                  ? 'Exchange ActiveSync (免 VPN)'
-                  : acc.easFallbackEndpoint
-                    ? 'Exchange 双通道 (EWS + EAS)'
-                    : 'Exchange EWS'}
+              {acc.provider === 'imap'
+                ? 'IMAP / SMTP'
+                : acc.provider === 'exchange-graph'
+                  ? 'Exchange Graph'
+                  : acc.provider === 'exchange-eas'
+                    ? 'Exchange ActiveSync (免 VPN)'
+                    : acc.easFallbackEndpoint
+                      ? 'Exchange 双通道 (EWS + EAS)'
+                      : 'Exchange EWS'}
             </span>
             {acc.provider === 'exchange-ews' && acc.easFallbackEndpoint && !acc.paused && (
               <span
@@ -600,28 +605,36 @@ const AccountConfigCard: React.FC<{
           <div className="mb-1.5 text-[11.5px] font-medium text-zinc-800">
             {acc.provider === 'exchange-graph'
               ? '更新 Microsoft Graph Access Token（若需测试发信/删除，请在 Graph Explorer 勾选 Mail.ReadWrite 与 Mail.Send）'
-              : '更新 Exchange EWS 密码 / Token（加密存入 macOS 钥匙串）'}
+              : acc.provider === 'imap' && acc.authMode === 'oauth'
+                ? '该账号使用浏览器网页授权，访问令牌会自动续期。若续期失败，请移除账号后重新授权登录。'
+                : acc.provider === 'imap'
+                  ? '更新 IMAP / SMTP 密码或授权码（收信与发信同时校验，仅加密存入 macOS 钥匙串）'
+                  : '更新邮箱密码 / Token（仅加密存入 macOS 钥匙串）'}
           </div>
-          <div className="flex gap-2">
-            <input
-              type="password"
-              value={newSecret}
-              onChange={(e) => setNewSecret(e.target.value)}
-              placeholder={
-                acc.provider === 'exchange-graph'
-                  ? '粘贴新的 Access Token…'
-                  : '输入新密码或 Bearer Token…'
-              }
-              className="min-w-0 flex-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
-            />
-            <button
-              disabled={savingCred || !newSecret.trim()}
-              onClick={() => void handleUpdateCredential()}
-              className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-[11.5px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {savingCred ? '验证中…' : '更新并校验'}
-            </button>
-          </div>
+          {!(acc.provider === 'imap' && acc.authMode === 'oauth') && (
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={newSecret}
+                onChange={(e) => setNewSecret(e.target.value)}
+                placeholder={
+                  acc.provider === 'exchange-graph'
+                    ? '粘贴新的 Access Token…'
+                    : acc.provider === 'imap'
+                      ? '输入新密码或授权码…'
+                      : '输入新密码或 Bearer Token…'
+                }
+                className="min-w-0 flex-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+              />
+              <button
+                disabled={savingCred || !newSecret.trim()}
+                onClick={() => void handleUpdateCredential()}
+                className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-[11.5px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {savingCred ? '验证中…' : '更新并校验'}
+              </button>
+            </div>
+          )}
           {credError && (
             <div className="mt-1.5 text-[11px] text-rose-700">{credError}</div>
           )}
@@ -726,21 +739,24 @@ const AccountConfigCard: React.FC<{
       {/* 写操作开关 + 同步策略 */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.04] pt-2.5 text-[11.5px] text-zinc-600">
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-1.5">
-            <span>同步时间窗</span>
-            <select
-              value={acc.syncWindowDays}
-              onChange={(e) =>
-                void handleUpdatePolicy(Number(e.target.value), acc.maxBodyCacheMB)
-              }
-              className="rounded-lg border border-black/[0.08] bg-zinc-50 px-2 py-0.5 font-medium text-zinc-800"
-            >
-              <option value={7}>最近 7 天</option>
-              <option value={14}>最近 14 天</option>
-              <option value={30}>最近 30 天（推荐）</option>
-              <option value={90}>最近 90 天</option>
-            </select>
-          </label>
+          {/* IMAP 按「最新在前」逐页加载，不受时间窗约束，故不展示该选项 */}
+          {acc.provider !== 'imap' && (
+            <label className="flex items-center gap-1.5">
+              <span>同步时间窗</span>
+              <select
+                value={acc.syncWindowDays}
+                onChange={(e) =>
+                  void handleUpdatePolicy(Number(e.target.value), acc.maxBodyCacheMB)
+                }
+                className="rounded-lg border border-black/[0.08] bg-zinc-50 px-2 py-0.5 font-medium text-zinc-800"
+              >
+                <option value={7}>最近 7 天</option>
+                <option value={14}>最近 14 天</option>
+                <option value={30}>最近 30 天（推荐）</option>
+                <option value={90}>最近 90 天</option>
+              </select>
+            </label>
+          )}
           <label className="flex items-center gap-1.5">
             <span>正文缓存上限</span>
             <select
@@ -834,6 +850,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ewsAuthType, setEwsAuthType] = useState<'ntlm' | 'basic' | 'bearer'>('ntlm');
   const [ewsWindowDays, setEwsWindowDays] = useState(30);
 
+  // 通用 IMAP / SMTP 表单
+  const [imapLabel, setImapLabel] = useState('IMAP 邮箱');
+  const [imapDisplayName, setImapDisplayName] = useState('');
+  const [imapEmail, setImapEmail] = useState('');
+  const [imapServer, setImapServer] = useState('');
+  const [imapSmtpServer, setImapSmtpServer] = useState('');
+  const [imapUsername, setImapUsername] = useState('');
+  const [imapPassword, setImapPassword] = useState('');
+  const [imapAuthKind, setImapAuthKind] = useState<'password' | 'oauth'>('password');
+  const [imapOAuthProvider, setImapOAuthProvider] = useState<'gmail' | 'microsoft'>('gmail');
+  const [imapClientId, setImapClientId] = useState('');
+  const [imapClientSecret, setImapClientSecret] = useState('');
+  const [imapTenant, setImapTenant] = useState('common');
+
   const [clearingCache, setClearingCache] = useState<'body' | 'attachment' | null>(null);
   const [syncSettings, setSyncSettings] = useState<SyncSettings>({
     autoSyncMinutes: 3,
@@ -852,6 +882,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setAccessToken('');
       setEwsPassword('');
       setEasPassword('');
+      setImapPassword('');
+      setImapClientSecret('');
       setErrorMsg(null);
     }
   }, [open, initialSection, accounts.length]);
@@ -934,6 +966,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleIMAPConnect = async () => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      const payload: IMAPConnectInput = {
+        label: imapLabel.trim(),
+        displayName: imapDisplayName.trim(),
+        email: imapEmail.trim(),
+        username: imapUsername.trim() || imapEmail.trim(),
+        password: imapPassword,
+        imapServer: imapServer.trim(),
+        smtpServer: imapSmtpServer.trim(),
+        syncWindowDays: 30,
+        maxBodyCacheMB: 200,
+      };
+      const acc = await mailClient.connectIMAP(payload);
+      setImapPassword('');
+      onAccountAdded(acc);
+      setAdding(false);
+      onToast(`已接入 IMAP 邮箱：${acc.email}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'IMAP 连接失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const applyImapOAuthPreset = (provider: 'gmail' | 'microsoft') => {
+    setImapOAuthProvider(provider);
+    setImapAuthKind('oauth');
+    if (provider === 'gmail') {
+      setImapServer('imap.gmail.com:993');
+      setImapSmtpServer('smtp.gmail.com:465');
+      if (imapLabel === 'IMAP 邮箱' || imapLabel === 'Outlook') setImapLabel('Gmail');
+    } else {
+      setImapServer('outlook.office365.com:993');
+      setImapSmtpServer('smtp.office365.com:587');
+      if (imapLabel === 'IMAP 邮箱' || imapLabel === 'Gmail') setImapLabel('Outlook');
+    }
+  };
+
+  const handleIMAPOAuth = async () => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      const payload: IMAPOAuthLoginInput = {
+        label: imapLabel.trim(),
+        displayName: imapDisplayName.trim(),
+        email: imapEmail.trim(),
+        provider: imapOAuthProvider,
+        clientId: imapClientId.trim(),
+        clientSecret: imapOAuthProvider === 'gmail' ? imapClientSecret : '',
+        tenantId: imapOAuthProvider === 'microsoft' ? imapTenant.trim() : '',
+        imapServer: imapServer.trim(),
+        smtpServer: imapSmtpServer.trim(),
+        syncWindowDays: 30,
+        maxBodyCacheMB: 200,
+      };
+      const acc = await mailClient.loginIMAPOAuth(payload);
+      setImapClientSecret('');
+      onAccountAdded(acc);
+      setAdding(false);
+      onToast(`已接入 IMAP 邮箱：${acc.email}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'IMAP 授权失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleEASConnect = async () => {
     setErrorMsg(null);
     setSubmitting(true);
@@ -1009,7 +1111,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="mb-4 px-2">
               <div className="text-[14px] font-semibold text-zinc-900">Aura 设置</div>
               <div className="mt-0.5 text-[11px] text-zinc-400">
-                Exchange · 按需缓存 · 安全
+                邮箱账号 · 按需缓存 · 安全
               </div>
             </div>
             <nav className="space-y-1">
@@ -1137,6 +1239,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             sub: '适合开发者粘贴临时 Token 快速体验',
                             icon: <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" />,
                           },
+                          {
+                            id: 'imap',
+                            title: '通用邮箱 (IMAP / SMTP)',
+                            sub: '密码、授权码或网页授权 · 仅加密连接',
+                            icon: <Inbox className="h-3.5 w-3.5 text-amber-600" />,
+                          },
                         ] as const
                       ).map((m) => (
                         <button
@@ -1147,6 +1255,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             setErrorMsg(null);
                           }}
                           className={`rounded-xl border p-2.5 text-left transition ${
+                            m.id === 'imap' ? 'col-span-2' : ''
+                          } ${
                             connectMode === m.id
                               ? 'border-blue-500 bg-white shadow-xs'
                               : 'border-black/[0.06] bg-white/70 hover:bg-white'
@@ -1628,6 +1738,268 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           >
                             {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                             <span>{submitting ? '正在验证并同步…' : '验证并接入账号'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {connectMode === 'imap' && (
+                      <div className="space-y-2.5">
+                        <div className="flex items-start gap-2 rounded-xl border border-amber-500/20 bg-white/85 p-3 text-[11.5px] leading-relaxed text-zinc-600">
+                          <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                          <div>
+                            <div className="font-medium text-zinc-800">
+                              支持 Gmail、iCloud、QQ、163、Fastmail 及各类标准 IMAP / SMTP 邮箱（全程加密传输）
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-zinc-500">
+                              {imapAuthKind === 'oauth'
+                                ? '使用浏览器网页授权登录，自动续期；Gmail 桌面应用需同时填客户端 ID 与客户端密钥（仅存系统钥匙串，无需登记回调地址）。'
+                                : '仅建立 TLS / STARTTLS 加密连接（IMAP 993/143，SMTP 465/587）；开启了两步验证的邮箱请填写应用专用密码或授权码。'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex gap-2">
+                          {(
+                            [
+                              { id: 'password' as const, label: '密码或授权码' },
+                              { id: 'oauth' as const, label: '网页授权（Gmail / Outlook）' },
+                            ]
+                          ).map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                setImapAuthKind(item.id);
+                                setErrorMsg(null);
+                                if (item.id === 'oauth') applyImapOAuthPreset(imapOAuthProvider);
+                              }}
+                              className={`rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                                imapAuthKind === item.id
+                                  ? 'border-blue-500 bg-white text-blue-700 shadow-2xs'
+                                  : 'border-black/[0.08] bg-white/70 text-zinc-600 hover:bg-white'
+                              }`}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {imapAuthKind === 'password' ? (
+                          <>
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  邮箱地址 <span className="text-rose-500">*</span>
+                                </span>
+                                <input
+                                  inputMode="email"
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  value={imapEmail}
+                                  onChange={(e) => setImapEmail(e.target.value)}
+                                  placeholder="name@example.com"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  密码或授权码 <span className="text-rose-500">*</span>
+                                </span>
+                                <input
+                                  type="password"
+                                  autoComplete="off"
+                                  value={imapPassword}
+                                  onChange={(e) => setImapPassword(e.target.value)}
+                                  placeholder="仅加密存入 macOS 钥匙串"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 text-[12.5px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  收信服务器 (IMAP) <span className="text-rose-500">*</span>
+                                </span>
+                                <input
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  value={imapServer}
+                                  onChange={(e) => setImapServer(e.target.value)}
+                                  placeholder="imap.example.com:993"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  发信服务器 (SMTP) <span className="text-rose-500">*</span>
+                                </span>
+                                <input
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="none"
+                                  spellCheck={false}
+                                  value={imapSmtpServer}
+                                  onChange={(e) => setImapSmtpServer(e.target.value)}
+                                  placeholder="smtp.example.com:465"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="grid grid-cols-3 gap-2">
+                            <label className="block">
+                              <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                邮箱服务商 <span className="text-rose-500">*</span>
+                              </span>
+                              <select
+                                value={imapOAuthProvider}
+                                onChange={(e) =>
+                                  applyImapOAuthPreset(e.target.value as 'gmail' | 'microsoft')
+                                }
+                                className="w-full rounded-xl border border-black/[0.08] bg-white px-2.5 py-2 text-[12px] text-zinc-800"
+                              >
+                                <option value="gmail">Gmail</option>
+                                <option value="microsoft">Outlook / Microsoft 365</option>
+                              </select>
+                            </label>
+                            <label className="block">
+                              <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                客户端 ID <span className="text-rose-500">*</span>
+                              </span>
+                              <input
+                                autoComplete="off"
+                                spellCheck={false}
+                                value={imapClientId}
+                                onChange={(e) => setImapClientId(e.target.value)}
+                                placeholder="OAuth Client ID"
+                                className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                              />
+                            </label>
+                            {imapOAuthProvider === 'microsoft' ? (
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  租户 ID（默认 common）
+                                </span>
+                                <input
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  value={imapTenant}
+                                  onChange={(e) => setImapTenant(e.target.value)}
+                                  placeholder="common"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                            ) : (
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                                  客户端密钥 <span className="text-rose-500">*</span>
+                                </span>
+                                <input
+                                  type="password"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  value={imapClientSecret}
+                                  onChange={(e) => setImapClientSecret(e.target.value)}
+                                  placeholder="仅存系统钥匙串"
+                                  className="w-full rounded-xl border border-black/[0.08] bg-white px-3 py-2 font-mono text-[12px] focus:border-blue-400 focus:outline-none"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedConnect((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-500 hover:text-zinc-800"
+                        >
+                          {showAdvancedConnect ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {imapAuthKind === 'oauth'
+                              ? '更多选项（可选：邮箱地址、别名、发件人姓名）'
+                              : '更多选项（可选：登录用户名、别名、发件人姓名）'}
+                          </span>
+                        </button>
+
+                        {showAdvancedConnect && (
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-black/[0.06] bg-white/80 p-3">
+                            <input
+                              value={imapLabel}
+                              onChange={(e) => setImapLabel(e.target.value)}
+                              placeholder="侧边栏别名（如：个人邮箱）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            <input
+                              value={imapDisplayName}
+                              onChange={(e) => setImapDisplayName(e.target.value)}
+                              placeholder="发件人姓名（如：张明）"
+                              className="rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] focus:border-blue-400 focus:outline-none"
+                            />
+                            {imapAuthKind === 'password' ? (
+                              <input
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                value={imapUsername}
+                                onChange={(e) => setImapUsername(e.target.value)}
+                                placeholder="登录用户名（留空默认同邮箱）"
+                                className="col-span-2 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                              />
+                            ) : (
+                              <input
+                                inputMode="email"
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                value={imapEmail}
+                                onChange={(e) => setImapEmail(e.target.value)}
+                                placeholder="邮箱地址（可选，留空自动识别）"
+                                className="col-span-2 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 font-mono text-[11.5px] focus:border-blue-400 focus:outline-none"
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-3 pt-1">
+                          <span className="text-[11px] text-zinc-400">
+                            {imapAuthKind === 'oauth'
+                              ? `将自动连接官方 ${imapOAuthProvider === 'gmail' ? 'Gmail' : 'Outlook'} 服务器并在浏览器完成授权`
+                              : '接入后自动开启实时推送，按最新在前分页按需加载'}
+                          </span>
+                          <button
+                            disabled={
+                              submitting ||
+                              (imapAuthKind === 'password'
+                                ? !imapServer.trim() ||
+                                  !imapSmtpServer.trim() ||
+                                  !imapEmail.trim() ||
+                                  !imapPassword
+                                : !imapClientId.trim() ||
+                                  (imapOAuthProvider === 'gmail' && !imapClientSecret))
+                            }
+                            onClick={imapAuthKind === 'oauth' ? handleIMAPOAuth : handleIMAPConnect}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-zinc-900 px-4 py-2 text-[12.5px] font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50"
+                          >
+                            {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                            <span>
+                              {submitting
+                                ? '正在验证并同步…'
+                                : imapAuthKind === 'oauth'
+                                  ? '在浏览器中授权'
+                                  : '验证并接入账号'}
+                            </span>
                           </button>
                         </div>
                       </div>

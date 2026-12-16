@@ -7,6 +7,7 @@ const (
 	ProviderExchangeGraph MailProviderType = "exchange-graph"
 	ProviderExchangeEWS   MailProviderType = "exchange-ews"
 	ProviderExchangeEAS   MailProviderType = "exchange-eas"
+	ProviderIMAP          MailProviderType = "imap" // 通用 IMAP 收信 + SMTP 发信
 )
 
 // EWSAuthType 表示自建 Exchange EWS 支持的认证方式。
@@ -20,28 +21,29 @@ const (
 
 // Account 是前端可见的邮箱账号配置，严禁包含任何密码、Token 或密钥。
 type Account struct {
-	ID             string           `json:"id"`
-	Label          string           `json:"label"`
-	Email          string           `json:"email"`
-	DisplayName    string           `json:"displayName"`
-	Signature      string           `json:"signature,omitempty"`
+	ID                  string           `json:"id"`
+	Label               string           `json:"label"`
+	Email               string           `json:"email"`
+	DisplayName         string           `json:"displayName"`
+	Signature           string           `json:"signature,omitempty"`
 	Provider            MailProviderType `json:"provider"`
 	Endpoint            string           `json:"endpoint"`
 	EASFallbackEndpoint string           `json:"easFallbackEndpoint,omitempty"` // 外网免 VPN 备用 ActiveSync 地址（如 mail.example.com）
 	ActiveTransport     string           `json:"activeTransport,omitempty"`     // 运行时当前通道："ews" | "eas"（不持久化）
+	SMTPEndpoint        string           `json:"smtpEndpoint,omitempty"`        // IMAP 账号的发信服务器（如 smtps://smtp.example.com:465）
 	TenantID            string           `json:"tenantId,omitempty"`
-	ClientID       string           `json:"clientId,omitempty"`
-	AuthMode       string           `json:"authMode"` // oauth | token | ntlm | basic | bearer
-	Username       string           `json:"username,omitempty"`
-	ColorDot       string           `json:"colorDot"`
-	SyncWindowDays int              `json:"syncWindowDays"`
-	MaxBodyCacheMB int              `json:"maxBodyCacheMB"`
-	ReadOnlyMode   bool             `json:"readOnlyMode"`
-	Paused         bool             `json:"paused"`
-	SyncStatus     string           `json:"syncStatus"` // idle | syncing | error
-	LastSyncAt     int64            `json:"lastSyncAt"`
-	LastSyncError  string           `json:"lastSyncError,omitempty"`
-	CreatedAt      int64            `json:"createdAt"`
+	ClientID            string           `json:"clientId,omitempty"`
+	AuthMode            string           `json:"authMode"` // oauth | token | ntlm | basic | bearer | eas-basic | password
+	Username            string           `json:"username,omitempty"`
+	ColorDot            string           `json:"colorDot"`
+	SyncWindowDays      int              `json:"syncWindowDays"`
+	MaxBodyCacheMB      int              `json:"maxBodyCacheMB"`
+	ReadOnlyMode        bool             `json:"readOnlyMode"`
+	Paused              bool             `json:"paused"`
+	SyncStatus          string           `json:"syncStatus"` // idle | syncing | error
+	LastSyncAt          int64            `json:"lastSyncAt"`
+	LastSyncError       string           `json:"lastSyncError,omitempty"`
+	CreatedAt           int64            `json:"createdAt"`
 }
 
 // Folder 是 L0 目录层信息。
@@ -86,12 +88,12 @@ type MessageSummary struct {
 	IsRead            bool           `json:"isRead"`
 	HasAttachments    bool           `json:"hasAttachments"`
 	LocalStarred      bool           `json:"localStarred"`
-	FlagStatus        string         `json:"flagStatus,omitempty"`  // flagged | complete | ""
-	Importance        string         `json:"importance,omitempty"`  // high | normal | low
-	LastVerb          string         `json:"lastVerb,omitempty"`    // replied | replied_all | forwarded
-	Categories        []string       `json:"categories,omitempty"`  // Exchange 颜色分类标签名
-	Meeting           *MeetingInfo   `json:"meeting,omitempty"`     // 结构化会议邀请信息
-	AI                *MessageAIMeta `json:"ai,omitempty"`          // 双层 AI 决策分类与摘要元数据
+	FlagStatus        string         `json:"flagStatus,omitempty"` // flagged | complete | ""
+	Importance        string         `json:"importance,omitempty"` // high | normal | low
+	LastVerb          string         `json:"lastVerb,omitempty"`   // replied | replied_all | forwarded
+	Categories        []string       `json:"categories,omitempty"` // Exchange 颜色分类标签名
+	Meeting           *MeetingInfo   `json:"meeting,omitempty"`    // 结构化会议邀请信息
+	AI                *MessageAIMeta `json:"ai,omitempty"`         // 双层 AI 决策分类与摘要元数据
 	LocalArchived     bool           `json:"localArchived"`
 	LocalSnoozedUntil string         `json:"localSnoozedUntil,omitempty"`
 	BodyCached        bool           `json:"bodyCached"`
@@ -184,8 +186,8 @@ type DraftAttachmentRef struct {
 	Name        string `json:"name"`
 	ContentType string `json:"contentType,omitempty"`
 	SizeBytes   int64  `json:"sizeBytes,omitempty"`
-	MessageID   string `json:"messageId,omitempty"`    // 原服务器草稿对应的本地消息 ID
-	RemoteID    string `json:"remoteId,omitempty"`     // 原草稿附件的远端 ID（Graph attachment id / EWS AttachmentId）
+	MessageID   string `json:"messageId,omitempty"` // 原服务器草稿对应的本地消息 ID
+	RemoteID    string `json:"remoteId,omitempty"`  // 原草稿附件的远端 ID（Graph attachment id / EWS AttachmentId）
 }
 
 // LocalDraft 是保存在本地 SQLite 的草稿（可选同步至服务器草稿箱），绝不自动外发。
@@ -245,11 +247,11 @@ type CacheStats struct {
 
 // SyncResult 是单次只读同步的汇总结果。
 type SyncResult struct {
-	AccountID     string `json:"accountId"`
-	FolderCount   int    `json:"folderCount"`
-	SyncedCount   int    `json:"syncedCount"`
-	HasMoreOlder  bool   `json:"hasMoreOlder"`
-	Message       string `json:"message"`
+	AccountID    string `json:"accountId"`
+	FolderCount  int    `json:"folderCount"`
+	SyncedCount  int    `json:"syncedCount"`
+	HasMoreOlder bool   `json:"hasMoreOlder"`
+	Message      string `json:"message"`
 }
 
 // SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。
@@ -302,6 +304,37 @@ type EASConnectInput struct {
 	Email          string `json:"email"`
 	Username       string `json:"username"`
 	Password       string `json:"password"`
+	SyncWindowDays int    `json:"syncWindowDays"`
+	MaxBodyCacheMB int    `json:"maxBodyCacheMB"`
+}
+
+// IMAPConnectInput 用于接入通用 IMAP 收信 + SMTP 发信邮箱（密码或应用专用密码 / 授权码）。
+// 服务器地址可写 host、host:port 或带协议头（imaps:// imap:// smtps:// smtp://）；
+// 不带协议头时按端口推断：993/465 走隐式 TLS，143/587 走 STARTTLS，一律拒绝明文认证。
+type IMAPConnectInput struct {
+	Label          string `json:"label"`
+	DisplayName    string `json:"displayName,omitempty"`
+	Email          string `json:"email"`
+	Username       string `json:"username"`
+	Password       string `json:"password"`
+	IMAPServer     string `json:"imapServer"` // 如 imap.example.com:993
+	SMTPServer     string `json:"smtpServer"` // 如 smtp.example.com:465
+	SyncWindowDays int    `json:"syncWindowDays"`
+	MaxBodyCacheMB int    `json:"maxBodyCacheMB"`
+}
+
+// IMAPOAuthLoginInput 用浏览器 OAuth 接入 Gmail 或 Outlook 的 IMAP / SMTP（XOAUTH2）。
+// 需要用户自己的公开客户端 Client ID，本应用不内置第三方密钥。
+type IMAPOAuthLoginInput struct {
+	Label          string `json:"label"`
+	DisplayName    string `json:"displayName,omitempty"`
+	Email          string `json:"email,omitempty"`
+	Provider       string `json:"provider"` // gmail | microsoft
+	ClientID       string `json:"clientId"`
+	ClientSecret   string `json:"clientSecret,omitempty"` // 仅 Gmail 桌面应用需要，只进钥匙串
+	TenantID       string `json:"tenantId,omitempty"`
+	IMAPServer     string `json:"imapServer,omitempty"`
+	SMTPServer     string `json:"smtpServer,omitempty"`
 	SyncWindowDays int    `json:"syncWindowDays"`
 	MaxBodyCacheMB int    `json:"maxBodyCacheMB"`
 }

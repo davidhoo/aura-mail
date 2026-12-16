@@ -26,7 +26,8 @@ export const OofPanel: React.FC<{ acc: Account; onToast: (msg: string) => void }
   const [error, setError] = useState<string | null>(null);
   const [cfg, setCfg] = useState<OofSettings | null>(null);
 
-  if (acc.provider === 'exchange-graph') return null;
+  // Graph 与 IMAP 账号没有可用的外出自动回复接口
+  if (acc.provider === 'exchange-graph' || acc.provider === 'imap') return null;
 
   const load = async () => {
     setLoading(true);

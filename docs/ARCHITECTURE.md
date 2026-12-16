@@ -18,11 +18,12 @@ Aura Mail 采用 **MyGo（纯 Go 零 CGO 原生桌面框架 + macOS WKWebView）
 │                      纯 Go 本地核心引擎 (Zero CGO)                      │
 │                                                                        │
 │  ┌──────────────────────┐  ┌──────────────────────┐  ┌──────────────┐  │
-│  │  Exchange 多协议引擎  │  │  AI 双层推理与隔离层  │  │ macOS 原生集成 │  │
+│  │  多协议邮件引擎       │  │  AI 双层推理与隔离层  │  │ macOS 原生集成 │  │
 │  │  • Microsoft Graph   │  │  • System 1 决策分流 │  │ • 原生通知    │  │
 │  │  • Exchange EWS      │  │  • System 2 摘要拟稿 │  │ • Dock 角标   │  │
 │  │  • ActiveSync (EAS)  │  │  • 纯内网直拨护栏     │  │ • 原生打印/PDF │  │
 │  │  • 双通道容灾 & Ping  │  │  • Draft-Only 红线   │  │ • 菜单栏快捷键 │  │
+│  │  • IMAP / SMTP       │  │                      │  │              │  │
 │  └──────────┬───────────┘  └──────────┬───────────┘  └──────────────┘  │
 │             └──────────────┬──────────┘                                │
 │                            ▼                                           │
@@ -44,10 +45,24 @@ Aura Mail 采用 **MyGo（纯 Go 零 CGO 原生桌面框架 + macOS WKWebView）
 | **Microsoft Graph** | `exchange_graph.go` | OAuth 2.0 (PKCE/Refresh) / Bearer Token | 同步、搜索、收发、草稿、附件、星标/已读/分类、会议回应、头像 |
 | **Exchange EWS** | `exchange_ews.go` | NTLM / Basic / Bearer | 内网直连同步、收发、草稿、附件、GAL 通讯录、会议、OOF |
 | **Exchange ActiveSync** | `exchange_eas.go` + `wbxml.go` | Basic + 设备策略协商 | 免 VPN 同步、EAS Ping 实时推送、收发、附件、GAL、会议、OOF |
+| **IMAP + SMTP** | `imap_client.go` + `imap_oauth.go` + `smtp_client.go` + `mail_imap.go` | 密码 / 授权码，或 Gmail / Outlook 的 XOAUTH2；仅 TLS 或 STARTTLS | 同步、IDLE 推送、搜索、收发、草稿、附件、星标/已读/分类回写、移动、移入已删除、文件夹新建/改名/删除、会议回执 |
 
 ### 2. 单账号双通道调度（`mail_dual_transport.go`）
 - **读操作（`runEWSDual`）**：优先尝试内网 EWS（短探测超时），仅当明确判断为网络不可达时熔断并自动切至外网 EAS，后续按冷却周期探测切回内网。
 - **写操作（`runEWSDualWrite`）**：使用调用方完整上下文超时，绝不使用短探测超时；仅在明确连接被拒/不可达时切换 EAS，若出现超时等结果未知错误则直接报错返回，**杜绝服务端已受理后重复投递**。
+
+### 3. IMAP / SMTP 适配要点（`mail_imap.go`）
+- **连接安全**：收信仅接受 `imaps://`（993 隐式 TLS）或 `imap://`（143，强制 STARTTLS）；发信仅接受 `smtps://`（465）或 `smtp://`（587 等，强制 STARTTLS）。服务器不提供加密时直接拒绝，绝不明文传输口令。
+- **会话模型**：IMAP 是有状态长连接，每个账号一条会话串行复用；空闲后先 NOOP 探活，上下文取消时直接关闭连接以打断阻塞中的命令。
+- **远端标识**：邮件 `remote_id` 为 `imap:<UIDVALIDITY>:<UID>:<邮件夹>`。UIDVALIDITY 变化时按 Message-ID 把本地行改绑到新 UID（保留本地行 ID、正文缓存、稍后处理与 AI 决策），找不到的才回收。
+- **增量与对账**：按 UID「最新在前」逐页加载，不受同步时间窗约束；已入库邮件只取标志位，新邮件才取信封、结构与预览。首屏同时核对已加载范围内的标志位，服务器上已消失的邮件从本地回收；未读数直接采用服务器统计。
+- **写操作边界**：删除邮件只做「移入已删除」，不提供不可逆的彻底清除。删除自定义文件夹时，先把其中邮件（含已本地归档的）移入「已删除」，再删除空邮件夹；有下级邮件夹时从最深层开始。服务器不支持 MOVE 时退化为 COPY + 标记删除，绝不对整个邮件夹执行 EXPUNGE。
+- **文件夹改名**：使用 IMAP RENAME，并改写本地邮件夹与邮件远端 ID 中的邮箱名。若服务器没有连带改名下级邮件夹，客户端再逐个改名。
+- **发信防重**：SMTP 在提交正文后断连属于「结果未知」，原样上报、绝不自动重发；外发报文不含 Bcc 头，「已发送」副本保留密送名单，且仅当服务器未自动留存时才补存。
+- **实时推送**：服务器支持 IDLE 时，用一条独立连接监听收件箱；不支持时退回定时轮询。
+- **网页授权**：Gmail 与 Outlook 可通过用户自己的公开客户端 ID 做 OAuth PKCE，再用 XOAUTH2 登录 IMAP / SMTP。令牌只进钥匙串，临近过期自动续期。
+- **分类与会议**：自定义 IMAP 关键字作为分类回写；带 `text/calendar` 的邀请可以解析，并由用户点击后用 SMTP 发送 iTIP `REPLY`。
+- **协议上做不到**：IMAP 没有外出自动回复，也没有全局通讯录。这两项仍只对 Exchange 提供。同步天数对 IMAP 不生效，列表按「最新在前」逐页加载，避免按日期过滤造成永久漏信。
 
 ---
 
@@ -78,5 +93,5 @@ Aura Mail 采用 **MyGo（纯 Go 零 CGO 原生桌面框架 + macOS WKWebView）
 
 ## 五、后续演进规划
 
-- **更多邮箱协议**：扩展 IMAP / SMTP (SSL/TLS)、Gmail API (OAuth 2.0) 与 JMAP (RFC 8620) 适配器。
+- **更多邮箱协议**：扩展 Gmail API (OAuth 2.0) 与 JMAP (RFC 8620) 适配器。IMAP 已覆盖 IDLE、XOAUTH2、分类关键字与会议回执。
 - **Local MCP Server**：在客户端内托管仅绑定 `127.0.0.1` 的受控 MCP Server（Bearer Token + Origin 校验 + PII 脱敏 + HR 敏感拦截 + 审计日志 + 永久 Draft-Only），面向本机编码/办公 Agent 提供结构化邮件上下文。

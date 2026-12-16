@@ -10,7 +10,7 @@
 
 > **📖 完整图文新手指南与配置教程（零基础上手）**：[https://liuweifeng.github.io/aura-mail/](https://liuweifeng.github.io/aura-mail/)
 
-**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）与完全可选的本机/内网 AI 邮件助手。
+**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）、通用 IMAP / SMTP 邮箱与完全可选的本机/内网 AI 邮件助手。
 
 ![Aura Mail 今日聚焦与 AI 阅读器主界面](./docs/screenshots/01-today-briefing.png)
 
@@ -30,10 +30,11 @@
 
 ## 核心特性
 
-### 1. 多协议 Exchange 邮件引擎（纯 Go 零 CGO）
+### 1. 多协议邮件引擎（纯 Go 零 CGO）
 - **Microsoft Graph（M365 / Outlook）**：支持 OAuth 2.0（自动刷新 Token）与 Access Token 快速接入。
 - **自建 Exchange EWS**：支持 NTLM / Basic / Bearer 鉴权，内网直连同步。
 - **免 VPN Exchange ActiveSync（EAS）**：纯 Go 实现 WBXML 编解码、设备策略协商与 **EAS Ping 秒级实时推送**。
+- **通用 IMAP / SMTP 邮箱**：密码、授权码或网页授权（Gmail / Outlook 的 XOAUTH2）接入，仅建立 TLS / STARTTLS 加密连接；支持 IDLE 实时推送、同步、搜索、收发、草稿、附件、已读/星标/分类回写、文件夹改名与会议邀请回执。
 - **单账号双通道无缝容灾**：内网优先走高速 EWS，离开内网或未连 VPN 自动无感切至 EAS，共享同一套本地 SQLite 索引、附件缓存与系统钥匙串凭据；所有写操作严格防止超时重复发信。
 - **完整办公协同能力**：服务器草稿箱双向同步与续写（保留密送与附件）、会议邀请卡片一键回应（接受/暂定/谢绝）、外出自动回复（OOF）、富文本 HTML 签名与内联插图、原生 A4 PDF 打印导出。
 
@@ -75,7 +76,7 @@
 
 > 完整图文手把手指南请直接访问 **[Aura Mail 新手官网](https://liuweifeng.github.io/aura-mail/)**。
 
-1. 启动后按 `⌘,` 打开设置中心，在 **「邮箱账号」** 选择邮箱类型，填写 2–3 项必填信息即可连接（可选参数已默认折叠）。
+1. 启动后按 `⌘,` 打开设置中心，在 **「邮箱账号」** 选择邮箱类型（公司 Exchange、Outlook / Microsoft 365 或通用 IMAP / SMTP 邮箱），填写必填信息即可连接（可选参数已默认折叠）。
 2. 如需开启双通道容灾，可在已添加的 EWS 账号卡片中点击 **「开启免 VPN 备用通道」** 绑定 ActiveSync 地址。
 3. **AI 助手默认关闭**，不配置也能正常收发全部邮件；如需开启，前往 **「设置 → AI 助手」** 选择本机 Ollama / LM Studio / DeepSeek 等一键预设并点击「测试连接」即可。
 
@@ -135,6 +136,11 @@ aura-mail/
 ├── exchange_ews.go            # Exchange EWS 客户端（NTLM / Basic / Bearer）
 ├── exchange_eas.go            # Exchange ActiveSync 客户端（纯 Go WBXML + Ping）
 ├── wbxml.go                   # 纯 Go WBXML 编解码器
+├── imap_client.go             # IMAP 客户端（会话复用 / 同步 / 正文与附件 / 标志 / 移动 / 搜索 / IDLE）
+├── imap_oauth.go              # Gmail / Outlook 的 IMAP XOAUTH2 网页授权
+├── imap_message.go            # IMAP 远端标识、MIME 结构解析与字符集解码
+├── smtp_client.go             # SMTP 发信客户端（隐式 TLS / 强制 STARTTLS）
+├── mail_imap.go               # IMAP 账号接入、增量对账、发信与草稿回写
 ├── credentials.go             # macOS Keychain 分片加密凭据存储
 ├── ai_engine.go               # 双层 AI 客户端、纯内网网络层隔离护栏与配置管理
 ├── ai_decision.go             # System 1 毫秒级分类分流与真值表决策逻辑

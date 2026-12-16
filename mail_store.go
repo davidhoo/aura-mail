@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	provider TEXT NOT NULL,
 	endpoint TEXT NOT NULL,
 	eas_fallback_endpoint TEXT NOT NULL DEFAULT '',
+	smtp_endpoint TEXT NOT NULL DEFAULT '',
 	tenant_id TEXT NOT NULL DEFAULT '',
 	client_id TEXT NOT NULL DEFAULT '',
 	auth_mode TEXT NOT NULL,
@@ -147,6 +148,8 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_account_folder_time
 	ON messages(account_id, folder_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_id
+	ON messages(folder_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received_at
 	ON messages(received_at DESC);
 
@@ -263,6 +266,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN eas_fallback_endpoint TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN smtp_endpoint TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE folders ADD COLUMN eas_remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN eas_remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN conversation_guid TEXT NOT NULL DEFAULT ''`)
@@ -311,10 +315,10 @@ func (s *MailStore) UpsertAccount(acc Account) error {
 	}
 	_, err := s.db.Exec(`
 INSERT INTO accounts (
-	id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, tenant_id, client_id,
+	id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
 	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	label = excluded.label,
 	email = excluded.email,
@@ -323,6 +327,7 @@ ON CONFLICT(id) DO UPDATE SET
 	provider = excluded.provider,
 	endpoint = excluded.endpoint,
 	eas_fallback_endpoint = excluded.eas_fallback_endpoint,
+	smtp_endpoint = excluded.smtp_endpoint,
 	tenant_id = excluded.tenant_id,
 	client_id = excluded.client_id,
 	auth_mode = excluded.auth_mode,
@@ -337,7 +342,7 @@ ON CONFLICT(id) DO UPDATE SET
 	last_sync_error = excluded.last_sync_error
 `,
 		acc.ID, acc.Label, acc.Email, acc.DisplayName, acc.Signature, string(acc.Provider),
-		acc.Endpoint, acc.EASFallbackEndpoint, acc.TenantID, acc.ClientID, acc.AuthMode, acc.Username,
+		acc.Endpoint, acc.EASFallbackEndpoint, acc.SMTPEndpoint, acc.TenantID, acc.ClientID, acc.AuthMode, acc.Username,
 		acc.ColorDot, acc.SyncWindowDays, acc.MaxBodyCacheMB,
 		boolToInt(acc.ReadOnlyMode), boolToInt(acc.Paused), acc.SyncStatus, acc.LastSyncAt,
 		acc.LastSyncError, acc.CreatedAt,
@@ -349,7 +354,7 @@ func (s *MailStore) ListAccounts() ([]Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`
-SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, tenant_id, client_id,
+SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
 	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
 FROM accounts ORDER BY created_at ASC`)
@@ -373,7 +378,7 @@ func (s *MailStore) GetAccount(id string) (Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row := s.db.QueryRow(`
-SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, tenant_id, client_id,
+SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
 	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
 FROM accounts WHERE id = ?`, id)
@@ -2767,7 +2772,7 @@ func scanAccount(r rowScanner) (Account, error) {
 	var readOnly, paused int
 	if err := r.Scan(
 		&acc.ID, &acc.Label, &acc.Email, &acc.DisplayName, &acc.Signature, &provider,
-		&acc.Endpoint, &acc.EASFallbackEndpoint, &acc.TenantID, &acc.ClientID, &acc.AuthMode, &acc.Username,
+		&acc.Endpoint, &acc.EASFallbackEndpoint, &acc.SMTPEndpoint, &acc.TenantID, &acc.ClientID, &acc.AuthMode, &acc.Username,
 		&acc.ColorDot, &acc.SyncWindowDays, &acc.MaxBodyCacheMB,
 		&readOnly, &paused, &acc.SyncStatus, &acc.LastSyncAt, &acc.LastSyncError, &acc.CreatedAt,
 	); err != nil {
@@ -3093,7 +3098,7 @@ func sanitizePathSegment(s string) string {
 
 func sanitizeFileName(name string) string {
 	base := filepath.Base(strings.TrimSpace(name))
-	if base == "" || base == "." || base == "/" {
+	if base == "" || base == "." || base == ".." || base == "/" {
 		return "attachment.bin"
 	}
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_")

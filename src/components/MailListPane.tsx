@@ -637,7 +637,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               <Mail className="h-5 w-5" />
             </div>
             <h2 className="text-[14px] font-semibold text-zinc-900">
-              接入你的 Exchange / Outlook 邮箱
+              接入你的邮箱
             </h2>
             <p className="mt-1.5 text-[12px] leading-relaxed text-zinc-500">
               采用滑动窗口 + 按需拉取正文/附件机制，大邮箱也不占本地硬盘。
@@ -651,7 +651,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             </button>
             <div className="mt-3 inline-flex items-center gap-1 text-[11px] text-emerald-700">
               <ShieldCheck className="h-3.5 w-3.5" />
-              <span>同时支持私人 Outlook (Graph) 与公司自建 Exchange (EWS)</span>
+              <span>支持 Outlook (Graph)、自建 Exchange (EWS / ActiveSync) 与通用 IMAP 邮箱</span>
             </div>
           </div>
         ) : activeView === 'drafts' && !isSearchMode ? (

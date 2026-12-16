@@ -24,6 +24,7 @@ type AccountSecret struct {
 	RefreshToken    string `json:"refreshToken,omitempty"`
 	ExpiresAt       int64  `json:"expiresAt,omitempty"`
 	ClientID        string `json:"clientId,omitempty"`
+	ClientSecret    string `json:"clientSecret,omitempty"` // Gmail 桌面应用的客户端密钥，仅钥匙串
 	TenantID        string `json:"tenantId,omitempty"`
 	Username        string `json:"username,omitempty"`
 	Password        string `json:"password,omitempty"`
