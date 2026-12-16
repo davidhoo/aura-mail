@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Briefcase,
@@ -77,6 +77,7 @@ import {
   CLOSE_FLOATING_EVENT,
   Portal,
   closeAllFloatingLayers,
+  getUiZoom,
   useAnchoredLayerStyle,
   Z_LAYER,
 } from './FloatingLayer';
@@ -316,14 +317,14 @@ function createIframeScriptNonce(): string {
   return `n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 }
 
-/** 构造在沙箱 iframe 内安全渲染的 HTML 文档：清理邮件自身脚本、默认阻止远程追踪图片，仅允许本函数注入的 nonce 右键桥接脚本执行。 */
+/** 沙箱仅放行带随机 nonce 的正文桥接脚本，默认阻止远程追踪图片。 */
 function buildSafeIframeDoc(
   rawHtml: string,
   allowRemoteImages: boolean,
-  typography: TypographySettings
+  typography: TypographySettings,
+  hasFindHit: boolean
 ): string {
-  // 仅允许本函数注入的随机 nonce 右键桥接脚本执行；邮件 HTML 已经清理掉 script 标签与 on* 事件属性，
-  // 且 iframe 沙箱不授予 same-origin，正文脚本无法访问父页面 DOM 或应用 IPC。
+  // iframe 沙箱不授予 same-origin，正文脚本无法访问父页面 DOM 或应用 IPC。
   const scriptNonce = createIframeScriptNonce();
   const baseCsp = allowRemoteImages
     ? "default-src 'none'; img-src https: http: data: cid:; style-src 'unsafe-inline'; font-src data: https:;"
@@ -352,7 +353,7 @@ function buildSafeIframeDoc(
   h3 { font-size: ${Math.round(readerSize * 1.14)}px !important; line-height: 1.45 !important; }`
     : '';
 
-  return `<!doctype html>
+  return String.raw`<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
@@ -360,6 +361,9 @@ function buildSafeIframeDoc(
 <base target="_blank" />
 <style>
   html, body {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
     margin: 0;
     padding: ${padTop}px ${padX}px ${padBottom}px;
     font-family: ${readerFont};
@@ -369,6 +373,8 @@ function buildSafeIframeDoc(
     background: #ffffff;
     word-break: break-word;
   }
+  html { overflow-y: hidden !important; }
+  body { display: flow-root; overflow: visible !important; }
   /* 仅在 2x 及以上高分屏启用灰度字体平滑；1x 屏保留系统默认抗锯齿与笔画加重 */
   @media (min-resolution: 2dppx) {
     html, body {
@@ -391,7 +397,6 @@ function buildSafeIframeDoc(
     color: #18181b;
     padding: 0 2px;
     border-radius: 3px;
-    scroll-margin-top: 96px;
   }
   mark.aura-find-active {
     background: #f59e0b;
@@ -399,8 +404,6 @@ function buildSafeIframeDoc(
     box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
   }
 </style>
-</head>
-<body>${sanitized}
 <script nonce="${scriptNonce}">
 (function () {
   function post(type, payload) {
@@ -410,6 +413,44 @@ function buildSafeIframeDoc(
       window.parent.postMessage(msg, '*');
     } catch (_) {}
   }
+  document.addEventListener('DOMContentLoaded', function () {
+    // 以打开邮件时的窗口高度换算 vh，避免 100vh 加上内边距后反复撑高 iframe。
+    document.querySelectorAll('style, [style*="vh" i]').forEach(function (node) {
+      var inline = node.localName !== 'style';
+      var css = inline ? node.getAttribute('style') : node.textContent;
+      var fixed = css.replace(/(^|[\s:,(+-])(\d+(?:\.\d+)?|\.\d+)[dls]?vh\b/gi, function (_, prefix, value) {
+        return prefix + (Number(value) * ${window.innerHeight} / 100) + 'px';
+      });
+      if (fixed === css) return;
+      if (inline) node.setAttribute('style', fixed);
+      else node.textContent = fixed;
+    });
+    var root = document.documentElement;
+    var body = document.body;
+    var lastHeight = 0;
+    var hit = ${hasFindHit} && document.querySelector('mark.aura-find-active');
+    function reportLayout() {
+      // 根节点的 scrollHeight 不会小于视口。用自然高度支持回缩，同时计入溢出定高容器的正文。
+      var contentBottom = body.getBoundingClientRect().top + body.scrollHeight;
+      var height = Math.ceil(Math.max(root.getBoundingClientRect().height, contentBottom));
+      if (height === lastHeight) return;
+      lastHeight = height;
+      post('aura-mail-body-layout', {
+        height: height,
+        findY: hit ? hit.getBoundingClientRect().top : undefined
+      });
+      hit = null;
+    }
+    reportLayout();
+    new ResizeObserver(reportLayout).observe(root);
+    window.addEventListener('load', reportLayout, true);
+  });
+  window.addEventListener('keydown', function (e) {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      post('aura-mail-body-find');
+    }
+  });
   window.addEventListener('pointerdown', function () {
     post('aura-mail-body-pointerdown');
   }, true);
@@ -430,6 +471,8 @@ function buildSafeIframeDoc(
   });
 })();
 </script>
+</head>
+<body>${sanitized}
 </body>
 </html>`;
 }
@@ -499,6 +542,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const [findIndex, setFindIndex] = useState(0);
   const findComposingRef = useRef(false);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const readerRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
   const plainBodyRef = useRef<HTMLDivElement>(null);
   const richIframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -536,14 +581,44 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     };
   }, [openAddressKey, categoryMenuOpen]);
 
-  // 接收富文本正文 iframe 内转发的交互事件（iframe 沙箱内事件不会冒泡到父文档）：
-  // pointerdown 先统一关闭父窗口所有浮层；contextmenu 再弹出阅读区菜单，避免父窗口旧菜单与正文右键菜单叠加。
-  useEffect(() => {
+  const openFindBar = useCallback(() => {
+    if (!detail) return;
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [detail]);
+
+  // 已经读到正文时，屏幕上方异步生成的摘要不应推走正在阅读的段落。
+  useLayoutEffect(() => {
+    const reader = readerRef.current;
+    const header = headerRef.current;
+    if (!reader || !header) return;
+    let previousHeight = header.offsetHeight;
+    const observer = new ResizeObserver(() => {
+      const height = header.offsetHeight;
+      // 折叠时浏览器会自动把越界的滚动位置限制在末尾，避免重复扣减。
+      const atBottom = reader.scrollTop + reader.clientHeight >= reader.scrollHeight - 1;
+      if (reader.scrollTop >= previousHeight && !(height < previousHeight && atBottom)) {
+        reader.scrollTop += height - previousHeight;
+      }
+      previousHeight = height;
+    });
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, [selectedSummary?.id]);
+
+  // 沙箱内的布局和交互事件通过桥接脚本转发，只接收当前正文窗口的消息。
+  useLayoutEffect(() => {
     const onMessage = (e: MessageEvent) => {
-      if (e.source !== richIframeRef.current?.contentWindow) return;
+      const frame = richIframeRef.current;
+      if (!frame || e.source !== frame.contentWindow) return;
       const data = e.data as
         | {
             type?: string;
+            height?: number;
+            findY?: number;
             x?: number;
             y?: number;
             innerWidth?: number;
@@ -553,6 +628,23 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         | null
         | undefined;
       if (!data) return;
+      if (data.type === 'aura-mail-body-layout') {
+        const reader = readerRef.current;
+        const { height, findY } = data;
+        if (!reader || typeof height !== 'number' || !Number.isFinite(height) || height <= 0) return;
+        // 反向 zoom 后 iframe 内外都是视口像素，只有外层滚动量需要换回界面坐标。
+        frame.style.height = `${height}px`;
+        if (typeof findY === 'number' && Number.isFinite(findY)) {
+          const viewport = reader.getBoundingClientRect();
+          const hitY = frame.getBoundingClientRect().top + findY;
+          reader.scrollTop += (hitY - viewport.top - viewport.height / 2) / getUiZoom();
+        }
+        return;
+      }
+      if (data.type === 'aura-mail-body-find') {
+        if (!disableShortcuts) openFindBar();
+        return;
+      }
       if (data.type === 'aura-mail-body-pointerdown') {
         closeAllFloatingLayers();
         setOpenAddressKey(null);
@@ -562,8 +654,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         return;
       }
       if (data.type !== 'aura-mail-body-contextmenu') return;
-      const rect = richIframeRef.current?.getBoundingClientRect();
-      if (!rect) return;
+      const rect = frame.getBoundingClientRect();
       // iframe 反向 zoom 之后，内部 CSS 像素和视口像素不再等于界面缩放系数。
       // 用 iframe 自己的视口对 getBoundingClientRect 的比例折算，再交给 ContextMenu 除掉 #root zoom。
       const localX = typeof data.x === 'number' && Number.isFinite(data.x) ? data.x : 0;
@@ -584,7 +675,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [disableShortcuts, openFindBar]);
 
   // 统一关闭浮层事件（iframe 内点击/右键等）：关闭阅读区内所有 popover / 菜单
   useEffect(() => {
@@ -621,15 +712,6 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   useEffect(() => {
     setFindIndex(0);
   }, [findQuery, viewMode]);
-
-  const openFindBar = useCallback(() => {
-    if (!detail) return;
-    setFindOpen(true);
-    requestAnimationFrame(() => {
-      findInputRef.current?.focus();
-      findInputRef.current?.select();
-    });
-  }, [detail]);
 
   const handlePrint = useCallback(() => {
     if (!detail) return;
@@ -734,23 +816,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
 
   const iframeSrcDoc = useMemo(() => {
     if (!isRichView || !richFindResult.html) return '';
-    return buildSafeIframeDoc(richFindResult.html, allowRemoteImages, typography);
-  }, [isRichView, richFindResult.html, allowRemoteImages, typography, typography.uiScale]);
-
-  // 富文本正文命中搜索词时，使用沙箱 Blob URL + 锚点实现自动滚动定位（仅允许 nonce 桥接脚本，邮件自身脚本仍被清理与 CSP 拦截）
-  const [findIframeBlobUrl, setFindIframeBlobUrl] = useState<string>('');
-  useEffect(() => {
-    if (!isRichView || !activeFindQuery || richFindResult.count === 0 || !iframeSrcDoc) {
-      setFindIframeBlobUrl('');
-      return;
-    }
-    const blob = new Blob([iframeSrcDoc], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    setFindIframeBlobUrl(`${url}#aura-find-${normalizedFindIndex}`);
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [isRichView, activeFindQuery, richFindResult.count, iframeSrcDoc, normalizedFindIndex]);
+    return buildSafeIframeDoc(richFindResult.html, allowRemoteImages, typography, richFindResult.count > 0);
+  }, [isRichView, richFindResult, allowRemoteImages, typography]);
 
   // 纯文本模式自动平滑滚动到当前高亮命中项
   useEffect(() => {
@@ -879,11 +946,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     },
   ];
 
-  return (
-    <div
-      className="flex h-full min-w-0 flex-col bg-white/80"
-      onContextMenu={handleDetailContextMenu}
-    >
+  const toolbar = (
+    <>
       {/* 顶部原生拖拽标题栏 + 阅读操作工具条 */}
       <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between border-b border-black/[0.05] px-4">
         <div className="app-no-drag flex items-center gap-1">
@@ -1171,9 +1235,13 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           )}
         </div>
       </div>
+    </>
+  );
 
+  const messageInfo = (
+    <>
       {/* 邮件头部信息 */}
-      <header className="shrink-0 border-b border-black/[0.05] px-6 py-4">
+      <header ref={headerRef} className="shrink-0 border-b border-black/[0.05] px-6 py-4">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -1732,9 +1800,18 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           </div>
         </div>
       )}
+    </>
+  );
 
-      {/* L2 正文渲染区（相对定位以便悬浮正文内查找条，零布局抖动） */}
-      <div className="relative min-h-0 flex-1 overflow-hidden bg-white">
+  return (
+    <div
+      className="flex h-full min-w-0 flex-col bg-white/80"
+      onContextMenu={handleDetailContextMenu}
+    >
+      {toolbar}
+
+      {/* 查找条悬浮在滚动区上方，定位到正文深处时仍可操作。 */}
+      <div className="relative h-0 shrink-0">
         {findOpen && detail && (
           <div
             style={{ zIndex: Z_LAYER.inlineHint }}
@@ -1810,9 +1887,16 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
             </button>
           </div>
         )}
+      </div>
 
+      <div
+        key={selectedSummary.id}
+        ref={readerRef}
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-white [overflow-anchor:none]"
+      >
+        {messageInfo}
         {loading ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-400">
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 text-zinc-400">
             <Loader2 className="h-5 w-5 animate-spin text-blue-500" />
             <span className="text-[12.5px]">正在向服务器按需拉取邮件正文…</span>
           </div>
@@ -1830,33 +1914,22 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           </div>
         ) : detail ? (
           isRichView ? (
-            findIframeBlobUrl ? (
-              <iframe
-                key={findIframeBlobUrl}
-                ref={richIframeRef}
-                title={detail.subject}
-                sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-                src={findIframeBlobUrl}
-                className="mail-body-iframe"
-              />
-            ) : (
-              <iframe
-                ref={richIframeRef}
-                title={detail.subject}
-                sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-                srcDoc={iframeSrcDoc}
-                className="mail-body-iframe"
-              />
-            )
+            <iframe
+              ref={richIframeRef}
+              title={detail.subject}
+              sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+              srcDoc={iframeSrcDoc}
+              className="mail-body-iframe"
+            />
           ) : (
-            <div ref={plainBodyRef} className="h-full overflow-y-auto px-6 py-5">
+            <div ref={plainBodyRef} className="px-6 py-5">
               <pre
                 style={{
                   fontFamily: 'var(--aura-reader-font)',
                   fontSize: 'var(--aura-reader-size)',
                   lineHeight: 'var(--aura-reader-lh)',
                 }}
-                className="whitespace-pre-wrap text-zinc-800"
+                className="whitespace-pre-wrap wrap-anywhere text-zinc-800"
               >
                 {activeFindQuery && plainParts.count > 0
                   ? (() => {
