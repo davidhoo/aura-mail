@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -639,5 +640,340 @@ func TestIntranetGuardClientReuseAndLocalhostFallback(t *testing.T) {
 	c2 := svc.getAIHTTPClient(true)
 	if c1 != c2 {
 		t.Fatalf("纯内网隔离客户端应在 MailService 上缓存复用，不应每次新建 Transport")
+	}
+}
+
+// TestGroupBroadcastNotificationNotAction 复现 Issue #15：
+// 收件人只有邮件组别名、Cc 为空、正文为面向各团队/各位的群发通知（即使带截止时间），
+// 不应被识别为真人直发待答复，而应归入 cc/仅知悉、low，不进入「待你行动」。
+func TestGroupBroadcastNotificationNotAction(t *testing.T) {
+	noul := func(v float64) *float64 { return &v }
+	msg := MessageSummary{
+		ID:          "m-group-broadcast",
+		Subject:     "新版本发布前请各团队配合检查",
+		SenderName:  "同事",
+		SenderEmail: "sender@example.com",
+		To: []EmailAddress{
+			{Name: "team-release", Email: "team-release@example.com"},
+			{Name: "OpsProject", Email: "ops-project@example.com"},
+		},
+		BodyPreview: "Hi all，本周将发布新版本，请各团队在周五 18:00 前配合完成发布前检查清单，感谢各位支持！",
+	}
+
+	role := detectRecipientRole("me@example.com", "我", msg)
+	if role != "group_broadcast" {
+		t.Fatalf("期望识别为 group_broadcast，实际：%s", role)
+	}
+
+	// 模拟旧模型给出的偏高信号：needs_email_reply / reply_needed / is_urgent 都很高，但正文未点名我
+	meta := evaluateDecisionTruthTable(msg, role, map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.85)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.10)},
+		"cc_mentions_me":               {Type: "noul", Noul: noul(0.05)},
+		"explicitly_asks_me":           {Type: "noul", Noul: noul(0.05)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.99)},
+		"is_sensitive_hr":              {Type: "noul", Noul: noul(0.05)},
+		"intent_kind":                  {Type: "choice", Choice: "reply_needed", Confidence: 0.85},
+	}, "decision-model")
+	if meta.Category != "cc" || meta.IntentLabel != "仅知悉" || meta.Priority != "low" {
+		t.Fatalf("邮件组群发通知应归为 cc/仅知悉/low，实际：%+v", meta)
+	}
+	if !strings.Contains(meta.Reason, "群发") && !strings.Contains(meta.Reason, "邮件组") {
+		t.Fatalf("期望 reason 说明群发/邮件组未点名，实际：%s", meta.Reason)
+	}
+
+	// 老版本分类模型未返回 explicitly_asks_me 时（默认 0.5）也必须保持保护，不能误升为待你行动
+	legacy := evaluateDecisionTruthTable(msg, role, map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.85)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.10)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.99)},
+		"intent_kind":                  {Type: "choice", Choice: "reply_needed", Confidence: 0.85},
+	}, "decision-model")
+	if legacy.Category != "cc" || legacy.Priority != "low" {
+		t.Fatalf("缺少 explicitly_asks_me 时应保守归为知悉/low，实际：%+v", legacy)
+	}
+}
+
+// TestRecipientRoleDetectionAndProtectedScenarios 覆盖角色识别与真值表保护边界：
+// 个人直发/Cc 点名/正文点名邮件组仍进待你行动；会议邀请与系统待办既有规则不回归。
+func TestRecipientRoleDetectionAndProtectedScenarios(t *testing.T) {
+	noul := func(v float64) *float64 { return &v }
+	me := "me@example.com"
+	cases := []struct {
+		name string
+		to   []EmailAddress
+		cc   []EmailAddress
+		want string
+	}{
+		{name: "直发给我", to: []EmailAddress{{Name: "我", Email: me}}, want: "direct_to"},
+		{name: "抄送给我", to: []EmailAddress{{Name: "老板", Email: "boss@example.com"}}, cc: []EmailAddress{{Name: "我", Email: me}}, want: "cc_only"},
+		{name: "邮件组群发", to: []EmailAddress{{Name: "team-release", Email: "team-release@example.com"}, {Name: "OpsProject", Email: "ops-project@example.com"}}, want: "group_broadcast"},
+		{name: "收件人不是我", to: []EmailAddress{{Name: "老板", Email: "boss@example.com"}}, want: "not_addressed"},
+		{name: "To 与 Cc 都非我（保留旧保守 Cc 兜底）", to: []EmailAddress{{Name: "老板", Email: "boss@example.com"}}, cc: []EmailAddress{{Name: "同事", Email: "other@example.com"}}, want: "cc_only"},
+		{name: "To/Cc 为空保留保守直发兜底", want: "direct_to"},
+		{name: "个人地址含 all 子串不误判为邮件组", to: []EmailAddress{{Name: "Allison", Email: "allison@example.com"}}, want: "not_addressed"},
+		{name: "个人地址含 dev 子串不误判为邮件组", to: []EmailAddress{{Name: "Devon", Email: "devon@example.com"}}, want: "not_addressed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := MessageSummary{ID: "m-role", Subject: "测试", SenderEmail: "sender@example.com", To: tc.to, Cc: tc.cc}
+			if got := detectRecipientRole(me, "我", msg); got != tc.want {
+				t.Fatalf("期望 %s，实际 %s", tc.want, got)
+			}
+		})
+	}
+
+	// 正文明确点名我：邮件组通知仍进入待你行动
+	named := MessageSummary{
+		ID:          "m-group-named",
+		Subject:     "版本发布检查清单",
+		SenderName:  "同事",
+		SenderEmail: "sender@example.com",
+		To:          []EmailAddress{{Name: "team-release", Email: "team-release@example.com"}},
+	}
+	namedMeta := evaluateDecisionTruthTable(named, "group_broadcast", map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.86)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.05)},
+		"explicitly_asks_me":           {Type: "noul", Noul: noul(0.92)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.30)},
+		"intent_kind":                  {Type: "choice", Choice: "reply_needed", Confidence: 0.88},
+	}, "decision-model")
+	if namedMeta.Category != "action" || namedMeta.IntentLabel != "待答复" || namedMeta.Priority != "medium" {
+		t.Fatalf("正文明确点名我的邮件组通知仍应进入待你行动，实际：%+v", namedMeta)
+	}
+
+	// 收件人不是我，但正文明确点名我（如 Bcc 个人请求）也仍可进入待你行动
+	notAddressedNamed := evaluateDecisionTruthTable(named, "not_addressed", map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.90)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.05)},
+		"explicitly_asks_me":           {Type: "noul", Noul: noul(0.95)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.20)},
+		"intent_kind":                  {Type: "choice", Choice: "reply_needed", Confidence: 0.90},
+	}, "decision-model")
+	if notAddressedNamed.Category != "action" || notAddressedNamed.Priority != "medium" {
+		t.Fatalf("正文明确点名我的未直发邮件仍应进入待你行动，实际：%+v", notAddressedNamed)
+	}
+
+	// Cc 我且正文明确点名我：进入待你行动
+	ccNamed := evaluateDecisionTruthTable(named, "cc_only", map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.88)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.05)},
+		"cc_mentions_me":               {Type: "noul", Noul: noul(0.90)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.20)},
+		"intent_kind":                  {Type: "choice", Choice: "reply_needed", Confidence: 0.88},
+	}, "decision-model")
+	if ccNamed.Category != "action" || ccNamed.IntentLabel != "待答复" {
+		t.Fatalf("Cc 我且正文点名我应进入待你行动，实际：%+v", ccNamed)
+	}
+
+	// 会议邀请 request：直发给我的与发给邮件组的都保持「会议确认」既有规则
+	meeting := MessageSummary{
+		ID:          "m-meeting",
+		Subject:     "项目评审会议邀请",
+		SenderName:  "同事",
+		SenderEmail: "sender@example.com",
+		To:          []EmailAddress{{Name: "我", Email: me}},
+		Meeting:     &MeetingInfo{MessageType: "request", UserResponse: "none"},
+	}
+	meetingMeta := evaluateDecisionTruthTable(meeting, "direct_to", map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.30)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.02)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.30)},
+		"intent_kind":                  {Type: "choice", Choice: "meeting", Confidence: 0.90},
+	}, "decision-model")
+	if meetingMeta.Category != "action" || meetingMeta.IntentLabel != "会议确认" {
+		t.Fatalf("直发会议邀请应保持 action/会议确认，实际：%+v", meetingMeta)
+	}
+	groupMeeting := meeting
+	groupMeeting.ID = "m-meeting-group"
+	groupMeeting.To = []EmailAddress{{Name: "team-release", Email: "team-release@example.com"}}
+	groupMeetingRole := detectRecipientRole(me, "我", groupMeeting)
+	if groupMeetingRole != "group_broadcast" {
+		t.Fatalf("期望会议邀请收件人为邮件组时识别为 group_broadcast，实际：%s", groupMeetingRole)
+	}
+	groupMeetingMeta := evaluateDecisionTruthTable(groupMeeting, groupMeetingRole, map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.30)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.02)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.02)},
+		"explicitly_asks_me":           {Type: "noul", Noul: noul(0.10)},
+		"is_urgent":                    {Type: "noul", Noul: noul(0.30)},
+		"intent_kind":                  {Type: "choice", Choice: "meeting", Confidence: 0.90},
+	}, "decision-model")
+	if groupMeetingMeta.Category != "action" || groupMeetingMeta.IntentLabel != "会议确认" {
+		t.Fatalf("发给邮件组的会议邀请 request 也不应被误伤，实际：%+v", groupMeetingMeta)
+	}
+
+	// 系统待办：直发给我的仍进待你行动；发给邮件组的只归为系统通知
+	portalAns := map[string]systemOneAnswer{
+		"needs_email_reply":            {Type: "noul", Noul: noul(0.10)},
+		"needs_external_portal_action": {Type: "noul", Noul: noul(0.95)},
+		"is_automated_notice":          {Type: "noul", Noul: noul(0.96)},
+		"intent_kind":                  {Type: "choice", Choice: "portal_action", Confidence: 0.95},
+	}
+	portalDirect := MessageSummary{ID: "m-portal-direct", Subject: "考勤审批", SenderName: "ehr", SenderEmail: "ehr@example.com", To: []EmailAddress{{Name: "我", Email: me}}}
+	portalDirectMeta := evaluateDecisionTruthTable(portalDirect, "direct_to", portalAns, "decision-model")
+	if portalDirectMeta.Category != "action" || portalDirectMeta.IntentLabel != "系统待办" || portalDirectMeta.Priority != "low" {
+		t.Fatalf("直发系统待办应保持 action/系统待办/low，实际：%+v", portalDirectMeta)
+	}
+	portalGroup := MessageSummary{ID: "m-portal-group", Subject: "考勤审批", SenderName: "ehr", SenderEmail: "ehr@example.com", To: []EmailAddress{{Name: "all_staff", Email: "all_staff@example.com"}}}
+	portalGroupMeta := evaluateDecisionTruthTable(portalGroup, "group_broadcast", portalAns, "decision-model")
+	if portalGroupMeta.Category != "system" || portalGroupMeta.IntentLabel != "系统待办" {
+		t.Fatalf("群发给邮件组的系统待办不应进入待你行动，实际：%+v", portalGroupMeta)
+	}
+}
+
+// TestGroupBroadcastPipelineAndForceReclassify 验证 System 1 入参已包含 Cc 收件人/收件人数/邮件组信号，
+// 并验证对已入库的错误 action/high 记录执行 force 重新分类后会降级为 cc/low，同时保留既有 AI 摘要字段。
+func TestGroupBroadcastPipelineAndForceReclassify(t *testing.T) {
+	var captured map[string]any
+	mockJev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			State map[string]any `json:"state"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		captured = req.State
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"answers": {
+				"needs_email_reply": {"type":"noul","noul":0.86},
+				"needs_external_portal_action": {"type":"noul","noul":0.02},
+				"is_automated_notice": {"type":"noul","noul":0.08},
+				"cc_mentions_me": {"type":"noul","noul":0.04},
+				"explicitly_asks_me": {"type":"noul","noul":0.04},
+				"is_urgent": {"type":"noul","noul":0.99},
+				"is_sensitive_hr": {"type":"noul","noul":0.02},
+				"intent_kind": {"type":"choice","choice":"reply_needed","confidence":0.85}
+			},
+			"latency_ms": 18,
+			"model": "decision-model-preview"
+		}`))
+	}))
+	defer mockJev.Close()
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+
+	acc := Account{ID: "acc-group-1", Label: "公司", Email: "me@example.com", DisplayName: "我", Provider: ProviderExchangeEWS, Endpoint: "https://mail.example.com/EWS/Exchange.asmx", AuthMode: "basic"}
+	_ = store.UpsertAccount(acc)
+	inbox := Folder{ID: folderLocalID(acc.ID, "inbox"), AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	_ = store.UpsertFolders([]Folder{inbox})
+
+	msg := MessageSummary{
+		ID:          messageLocalID(acc.ID, "m-group-pipe"),
+		AccountID:   acc.ID,
+		FolderID:    inbox.ID,
+		RemoteID:    "m-group-pipe",
+		Subject:     "新版本发布前请各团队配合检查",
+		SenderName:  "同事",
+		SenderEmail: "sender@example.com",
+		To: []EmailAddress{
+			{Name: "team-release", Email: "team-release@example.com"},
+			{Name: "OpsProject", Email: "ops-project@example.com"},
+		},
+		BodyPreview: "Hi all，请各团队在周五 18:00 前配合完成发布前检查清单，感谢各位支持！",
+		ReceivedAt:  1797298077580,
+	}
+	_ = store.UpsertMessageSummaries([]MessageSummary{msg})
+
+	// 模拟修复前已入库的错误分类（action/待答复/high）与已生成的 AI 摘要
+	_ = store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID:     msg.ID,
+		Category:      "action",
+		IntentLabel:   "待答复",
+		Priority:      "high",
+		Confidence:    85,
+		Reason:        "真人发件需你待答复（紧急度 99%）",
+		OneLineAsk:    "各团队周五 18:00 前完成发布前检查清单",
+		SummaryPoints: []string{"要点一", "要点二"},
+		Deadline:      "周五 18:00",
+		DecisionModel: "decision-model",
+		DecidedAt:     1797324233839,
+		SummarizedAt:  1797308719828,
+	})
+
+	svc := &MailService{
+		store:        store,
+		creds:        newCredentialStoreWithBackend(newMemorySecretBackend()),
+		aiHTTPClient: mockJev.Client(),
+	}
+	_, _ = svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          true,
+		DecisionEndpoint: mockJev.URL + "/v1/systemone",
+		DecisionModel:    "decision-model",
+		LLMEndpoint:      mockJev.URL + "/v1/chat/completions",
+		LLMModel:         "deepseek-chat",
+		IntranetOnly:     true,
+	})
+
+	// 使用现有 force 重算路径重新分类（等价于前端「智能分类」按钮 / AnalyzeMessagesSystemOne(force=true)）
+	res, err := svc.AnalyzeMessagesSystemOne(context.Background(), acc.ID, []string{msg.ID}, true)
+	if err != nil {
+		t.Fatalf("重新分类失败：%v", err)
+	}
+	meta := res[msg.ID]
+	if meta.Category != "cc" || meta.IntentLabel != "仅知悉" || meta.Priority != "low" {
+		t.Fatalf("已错判邮件 force 重算后应降级为 cc/仅知悉/low，实际：%+v", meta)
+	}
+	if captured == nil {
+		t.Fatalf("未捕获 System 1 state")
+	}
+	if captured["my_role"] != "group_broadcast" {
+		t.Fatalf("state.my_role 期望 group_broadcast，实际：%v", captured["my_role"])
+	}
+	if captured["has_group_recipient"] != true {
+		t.Fatalf("state.has_group_recipient 期望 true，实际：%v", captured["has_group_recipient"])
+	}
+	if captured["recipient_count"] != float64(2) {
+		t.Fatalf("state.recipient_count 期望 2，实际：%v", captured["recipient_count"])
+	}
+	ccList, _ := captured["cc_recipients"].([]any)
+	if len(ccList) != 0 {
+		t.Fatalf("state.cc_recipients 期望为空数组，实际：%v", captured["cc_recipients"])
+	}
+	toList, _ := captured["to_recipients"].([]any)
+	if len(toList) != 2 || !strings.Contains(toList[0].(string), "team-release@example.com") {
+		t.Fatalf("state.to_recipients 应包含邮箱信息，实际：%v", captured["to_recipients"])
+	}
+
+	// 重新读取持久化结果，确认摘要字段未被分类重算清空
+	stored, ok, err := store.GetMessageAIMeta(msg.ID)
+	if err != nil || !ok {
+		t.Fatalf("读取重算后的 AI 元数据失败：%v", err)
+	}
+	if stored.Category != "cc" || stored.OneLineAsk != "各团队周五 18:00 前完成发布前检查清单" || len(stored.SummaryPoints) != 2 || stored.Deadline != "周五 18:00" {
+		t.Fatalf("重算不应丢失既有 AI 摘要字段，实际：%+v", stored)
+	}
+
+	// 「今日聚焦」中不再进入待你行动，而是折叠进「抄送与知悉类邮件」
+	briefing, err := svc.GetTodayBriefing(context.Background(), acc.ID)
+	if err != nil {
+		t.Fatalf("获取今日聚焦失败：%v", err)
+	}
+	if len(briefing.ActionMessages) != 0 {
+		t.Fatalf("邮件组群发通知不应出现在待你行动，实际：%+v", briefing.ActionMessages)
+	}
+	folded := false
+	for _, g := range briefing.NoiseGroups {
+		if g.BadgeType != "cc" {
+			continue
+		}
+		for _, id := range g.MessageIDs {
+			if id == msg.ID {
+				folded = true
+			}
+		}
+	}
+	if !folded {
+		t.Fatalf("邮件组群发通知应折叠进抄送与知悉类邮件，实际：%+v", briefing.NoiseGroups)
 	}
 }
