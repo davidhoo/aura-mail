@@ -58,6 +58,7 @@ import {
   MessageSummary,
 } from '../services/mailClient';
 import { prefetchContactProfiles, useContactProfiles } from '../services/contactProfiles';
+import { useAllowedRemoteImageMessages, useRemoteImageSettings } from '../services/remoteImages';
 import {
   MONO_STACK,
   resolveReaderFontStack,
@@ -453,8 +454,12 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onNotify,
 }) => {
   const [typography] = useTypographySettings();
+  const [remoteImages, updateRemoteImages] = useRemoteImageSettings();
+  const [allowedRemoteImageMessages, allowRemoteImagesForMessage] = useAllowedRemoteImageMessages();
   const [viewMode, setViewMode] = useState<'rich' | 'plain'>('rich');
-  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const messageId = detail?.id || selectedSummary?.id || '';
+  const allowRemoteImages =
+    remoteImages.loadAll || (messageId !== '' && allowedRemoteImageMessages.has(messageId));
   const [threadExpanded, setThreadExpanded] = useState(false);
   const [openAddressKey, setOpenAddressKey] = useState<string | null>(null);
   const [recipientsExpanded, setRecipientsExpanded] = useState(false);
@@ -485,7 +490,6 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const richIframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
-    setAllowRemoteImages(false);
     setThreadExpanded(false);
     setOpenAddressKey(null);
     setRecipientsExpanded(false);
@@ -1610,17 +1614,32 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
 
         {/* 远程图片隐私拦截提示条 */}
         {detail?.bodyType === 'html' && viewMode === 'rich' && hasRemoteImages && !allowRemoteImages && (
-          <div className="mt-3 flex items-center justify-between rounded-xl border border-amber-500/20 bg-amber-50/75 px-3 py-1.5 text-[11.5px] text-amber-900">
-            <span className="flex items-center gap-1.5">
-              <ImageIcon className="h-3.5 w-3.5 text-amber-600" />
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/20 bg-amber-50/75 px-3 py-1.5 text-[11.5px] text-amber-900">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-amber-600" />
               <span>已默认拦截远程图片以防追踪像素泄露阅读状态</span>
             </span>
-            <button
-              onClick={() => setAllowRemoteImages(true)}
-              className="rounded-lg bg-amber-600/15 px-2.5 py-0.5 font-medium text-amber-900 hover:bg-amber-600/25"
-            >
-              加载此邮件图片
-            </button>
+            <span className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (messageId) allowRemoteImagesForMessage(messageId);
+                }}
+                className="rounded-lg bg-amber-600/15 px-2.5 py-0.5 font-medium text-amber-900 hover:bg-amber-600/25"
+              >
+                加载此邮件图片
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updateRemoteImages({ loadAll: true });
+                  onNotify?.('已允许所有邮件加载远程图片');
+                }}
+                className="rounded-lg px-2 py-0.5 font-medium text-amber-800/80 hover:bg-amber-600/10 hover:text-amber-950"
+              >
+                始终加载
+              </button>
+            </span>
           </div>
         )}
       </header>
