@@ -1396,13 +1396,23 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
             )}
 
             {current.ai.extractedAction?.label && (
-              <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-white/80 px-2.5 py-1.5 text-[11.5px] text-zinc-700 ring-1 ring-black/[0.04]">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                <span className="font-medium text-zinc-900">建议行动：</span>
-                <span>{current.ai.extractedAction.label}</span>
-                {current.ai.extractedAction.detail && (
-                  <span className="text-zinc-500">· {current.ai.extractedAction.detail}</span>
-                )}
+              <div className="mt-2 rounded-xl bg-white/80 px-2.5 py-1.5 text-[11.5px] text-zinc-700 ring-1 ring-black/[0.04]">
+                <div className="flex items-start gap-1.5">
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                      <span className="shrink-0 whitespace-nowrap font-medium text-zinc-900">建议行动</span>
+                      <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-600/12 px-2 py-0.5 font-medium text-emerald-700">
+                        {current.ai.extractedAction.label}
+                      </span>
+                    </div>
+                    {current.ai.extractedAction.detail && (
+                      <div className="mt-1 leading-relaxed text-zinc-500">
+                        {current.ai.extractedAction.detail}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 
