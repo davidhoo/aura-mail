@@ -18,7 +18,7 @@ ZIP_NAME="aura-mail-${VERSION}-${ARCH}.zip"
 mkdir -p "${OUT_DIR}"
 
 echo "==> [1/4] 构建 ${PLATFORM} (version=${VERSION}, sign=${SIGN_IDENTITY})"
-go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12 build \
+go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 build \
   -platform "${PLATFORM}" \
   -version "${VERSION}" \
   -sign "${SIGN_IDENTITY}" \
