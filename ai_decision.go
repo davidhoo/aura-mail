@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // buildDecisionQuestions 集中定义 System 1 决策模型的原子判断问题集（遵循 TypeSafe 原则：一个问题只判断一件事，模型做判断，代码做决策）。
@@ -16,8 +17,8 @@ func buildDecisionQuestions() map[string]systemOneQuestion {
 			Type:         "noul",
 			Instructions: "Does a human sender expect the recipient to write an email reply to this message?",
 			Criteria: map[string]string{
-				"true":  "A real person asks a question, requests approval/decision via email reply, or clearly expects a written reply to this email thread.",
-				"false": "Automated system notification, link to approve/verify in an external portal/OA/HR system, FYI broadcast, or no email reply is expected.",
+				"true":  "A real person directly asks the recipient personally (by name or direct To) a question, requests approval/decision via email reply, or clearly expects a written reply to this email thread.",
+				"false": "Automated system notification, link to approve/verify in an external portal/OA/HR system, FYI broadcast, group/mailing-list broadcast addressed to a team or general audience (such as 各业务/各位/all/everyone) even with a deadline today, or no email reply is expected from the user.",
 			},
 		},
 		"needs_external_portal_action": {
@@ -44,6 +45,14 @@ func buildDecisionQuestions() map[string]systemOneQuestion {
 				"false": "The message is addressed to `to_recipients` or general readers and does not explicitly ask `my_name` to reply.",
 			},
 		},
+		"explicitly_asks_me": {
+			Type:         "noul",
+			Instructions: "Considering `my_name`, `my_email`, `my_role`, `to_recipients`, and `cc_recipients`, does this email explicitly name or personally ask `me` (the user) to reply or handle something, rather than being a group/mailing-list broadcast addressed to a team or general audience (such as 各业务/各位/all/everyone)?",
+			Criteria: map[string]string{
+				"true":  "The message body explicitly names or @mentions `my_name` (or otherwise clearly asks `me` personally) to reply, confirm, or handle something.",
+				"false": "Addressed to a mailing list/group alias or a general audience (各业务/各位/all/everyone), or `my_name` is not explicitly called out to reply or handle anything.",
+			},
+		},
 		"is_urgent": {
 			Type:         "noul",
 			Instructions: "Does this email indicate high urgency, a tight deadline today/soon, or a blocking issue?",
@@ -68,7 +77,7 @@ func buildDecisionQuestions() map[string]systemOneQuestion {
 				"reply_needed":  "A human colleague asks a question or requests feedback, status update, or collaboration reply via email",
 				"meeting":       "Schedules, updates, or requests confirmation for a meeting",
 				"portal_action": "Automated system notice asking the user to click a link or approve/confirm in an external system (HR/OA/ticket/security)",
-				"fyi":           "Shares information, progress update, or CC thread where no direct email reply is required",
+				"fyi":           "Shares information, progress update, group/mailing-list broadcast, or CC thread where no direct email reply is required",
 				"system_notice": "Automated informational notification, report, bill, or broadcast with no action required",
 			},
 		},
@@ -89,6 +98,105 @@ func buildSentFollowUpQuestions() map[string]systemOneQuestion {
 	}
 }
 
+// recipientGroupTokens 是邮件组/群发别名常见词元（按分隔符与驼峰拆分后整词匹配，避免误伤 allison/devon 等个人地址）。
+var recipientGroupTokens = map[string]struct{}{
+	"release": {}, "group": {}, "team": {}, "list": {}, "all": {},
+	"notice": {}, "announce": {}, "announcement": {}, "dev": {},
+	"project": {}, "everyone": {}, "broadcast": {}, "distribution": {},
+	"dist": {}, "dl": {}, "mailer": {}, "notify": {}, "notification": {},
+	"notifications": {}, "noreply": {}, "newsletter": {}, "news": {},
+	"updates": {}, "support": {}, "admin": {}, "service": {}, "info": {},
+	"contact": {}, "postmaster": {}, "staff": {}, "members": {}, "office": {},
+	"ops": {}, "sre": {}, "qa": {}, "hr": {}, "it": {}, "corp": {},
+	"company": {}, "security": {}, "billing": {}, "sales": {}, "marketing": {},
+}
+
+// recipientGroupSubstrings 覆盖中文邮件组/群发显示名（中文无词边界，按子串匹配）。
+var recipientGroupSubstrings = []string{
+	"邮件组", "群组", "群发", "全员", "公告", "通知组", "项目组", "团队", "各业务", "所有人",
+}
+
+// splitRecipientTokens 将显示名或邮箱本地部分按非字母数字与驼峰边界拆成小写词元。
+func splitRecipientTokens(raw string) []string {
+	var b strings.Builder
+	var prev rune
+	started := false
+	for _, r := range raw {
+		if unicode.IsUpper(r) && started && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			b.WriteByte(' ')
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteByte(' ')
+		}
+		prev = r
+		started = true
+	}
+	return strings.Fields(b.String())
+}
+
+func emailLocalPart(email string) string {
+	e := strings.TrimSpace(email)
+	if i := strings.Index(e, "@"); i >= 0 {
+		return e[:i]
+	}
+	return e
+}
+
+// isGroupRecipient 判断单个收件人是否更像邮件组/群发别名而非个人邮箱。
+func isGroupRecipient(r EmailAddress) bool {
+	for _, label := range []string{strings.TrimSpace(r.Name), emailLocalPart(r.Email)} {
+		if label == "" {
+			continue
+		}
+		lower := strings.ToLower(label)
+		for _, sub := range recipientGroupSubstrings {
+			if strings.Contains(lower, sub) {
+				return true
+			}
+		}
+		for _, tok := range splitRecipientTokens(label) {
+			if _, ok := recipientGroupTokens[tok]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasGroupRecipient(lists ...[]EmailAddress) bool {
+	for _, list := range lists {
+		for _, r := range list {
+			if isGroupRecipient(r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// formatRecipientList 将收件人格式化为「显示名 <邮箱>」列表，便于 System 1 判断收件目标是否为本人。
+func formatRecipientList(list []EmailAddress) []string {
+	out := make([]string, 0, len(list))
+	for _, r := range list {
+		name := strings.TrimSpace(r.Name)
+		email := strings.TrimSpace(r.Email)
+		switch {
+		case name != "" && email != "":
+			out = append(out, fmt.Sprintf("%s <%s>", name, email))
+		case email != "":
+			out = append(out, email)
+		case name != "":
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// detectRecipientRole 识别我在邮件中的收件人角色：
+// direct_to（To 命中我）/ cc_only（Cc 命中我）/ group_broadcast（邮件组或群发别名）/
+// not_addressed（收件人里没有我）/ sent_by_me（发件人是我）。
 func detectRecipientRole(accountEmail, accountName string, msg MessageSummary) string {
 	meEmail := strings.ToLower(strings.TrimSpace(accountEmail))
 	meName := strings.TrimSpace(accountName)
@@ -114,9 +222,21 @@ func detectRecipientRole(accountEmail, accountName string, msg MessageSummary) s
 			return "cc_only"
 		}
 	}
-	// 若 To 有明确非本人的收件人且 Cc 也有记录，保守视作 cc_only，避免把抄送给群组/别名的邮件误判为直发
-	if len(msg.To) > 0 && len(msg.Cc) > 0 {
-		return "cc_only"
+	// 收件人里找不到我时不再兜底 direct_to：
+	// 1. 收件人包含邮件组/群发别名 → group_broadcast；
+	// 2. To 与 Cc 都非空（旧版保守规则，避免把抄送给群组/别名的邮件误判为直发）→ cc_only；
+	// 3. 其余 To/Cc 非空但无我 → not_addressed；
+	// 4. To/Cc 均缺失（解析不到收件人）时保留 direct_to 保守兜底，避免误降级直发邮件。
+	hasTo := len(msg.To) > 0
+	hasCc := len(msg.Cc) > 0
+	if hasTo || hasCc {
+		if hasGroupRecipient(msg.To, msg.Cc) {
+			return "group_broadcast"
+		}
+		if hasTo && hasCc {
+			return "cc_only"
+		}
+		return "not_addressed"
 	}
 	return "direct_to"
 }
@@ -154,6 +274,7 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 	pPortal := noulProb("needs_external_portal_action")
 	pAuto := noulProb("is_automated_notice")
 	pCCMention := noulProb("cc_mentions_me")
+	pExplicit := noulProb("explicitly_asks_me")
 	pUrgent := noulProb("is_urgent")
 	pHR := noulProb("is_sensitive_hr")
 
@@ -188,10 +309,14 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 			meta.IntentLabel = "系统待办"
 			meta.Priority = "low"
 			meta.Confidence = int(math.Round(math.Max(pPortal, intentConf) * 100))
-			if role == "cc_only" {
-				// 仅抄送给我的系统待办不打扰主行动区
+			if role != "direct_to" {
+				// 仅抄送/群发给邮件组/未直发我的系统待办不打扰主行动区
 				meta.Category = "system"
-				meta.Reason = "你在抄送列表的系统待办提醒，知悉即可"
+				if role == "cc_only" {
+					meta.Reason = "你在抄送列表的系统待办提醒，知悉即可"
+				} else {
+					meta.Reason = "未直接发给你的系统待办提醒，知悉即可"
+				}
 			} else {
 				// 直发给我的外部系统待办进入「待你行动」（排在真人邮件之后，未归档前持续保留）
 				meta.Category = "action"
@@ -207,17 +332,35 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 		return meta
 	}
 
-	// 3. 仅抄送（Cc）：除非正文明确点名要求我本人回复，否则一律归为「仅抄送」（知悉即可）
-	if role == "cc_only" && pCCMention < 0.75 {
-		meta.Category = "cc"
-		meta.IntentLabel = "仅抄送"
-		meta.Priority = "low"
-		meta.Confidence = int(math.Round(math.Max(1-pCCMention, 0.80) * 100))
-		meta.Reason = "你在抄送列表且正文未直接点名你回复，知悉即可"
-		return meta
+	// 3. 仅抄送（Cc）/ 邮件组群发 / 收件人里没有我：
+	// 除非正文明确点名要求我本人回复（cc_only 兼容旧信号 cc_mentions_me），否则一律归为知悉类，不进入待你行动。
+	// 待回应的会议邀请（request 且尚未回应）属于明确行动项，不在此处降级，避免误伤会议邀请。
+	isPendingMeetingRequest := msg.Meeting != nil && msg.Meeting.MessageType == "request" && msg.Meeting.UserResponse == "none"
+	if role != "direct_to" && !isPendingMeetingRequest {
+		mentionProb := pExplicit
+		if role == "cc_only" {
+			mentionProb = math.Max(pCCMention, pExplicit)
+		}
+		if mentionProb < 0.75 {
+			meta.Category = "cc"
+			meta.Priority = "low"
+			meta.Confidence = int(math.Round(math.Max(1-mentionProb, 0.80) * 100))
+			switch role {
+			case "cc_only":
+				meta.IntentLabel = "仅抄送"
+				meta.Reason = "你在抄送列表且正文未直接点名你回复，知悉即可"
+			case "group_broadcast":
+				meta.IntentLabel = "仅知悉"
+				meta.Reason = "群发/邮件组通知，未点名你回复，知悉即可"
+			default:
+				meta.IntentLabel = "仅知悉"
+				meta.Reason = "收件人未直接包含你且正文未点名你回复，知悉即可"
+			}
+			return meta
+		}
 	}
 
-	// 4. 真人直发给我（或抄送但明确点名我），且明确需要我回复邮件 / 拍板 / 确认会议
+	// 4. 真人直发给我（或抄送/群发但明确点名我，或待回应会议邀请），且明确需要我回复邮件 / 拍板 / 确认会议
 	if (pReply >= 0.65 || intentChoice == "decision" || intentChoice == "reply_needed" || (msg.Meeting != nil && msg.Meeting.MessageType == "request" && msg.Meeting.UserResponse == "none")) &&
 		msg.LastVerb == "" {
 		meta.Category = "action"
@@ -451,25 +594,22 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 
 			acc := accountMap[m.AccountID]
 			role := detectRecipientRole(acc.Email, acc.DisplayName, m)
-			toNames := make([]string, 0, len(m.To))
-			for _, r := range m.To {
-				if n := strings.TrimSpace(r.Name); n != "" {
-					toNames = append(toNames, n)
-				} else if e := strings.TrimSpace(r.Email); e != "" {
-					toNames = append(toNames, e)
-				}
-			}
+			toRecipients := formatRecipientList(m.To)
+			ccRecipients := formatRecipientList(m.Cc)
 			state := map[string]any{
-				"my_name":         acc.DisplayName,
-				"my_email":        acc.Email,
-				"my_role":         role,
-				"to_recipients":   toNames,
-				"sender":          fmt.Sprintf("%s <%s>", m.SenderName, m.SenderEmail),
-				"subject":         m.Subject,
-				"content_snippet": snippet,
-				"importance":      m.Importance,
-				"is_meeting":      m.Meeting != nil,
-				"already_replied": m.LastVerb != "",
+				"my_name":             acc.DisplayName,
+				"my_email":            acc.Email,
+				"my_role":             role,
+				"to_recipients":       toRecipients,
+				"cc_recipients":       ccRecipients,
+				"recipient_count":     len(m.To) + len(m.Cc),
+				"has_group_recipient": hasGroupRecipient(m.To, m.Cc),
+				"sender":              fmt.Sprintf("%s <%s>", m.SenderName, m.SenderEmail),
+				"subject":             m.Subject,
+				"content_snippet":     snippet,
+				"importance":          m.Importance,
+				"is_meeting":          m.Meeting != nil,
+				"already_replied":     m.LastVerb != "",
 			}
 
 			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

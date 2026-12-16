@@ -82,7 +82,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 			// 兼容历史已分流记录：直发给我的「系统待办」在未归档前直接纳入「待你行动」
 			if m.AI.IntentLabel == "系统待办" {
 				acc := accMap[m.AccountID]
-				if detectRecipientRole(acc.Email, acc.DisplayName, m) != "cc_only" {
+				if detectRecipientRole(acc.Email, acc.DisplayName, m) == "direct_to" {
 					actionList = append(actionList, m)
 					continue
 				}
@@ -131,7 +131,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 				continue
 			}
 			acc := accMap[m.AccountID]
-			if detectRecipientRole(acc.Email, acc.DisplayName, m) == "cc_only" {
+			if detectRecipientRole(acc.Email, acc.DisplayName, m) != "direct_to" {
 				continue
 			}
 			if attached := s.attachAIMetaToSummaries(store, []MessageSummary{m}); len(attached) == 1 {
