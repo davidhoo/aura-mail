@@ -360,10 +360,15 @@ function buildSafeIframeDoc(
     font-size: ${readerSize}px;
     line-height: ${readerLH};
     color: #18181b;
-    background: transparent;
+    background: #ffffff;
     word-break: break-word;
-    -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
+  }
+  /* 仅在 2x 及以上高分屏启用灰度字体平滑；1x 屏保留系统默认抗锯齿与笔画加重 */
+  @media (min-resolution: 2dppx) {
+    html, body {
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
   }
   img { max-width: 100%; height: auto; }
   table { max-width: 100%; }
@@ -1701,7 +1706,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
       )}
 
       {/* L2 正文渲染区（相对定位以便悬浮正文内查找条，零布局抖动） */}
-      <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div className="relative min-h-0 flex-1 overflow-hidden bg-white">
         {findOpen && detail && (
           <div
             style={{ zIndex: Z_LAYER.inlineHint }}
