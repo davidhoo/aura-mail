@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/image/tiff"
 )
 
 func TestCredentialStoreChunkingForLargeEnterpriseToken(t *testing.T) {
@@ -2980,6 +2985,60 @@ func TestResolveOutlookFileURLInlineImages(t *testing.T) {
 	}
 	if !strings.Contains(rendered, `src="https://cdn.example.com/remote.png"`) || !strings.Contains(rendered, `src="data:image/png;base64,Y2lkOmZvbw=="`) {
 		t.Fatalf("远程图片和已内嵌的 data URI 不应被改写：%s", rendered)
+	}
+}
+
+func TestPastedTIFFCIDLinkRendersAsImage(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 3))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var tiffBuf bytes.Buffer
+	if err := tiff.Encode(&tiffBuf, img, nil); err != nil {
+		t.Fatalf("编码 TIFF 失败：%v", err)
+	}
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "pasted.tiff")
+	if err := os.WriteFile(imgPath, tiffBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("写入测试图片失败：%v", err)
+	}
+	cid := "1E2CFD2E-AC47-4997-890E-98FCEC9383FD"
+	htmlBody := `<p>通知截图如下。</p><a href="cid:` + cid + `">粘贴的图形-1.tiff</a><a href="https://example.com/note">说明</a>`
+	atts := []AttachmentMeta{{
+		ID:          "att-tiff",
+		Name:        "粘贴的图形-1.tiff",
+		ContentType: "image/tiff",
+		ContentID:   cid,
+		IsInline:    false,
+		SizeBytes:   int64(tiffBuf.Len()),
+		Downloaded:  true,
+		LocalPath:   imgPath,
+	}}
+
+	rendered := (&MailService{}).resolveInlineCIDImages(context.Background(), MessageSummary{}, htmlBody, atts)
+	if strings.Contains(rendered, "href=\"cid:") || strings.Contains(rendered, "粘贴的图形-1.tiff</a>") {
+		t.Fatalf("粘贴的 TIFF 仍是附件链接：%s", rendered)
+	}
+	if !strings.Contains(rendered, `alt="粘贴的图形-1.tiff"`) || !strings.Contains(rendered, `href="https://example.com/note"`) {
+		t.Fatalf("图片说明或无关链接不正确：%s", rendered)
+	}
+	const prefix = `src="data:image/png;base64,`
+	i := strings.Index(rendered, prefix)
+	if i < 0 {
+		t.Fatalf("TIFF 未转成 PNG：%s", rendered)
+	}
+	raw := rendered[i+len(prefix):]
+	if end := strings.Index(raw, `"`); end >= 0 {
+		raw = raw[:end]
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		t.Fatalf("PNG data URI 无法解码：%v", err)
+	}
+	got, err := png.Decode(bytes.NewReader(decoded))
+	if err != nil {
+		t.Fatalf("PNG data URI 无法解码为图片：%v", err)
+	}
+	if got.Bounds().Dx() != 4 || got.Bounds().Dy() != 3 {
+		t.Fatalf("期望 4x3 PNG，实际 %v", got.Bounds())
 	}
 }
 

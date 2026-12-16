@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"html"
+	"image/png"
 	"mime"
 	"net/http"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/emersion/go-imap/v2"
+	"golang.org/x/image/tiff"
 )
 
 const (
@@ -2843,6 +2846,8 @@ var (
 	inlineVMLImagePattern = regexp.MustCompile(`(?i)<v:imagedata\b[^>]*>`)
 	inlineSrcAttrPattern  = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
 	outlookCIDSpanPattern = regexp.MustCompile(`(?i)<span\b[^>]*\bid\s*=\s*["']cid:([^"']+)["'][^>]*>\s*&lt;\s*([^<&]+?)\s*&gt;\s*</span>`)
+	cidImageAnchorPattern = regexp.MustCompile(`(?is)<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a>`)
+	anchorTagStripPattern = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
 func htmlHasUnresolvedInlineImages(htmlBody string) bool {
@@ -2850,8 +2855,8 @@ func htmlHasUnresolvedInlineImages(htmlBody string) bool {
 	return strings.Contains(lower, "cid:") || strings.Contains(lower, "file:")
 }
 
-// resolveInlineCIDImages 把正文里的 cid: 与 Outlook 本地 file:// 图片换成内联附件的 data URI。
-// 对不上附件字节的本地路径不再交给沙箱加载，改为说明图片未随邮件附带。
+// resolveInlineCIDImages 把正文里的 cid:、file:// 图片，以及指向图片附件的 cid 链接换成可显示的 data URI。
+// TIFF 会转成 PNG。对不上附件字节的本地路径改为说明图片未随邮件附带。
 func (s *MailService) resolveInlineCIDImages(ctx context.Context, _ MessageSummary, htmlBody string, atts []AttachmentMeta) string {
 	if !htmlHasUnresolvedInlineImages(htmlBody) {
 		return htmlBody
@@ -2879,10 +2884,11 @@ func (s *MailService) inlineImageDataURIs(ctx context.Context, htmlBody string, 
 			continue
 		}
 		ct := inlineImageContentType(att, data)
-		if ct == "" {
+		displayCT, displayBytes := displayInlineImage(ct, data)
+		if displayCT == "" || len(displayBytes) == 0 {
 			continue
 		}
-		uri := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data)
+		uri := "data:" + displayCT + ";base64," + base64.StdEncoding.EncodeToString(displayBytes)
 		for _, key := range keys {
 			addInlineImageKey(byKey, clashes, key, uri)
 		}
@@ -2986,6 +2992,44 @@ func inlineImageContentType(att AttachmentMeta, data []byte) string {
 	return ""
 }
 
+// displayInlineImage 把网页视图无法绘制的 TIFF 转成 PNG，其余可显示的图片保持原格式。
+func displayInlineImage(ct string, data []byte) (string, []byte) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.Index(norm, ";"); i >= 0 {
+		norm = strings.TrimSpace(norm[:i])
+	}
+	switch norm {
+	case "image/jpeg", "image/jpg", "image/pjpeg":
+		return "image/jpeg", data
+	case "image/tiff", "image/x-tiff", "image/tif":
+		pngBytes, err := tiffToPNG(data)
+		if err != nil || len(pngBytes) == 0 {
+			return "", nil
+		}
+		return "image/png", pngBytes
+	default:
+		if norm == "" {
+			return "", nil
+		}
+		return norm, data
+	}
+}
+
+func tiffToPNG(data []byte) ([]byte, error) {
+	img, err := tiff.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func fileURLBase(raw string) string {
 	s := strings.TrimSpace(html.UnescapeString(raw))
 	s = strings.ReplaceAll(s, "\\", "/")
@@ -3050,6 +3094,28 @@ func applyInlineImageSources(htmlBody string, byKey map[string]string) string {
 	})
 	out = inlineVMLImagePattern.ReplaceAllStringFunc(out, func(tag string) string {
 		return rewriteInlineSrc(tag, byKey, false)
+	})
+	out = cidImageAnchorPattern.ReplaceAllStringFunc(out, func(anchor string) string {
+		sub := cidImageAnchorPattern.FindStringSubmatch(anchor)
+		if len(sub) < 5 {
+			return anchor
+		}
+		href := sub[1]
+		if href == "" {
+			href = sub[2]
+		}
+		if href == "" {
+			href = sub[3]
+		}
+		uri, ok := lookupInlineImage(href, byKey)
+		if !ok {
+			return anchor
+		}
+		alt := strings.TrimSpace(html.UnescapeString(anchorTagStripPattern.ReplaceAllString(sub[4], "")))
+		if alt == "" {
+			alt = "图片"
+		}
+		return `<img src="` + uri + `" alt="` + html.EscapeString(alt) + `" style="max-width:100%;height:auto;">`
 	})
 	out = outlookCIDSpanPattern.ReplaceAllStringFunc(out, func(span string) string {
 		sub := outlookCIDSpanPattern.FindStringSubmatch(span)
