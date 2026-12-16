@@ -71,7 +71,14 @@ import {
   sanitizeMailHtml,
 } from '../utils/mailReaderTools';
 import { ShortcutHint } from './ShortcutHint';
-import { Portal, useAnchoredLayerStyle, Z_LAYER } from './FloatingLayer';
+import {
+  CLOSE_FLOATING_EVENT,
+  Portal,
+  closeAllFloatingLayers,
+  getUiZoom,
+  useAnchoredLayerStyle,
+  Z_LAYER,
+} from './FloatingLayer';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { copyTextToClipboard } from '../utils/clipboard';
 
@@ -297,8 +304,10 @@ const AddressPopoverChip: React.FC<{
 
 function createIframeScriptNonce(): string {
   try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID().replace(/-/g, '');
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     }
   } catch {
     // 忽略受限环境异常，回退到随机串
@@ -306,7 +315,7 @@ function createIframeScriptNonce(): string {
   return `n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 }
 
-/** 构造在沙箱 iframe 内安全渲染的 HTML 文档，屏蔽脚本并默认阻止远程追踪图片。 */
+/** 构造在沙箱 iframe 内安全渲染的 HTML 文档：清理邮件自身脚本、默认阻止远程追踪图片，仅允许本函数注入的 nonce 右键桥接脚本执行。 */
 function buildSafeIframeDoc(
   rawHtml: string,
   allowRemoteImages: boolean,
@@ -382,6 +391,16 @@ function buildSafeIframeDoc(
 <body>${sanitized}
 <script nonce="${scriptNonce}">
 (function () {
+  function post(type, payload) {
+    try {
+      var msg = { type: type };
+      if (payload) for (var k in payload) msg[k] = payload[k];
+      window.parent.postMessage(msg, '*');
+    } catch (_) {}
+  }
+  window.addEventListener('pointerdown', function () {
+    post('aura-mail-body-pointerdown');
+  }, true);
   window.addEventListener('contextmenu', function (e) {
     e.preventDefault();
     var selection = '';
@@ -389,14 +408,11 @@ function buildSafeIframeDoc(
       var sel = window.getSelection();
       if (sel && !sel.isCollapsed) selection = String(sel.toString() || '');
     } catch (_) {}
-    try {
-      window.parent.postMessage({
-        type: 'aura-mail-body-contextmenu',
-        x: e.clientX,
-        y: e.clientY,
-        selection: selection
-      }, '*');
-    } catch (_) {}
+    post('aura-mail-body-contextmenu', {
+      x: e.clientX,
+      y: e.clientY,
+      selection: selection
+    });
   });
 })();
 </script>
@@ -503,7 +519,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     };
   }, [openAddressKey, categoryMenuOpen]);
 
-  // 接收富文本正文 iframe 内转发的右键事件（iframe 沙箱内事件不会冒泡到父文档），弹出统一阅读区菜单
+  // 接收富文本正文 iframe 内转发的交互事件（iframe 沙箱内事件不会冒泡到父文档）：
+  // pointerdown 先统一关闭父窗口所有浮层；contextmenu 再弹出阅读区菜单，避免父窗口旧菜单与正文右键菜单叠加。
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (e.source !== richIframeRef.current?.contentWindow) return;
@@ -511,19 +528,47 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         | { type?: string; x?: number; y?: number; selection?: string }
         | null
         | undefined;
-      if (!data || data.type !== 'aura-mail-body-contextmenu') return;
+      if (!data) return;
+      if (data.type === 'aura-mail-body-pointerdown') {
+        closeAllFloatingLayers();
+        setOpenAddressKey(null);
+        setCategoryMenuOpen(false);
+        setDetailContextMenu(null);
+        setAttachmentMenu(null);
+        return;
+      }
+      if (data.type !== 'aura-mail-body-contextmenu') return;
       const rect = richIframeRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const x = rect.left + (typeof data.x === 'number' && Number.isFinite(data.x) ? data.x : 0);
-      const y = rect.top + (typeof data.y === 'number' && Number.isFinite(data.y) ? data.y : 0);
+      // iframe 内坐标为 iframe 局部 CSS px，需乘以界面缩放系数折算到父页面视口像素，
+      // 再由 ContextMenu 统一除以缩放系数换算回 #root 局部坐标系。
+      const zoom = getUiZoom();
+      const localX = typeof data.x === 'number' && Number.isFinite(data.x) ? data.x : 0;
+      const localY = typeof data.y === 'number' && Number.isFinite(data.y) ? data.y : 0;
+      closeAllFloatingLayers();
+      setOpenAddressKey(null);
+      setCategoryMenuOpen(false);
+      setAttachmentMenu(null);
       setDetailContextMenu({
-        x,
-        y,
+        x: rect.left + localX * zoom,
+        y: rect.top + localY * zoom,
         selection: typeof data.selection === 'string' ? data.selection : '',
       });
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  // 统一关闭浮层事件（iframe 内点击/右键等）：关闭阅读区内所有 popover / 菜单
+  useEffect(() => {
+    const closeFloating = () => {
+      setOpenAddressKey(null);
+      setCategoryMenuOpen(false);
+      setDetailContextMenu(null);
+      setAttachmentMenu(null);
+    };
+    window.addEventListener(CLOSE_FLOATING_EVENT, closeFloating);
+    return () => window.removeEventListener(CLOSE_FLOATING_EVENT, closeFloating);
   }, []);
 
   // 分类标签浮层同样通过 Portal 固定定位，避免被工具栏/阅读器容器裁剪或层叠上下文遮挡
@@ -665,7 +710,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     return buildSafeIframeDoc(richFindResult.html, allowRemoteImages, typography);
   }, [isRichView, richFindResult.html, allowRemoteImages, typography]);
 
-  // 富文本正文命中搜索词时，使用沙箱 Blob URL + 锚点实现自动滚动定位（保持严格无脚本隔离）
+  // 富文本正文命中搜索词时，使用沙箱 Blob URL + 锚点实现自动滚动定位（仅允许 nonce 桥接脚本，邮件自身脚本仍被清理与 CSP 拦截）
   const [findIframeBlobUrl, setFindIframeBlobUrl] = useState<string>('');
   useEffect(() => {
     if (!isRichView || !activeFindQuery || richFindResult.count === 0 || !iframeSrcDoc) {
@@ -734,6 +779,9 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
 
   const current = detail ?? selectedSummary;
 
+  // 只读保护模式或暂停账号下禁用服务器写操作（仍保留复制、打印、本地归档/稍后/星标等只读/本地操作）
+  const accountServerWriteBlocked = !account || account.readOnlyMode || account.paused;
+
   // 阅读区/正文右键菜单：输入框、可编辑区或已选中文字时不拦截，让原生复制/编辑菜单生效
   const handleDetailContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
@@ -742,6 +790,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) return;
     e.preventDefault();
     e.stopPropagation();
+    closeAllFloatingLayers();
     setDetailContextMenu({ x: e.clientX, y: e.clientY });
   };
 
@@ -773,12 +822,14 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
       ) : (
         <Mail className="h-3.5 w-3.5" />
       ),
+      disabled: accountServerWriteBlocked,
       onSelect: () => onToggleRead(current.id, !current.isRead),
     },
     {
       id: 'move',
       label: '移动到文件夹…',
       icon: <FolderInput className="h-3.5 w-3.5" />,
+      disabled: accountServerWriteBlocked,
       onSelect: () => onRequestMove(current),
     },
     {
@@ -1590,6 +1641,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    closeAllFloatingLayers();
                     setAttachmentMenu({ x: e.clientX, y: e.clientY, att });
                   }}
                   className="flex items-center gap-2 rounded-xl border border-black/[0.07] bg-white px-2.5 py-1.5 text-[12px] shadow-[0_1px_2px_rgba(15,23,42,0.03)]"

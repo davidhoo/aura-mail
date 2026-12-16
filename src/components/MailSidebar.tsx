@@ -38,6 +38,7 @@ import {
 } from '../services/mailClient';
 import { ShortcutHint } from './ShortcutHint';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { closeAllFloatingLayers } from './FloatingLayer';
 
 export type SidebarView =
   | 'today'
@@ -266,6 +267,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            closeAllFloatingLayers();
             setAccountMenu(null);
             setFolderMenu({ x: e.clientX, y: e.clientY, folder });
           }}
@@ -346,11 +348,17 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
   const folderMenuItems: ContextMenuItem[] = (() => {
     if (!folderMenu) return [];
     const target = folderMenu.folder;
+    const ownerAccount = accounts.find((a) => a.id === target.accountId);
+    const ownerPaused = ownerAccount?.paused ?? false;
+    const readOnly = ownerAccount?.readOnlyMode ?? false;
+    // 只读保护模式 / 暂停账号下禁用服务器写操作；暂停账号下额外禁用同步（只读同步仍允许）
+    const folderMutationBlocked = !ownerAccount || ownerPaused || readOnly;
     const items: ContextMenuItem[] = [
       {
         id: 'create-subfolder',
         label: '新建子文件夹…',
         icon: <FolderPlus className="h-3.5 w-3.5" />,
+        disabled: folderMutationBlocked,
         onSelect: () => onRequestCreateFolder(target.accountId, target),
       },
     ];
@@ -360,6 +368,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           id: 'rename-folder',
           label: '重命名…',
           icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: folderMutationBlocked,
           onSelect: () => onRequestRenameFolder(target),
         },
         {
@@ -367,6 +376,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           label: '删除文件夹…',
           icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
+          disabled: folderMutationBlocked,
           onSelect: () => onRequestDeleteFolder(target),
         }
       );
@@ -377,14 +387,15 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
         id: 'mark-folder-read',
         label: '标为全部已读',
         icon: <MailCheck className="h-3.5 w-3.5" />,
-        disabled: target.unreadCount <= 0 || !onMarkFolderRead,
+        disabled:
+          target.unreadCount <= 0 || !onMarkFolderRead || folderMutationBlocked,
         onSelect: () => onMarkFolderRead?.(target),
       },
       {
         id: 'sync-folder',
         label: '同步此文件夹',
         icon: <RefreshCw className="h-3.5 w-3.5" />,
-        disabled: !onSyncFolder,
+        disabled: !onSyncFolder || ownerPaused,
         onSelect: () => onSyncFolder?.(target.accountId, target.id),
       }
     );
@@ -605,6 +616,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    closeAllFloatingLayers();
                     setFolderMenu(null);
                     setAccountMenu({ x: e.clientX, y: e.clientY, account: acc });
                   }}

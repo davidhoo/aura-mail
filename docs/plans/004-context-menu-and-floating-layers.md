@@ -47,6 +47,14 @@
   - 文件夹「清空废纸篓」：应用仅提供安全软删除保护，暂无永久硬删后端通路，避免不可恢复删除；
   - 撰写区「AI 润色选中文字」：Issue 标注为「可加」，本次不做。
 
+### D. 二次复审修补
+
+- **缩放坐标换算**：新增 `getUiZoom()` 读取 `--aura-ui-zoom`；`computeAnchoredLayerRect`、`useAnchoredLayerStyle`、`ContextMenu` 将视口像素（指针坐标、`getBoundingClientRect`、`window.innerWidth/innerHeight`）统一除以缩放系数换算回 `#root` 局部坐标系（`offsetWidth/offsetHeight` 与 CSS 尺寸本身为局部 px）；正文 iframe 内坐标先乘以缩放系数折算为父页面视口像素再交给 `ContextMenu` 统一换算，85% / 100% / 120% 缩放下不再错位或越界。
+- **统一关闭浮层事件**：新增 `CLOSE_FLOATING_EVENT = 'aura:close-floating'` 与 `closeAllFloatingLayers()`；正文 iframe 桥接脚本同时转发 `pointerdown` 与 `contextmenu`，父窗口校验 `event.source`、派发统一关闭事件并清理阅读区 popover / 菜单后再弹出新菜单；`ContextMenu`、`RecipientInput` 监听该事件自动关闭；所有打开右键菜单的入口先调用 `closeAllFloatingLayers()`，保证任意时刻全站最多只有一个右键菜单。
+- **`ContextMenu` 键盘修正**：首次 `ArrowUp` 落到最后一项；用 `activeIndexRef` 避免鼠标 hover 导致全局监听反复解绑重建；对菜单处理的键与无修饰符单键快捷键使用 `stopImmediatePropagation()`，放行 `⌘/Ctrl/Alt` 系统组合键。
+- **只读/暂停/废纸篓权限禁用态**：文件夹菜单按所属账号 `readOnlyMode` / `paused` 禁用新建/重命名/删除/标为全部已读，暂停账号另禁用同步；邮件列表与阅读区菜单在只读保护或暂停账号下禁用服务器写操作（回复/转发/标已读/移动/删除等），保留打开、复制、打印、本地归档/稍后/星标等纯本地/只读操作；位于 `deleted` 文件夹时禁用「删除到已删除邮件…」。
+- **细节**：iframe 桥接 nonce 改用 `crypto.getRandomValues` 生成 16 字节随机十六进制；同步更新相关注释。
+
 ## 验证
 
 - `go vet ./...`

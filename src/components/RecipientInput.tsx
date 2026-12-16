@@ -7,7 +7,7 @@ import {
   parseRecipientEntries,
   RecipientEntry,
 } from '../services/mailClient';
-import { Portal, useAnchoredLayerStyle } from './FloatingLayer';
+import { CLOSE_FLOATING_EVENT, Portal, useAnchoredLayerStyle } from './FloatingLayer';
 
 interface RecipientInputProps {
   label: string;
@@ -69,8 +69,14 @@ export const RecipientInput: React.FC<RecipientInputProps> = ({
         setDropdownOpen(false);
       }
     };
+    // 正文 iframe 内点击/右键等需要统一关闭浮层的场景
+    const closeAll = () => setDropdownOpen(false);
     window.addEventListener('mousedown', onOutside);
-    return () => window.removeEventListener('mousedown', onOutside);
+    window.addEventListener(CLOSE_FLOATING_EVENT, closeAll);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener(CLOSE_FLOATING_EVENT, closeAll);
+    };
   }, []);
 
   const commitEntries = (entries: RecipientEntry[]) => {

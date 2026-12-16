@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Portal, Z_LAYER } from './FloatingLayer';
+import { CLOSE_FLOATING_EVENT, Portal, Z_LAYER, getUiZoom } from './FloatingLayer';
 
 export interface ContextMenuItem {
   /** 唯一标识；分隔线也需提供唯一 id */
@@ -50,6 +50,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const open = position !== null;
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
   const [activeIndex, setActiveIndex] = useState(-1);
+  const activeIndexRef = useRef(-1);
+  activeIndexRef.current = activeIndex;
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -63,16 +65,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     setActiveIndex(-1);
   }, [open, position?.x, position?.y]);
 
-  // 布局阶段按菜单实际尺寸钳制到视口内，避免贴边溢出
+  // 布局阶段按菜单实际尺寸钳制到视口内，避免贴边溢出。
+  // #aura-floating-root 继承 #root 的 CSS zoom：position 为视口像素，先除以 zoom 换算到局部坐标系，
+  // 菜单实测 offsetWidth/offsetHeight 与视口可用空间也按同一局部坐标系比较。
   useLayoutEffect(() => {
     if (!position) return;
+    const zoom = getUiZoom();
     const el = menuRef.current;
     const width = el?.offsetWidth ?? minWidth;
     const height = el?.offsetHeight ?? 0;
-    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
-    const maxTop = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
-    const left = Math.min(Math.max(position.x, VIEWPORT_MARGIN), maxLeft);
-    const top = Math.min(Math.max(position.y, VIEWPORT_MARGIN), maxTop);
+    const viewportWidth = window.innerWidth / zoom;
+    const viewportHeight = window.innerHeight / zoom;
+    const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - width - VIEWPORT_MARGIN);
+    const maxTop = Math.max(VIEWPORT_MARGIN, viewportHeight - height - VIEWPORT_MARGIN);
+    const left = Math.min(Math.max(position.x / zoom, VIEWPORT_MARGIN), maxLeft);
+    const top = Math.min(Math.max(position.y / zoom, VIEWPORT_MARGIN), maxTop);
     setCoords((prev) => (prev && prev.left === left && prev.top === top ? prev : { left, top }));
     el?.focus({ preventScroll: true });
   }, [position, minWidth, items.length]);
@@ -93,38 +100,48 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      // 菜单打开期间吞掉全局快捷键，避免在菜单上误触 J/K/E 等应用操作
-      e.stopPropagation();
-      if (e.key === 'Escape') {
+      // 放行带 ⌘/Ctrl/Alt 的系统或应用组合键（⌘Q/⌘W/⌘P 等），不做一律吞掉
+      if ((e.metaKey || e.ctrlKey || e.altKey) && e.key !== 'Escape') return;
+      const handledKey =
+        e.key === 'Escape' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'Enter' ||
+        e.key === ' ';
+      if (handledKey) {
         e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-      const list = itemsRef.current;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (list.length === 0) return;
-        setActiveIndex((prev) => {
-          const step = e.key === 'ArrowDown' ? 1 : -1;
-          let next = prev;
-          for (let i = 0; i < list.length; i++) {
-            next = (next + step + list.length) % list.length;
-            const candidate = list[next];
-            if (candidate && !candidate.separator && !candidate.disabled) return next;
-          }
-          return prev;
-        });
-        return;
-      }
-      if ((e.key === 'Enter' || e.key === ' ') && activeIndex >= 0) {
-        const item = list[activeIndex];
-        if (item && !item.separator && !item.disabled) {
-          e.preventDefault();
-          e.stopPropagation();
-          activate(item);
+        // 阻断同在 window 监听的后注册处理器（如全局单键快捷键），同时避免误触发应用操作
+        e.stopImmediatePropagation();
+        if (e.key === 'Escape') {
+          onClose();
+          return;
         }
+        const list = itemsRef.current;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (list.length === 0) return;
+          setActiveIndex((prev) => {
+            const step = e.key === 'ArrowDown' ? 1 : -1;
+            // 首次 ArrowUp 从末尾开始，直接落到最后一项，而不是跳过它
+            let next = prev < 0 && step < 0 ? list.length : prev;
+            for (let i = 0; i < list.length; i++) {
+              next = (next + step + list.length) % list.length;
+              const candidate = list[next];
+              if (candidate && !candidate.separator && !candidate.disabled) return next;
+            }
+            return prev;
+          });
+          return;
+        }
+        const current = activeIndexRef.current;
+        if (current >= 0) {
+          const item = list[current];
+          if (item && !item.separator && !item.disabled) activate(item);
+        }
+        return;
+      }
+      // 菜单打开期间吞掉无修饰符的单键快捷键（J/K/E/S/R 等），放行带 ⌘/Ctrl/Alt 的系统组合键
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.stopImmediatePropagation();
       }
     };
     const onScroll = (e: Event) => {
@@ -137,14 +154,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', close);
     window.addEventListener('blur', close);
+    window.addEventListener(CLOSE_FLOATING_EVENT, close);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
       window.removeEventListener('blur', close);
+      window.removeEventListener(CLOSE_FLOATING_EVENT, close);
     };
-  }, [open, activeIndex, activate, onClose]);
+  }, [open, activate, onClose]);
 
   if (!position) return null;
 
@@ -157,9 +176,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         tabIndex={-1}
         style={{
           position: 'fixed',
-          left: coords?.left ?? position.x,
-          top: coords?.top ?? position.y,
+          left: coords?.left ?? position.x / getUiZoom(),
+          top: coords?.top ?? position.y / getUiZoom(),
           minWidth,
+          maxHeight: Math.max(80, window.innerHeight / getUiZoom() - VIEWPORT_MARGIN * 2),
           zIndex: Z_LAYER.contextMenu,
         }}
         onClick={(e) => e.stopPropagation()}
@@ -167,7 +187,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           e.preventDefault();
           e.stopPropagation();
         }}
-        className="glass-capsule max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg outline-none"
+        className="glass-capsule overflow-y-auto rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg outline-none"
       >
         {items.map((item, idx) =>
           item.separator ? (

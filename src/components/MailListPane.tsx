@@ -41,6 +41,7 @@ import {
 import { useContactProfiles } from '../services/contactProfiles';
 import { SidebarView } from './MailSidebar';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
+import { closeAllFloatingLayers } from './FloatingLayer';
 import { copyTextToClipboard } from '../utils/clipboard';
 
 interface MailListPaneProps {
@@ -274,6 +275,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           e.stopPropagation();
           const targets =
             checkedSet.has(msg.id) && checkedMsgs.length > 1 ? checkedMsgs : [msg];
+          closeAllFloatingLayers();
           setContextMenu({
             x: e.clientX,
             y: e.clientY,
@@ -514,13 +516,21 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     [onToast]
   );
 
+  const accountCanServerWrite = (accountId: string) => {
+    const acc = getAccount(accountId);
+    return Boolean(acc && !acc.readOnlyMode && !acc.paused);
+  };
+
   const contextMenuItems: ContextMenuItem[] = (() => {
     if (!contextMenu) return [];
     const { targetMsgs, primary } = contextMenu;
     const ids = targetMsgs.map((m) => m.id);
+    const inDeletedFolder =
+      activeView === 'folder' && activeFolder?.folderType === 'deleted';
     if (targetMsgs.length > 1) {
       const allStarred = targetMsgs.every((m) => m.localStarred);
       const allArchived = targetMsgs.every((m) => m.localArchived);
+      const accountsWritable = targetMsgs.every((m) => accountCanServerWrite(m.accountId));
       return [
         {
           id: 'batch-read',
@@ -530,6 +540,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           ) : (
             <MailCheck className="h-3.5 w-3.5" />
           ),
+          disabled: !accountsWritable,
           onSelect: () => onBatchSetRead(ids, !primary.isRead),
         },
         {
@@ -552,6 +563,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           id: 'batch-move',
           label: `移动 ${targetMsgs.length} 封到文件夹…`,
           icon: <FolderInput className="h-3.5 w-3.5" />,
+          disabled: !accountsWritable,
           onSelect: () => onRequestMove(targetMsgs),
         },
         { id: 'batch-sep', separator: true },
@@ -560,10 +572,12 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           label: `删除 ${targetMsgs.length} 封邮件…`,
           icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
+          disabled: !accountsWritable || inDeletedFolder,
           onSelect: () => onRequestDelete(targetMsgs),
         },
       ];
     }
+    const accountWritable = accountCanServerWrite(primary.accountId);
     return [
       {
         id: 'open',
@@ -576,18 +590,21 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         id: 'reply',
         label: '回复',
         icon: <Reply className="h-3.5 w-3.5" />,
+        disabled: !accountWritable,
         onSelect: () => onQuickReply(primary, false),
       },
       {
         id: 'reply-all',
         label: '回复全部',
         icon: <ReplyAll className="h-3.5 w-3.5" />,
+        disabled: !accountWritable,
         onSelect: () => onQuickReply(primary, true),
       },
       {
         id: 'forward',
         label: '转发',
         icon: <Forward className="h-3.5 w-3.5" />,
+        disabled: !accountWritable,
         onSelect: () => onQuickForward(primary),
       },
       { id: 'sep-2', separator: true },
@@ -599,6 +616,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         ) : (
           <MailCheck className="h-3.5 w-3.5" />
         ),
+        disabled: !accountWritable,
         onSelect: () => onToggleRead(primary.id, !primary.isRead),
       },
       {
@@ -626,6 +644,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         id: 'move',
         label: '移动到文件夹…',
         icon: <FolderInput className="h-3.5 w-3.5" />,
+        disabled: !accountWritable,
         onSelect: () => onRequestMove(targetMsgs),
       },
       { id: 'sep-3', separator: true },
@@ -657,6 +676,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         label: '删除到已删除邮件…',
         icon: <Trash2 className="h-3.5 w-3.5" />,
         danger: true,
+        disabled: !accountWritable || inDeletedFolder,
         onSelect: () => onRequestDelete(targetMsgs),
       },
     ];
