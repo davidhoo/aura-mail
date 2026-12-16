@@ -351,6 +351,10 @@ func imapAttachmentFromPart(messageID string, ref imapPartRef) AttachmentMeta {
 	isImage := strings.EqualFold(part.Type, "image")
 	inline := contentID != "" && (dispValue == "inline" || (isImage && dispValue != "attachment"))
 
+	contentLocation := ""
+	if part.Extended != nil {
+		contentLocation = strings.TrimSpace(part.Extended.Location)
+	}
 	name := sanitizeIMAPAttachmentName(imapPartFilename(part))
 	if name == "" {
 		switch {
@@ -371,14 +375,15 @@ func imapAttachmentFromPart(messageID string, ref imapPartRef) AttachmentMeta {
 	}
 	remoteID := imapAttachmentPrefix + pathStr
 	return AttachmentMeta{
-		ID:          attachmentLocalID(messageID, remoteID),
-		MessageID:   messageID,
-		RemoteID:    remoteID,
-		Name:        name,
-		ContentType: contentType,
-		SizeBytes:   size,
-		IsInline:    inline,
-		ContentID:   contentID,
+		ID:              attachmentLocalID(messageID, remoteID),
+		MessageID:       messageID,
+		RemoteID:        remoteID,
+		Name:            name,
+		ContentType:     contentType,
+		SizeBytes:       size,
+		IsInline:        inline,
+		ContentID:       contentID,
+		ContentLocation: contentLocation,
 	}
 }
 

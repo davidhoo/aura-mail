@@ -115,6 +115,7 @@ export interface AttachmentMeta {
   sizeBytes: number;
   isInline: boolean;
   contentId?: string;
+  contentLocation?: string;
   downloaded: boolean;
   localPath?: string;
 }

@@ -516,28 +516,30 @@ func (c *GraphClient) FetchMessageBody(ctx context.Context, baseEndpoint, messag
 	}
 
 	if rawMsg.HasAttachments {
-		attURL := fmt.Sprintf("%s/me/messages/%s/attachments?$select=id,name,contentType,size,isInline", base, url.PathEscape(remoteID))
+		attURL := fmt.Sprintf("%s/me/messages/%s/attachments?$select=id,name,contentType,size,isInline,contentId,contentLocation", base, url.PathEscape(remoteID))
 		var rawAtts struct {
 			Value []struct {
-				ID          string `json:"id"`
-				Name        string `json:"name"`
-				ContentType string `json:"contentType"`
-				Size        int64  `json:"size"`
-				IsInline    bool   `json:"isInline"`
-				ContentID   string `json:"contentId"`
+				ID              string `json:"id"`
+				Name            string `json:"name"`
+				ContentType     string `json:"contentType"`
+				Size            int64  `json:"size"`
+				IsInline        bool   `json:"isInline"`
+				ContentID       string `json:"contentId"`
+				ContentLocation string `json:"contentLocation"`
 			} `json:"value"`
 		}
 		if err := c.getJSON(ctx, attURL, accessToken, nil, &rawAtts); err == nil {
 			for _, a := range rawAtts.Value {
 				res.Attachments = append(res.Attachments, AttachmentMeta{
-					ID:          attachmentLocalID(messageID, a.ID),
-					MessageID:   messageID,
-					RemoteID:    a.ID,
-					Name:        a.Name,
-					ContentType: a.ContentType,
-					SizeBytes:   a.Size,
-					IsInline:    a.IsInline,
-					ContentID:   a.ContentID,
+					ID:              attachmentLocalID(messageID, a.ID),
+					MessageID:       messageID,
+					RemoteID:        a.ID,
+					Name:            a.Name,
+					ContentType:     a.ContentType,
+					SizeBytes:       a.Size,
+					IsInline:        a.IsInline,
+					ContentID:       a.ContentID,
+					ContentLocation: a.ContentLocation,
 				})
 			}
 		}
@@ -967,10 +969,10 @@ func (c *GraphClient) SaveDraft(ctx context.Context, baseEndpoint, accessToken, 
 		}
 	}
 	payload := map[string]any{
-		"subject":      subject,
-		"body":         bodyObj,
-		"toRecipients": buildGraphRecipients(to),
-		"ccRecipients": buildGraphRecipients(cc),
+		"subject":       subject,
+		"body":          bodyObj,
+		"toRecipients":  buildGraphRecipients(to),
+		"ccRecipients":  buildGraphRecipients(cc),
 		"bccRecipients": buildGraphRecipients(bcc),
 	}
 

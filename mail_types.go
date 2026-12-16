@@ -128,16 +128,17 @@ type RespondMeetingInput struct {
 
 // AttachmentMeta 是 L3 附件元信息，仅在用户主动打开/下载时落盘。
 type AttachmentMeta struct {
-	ID          string `json:"id"`
-	MessageID   string `json:"messageId"`
-	RemoteID    string `json:"remoteId"`
-	Name        string `json:"name"`
-	ContentType string `json:"contentType"`
-	SizeBytes   int64  `json:"sizeBytes"`
-	IsInline    bool   `json:"isInline"`
-	ContentID   string `json:"contentId,omitempty"`
-	Downloaded  bool   `json:"downloaded"`
-	LocalPath   string `json:"localPath,omitempty"`
+	ID              string `json:"id"`
+	MessageID       string `json:"messageId"`
+	RemoteID        string `json:"remoteId"`
+	Name            string `json:"name"`
+	ContentType     string `json:"contentType"`
+	SizeBytes       int64  `json:"sizeBytes"`
+	IsInline        bool   `json:"isInline"`
+	ContentID       string `json:"contentId,omitempty"`
+	ContentLocation string `json:"contentLocation,omitempty"`
+	Downloaded      bool   `json:"downloaded"`
+	LocalPath       string `json:"localPath,omitempty"`
 }
 
 // MessageDetail 是 L2 按需拉取后的完整邮件视图。

@@ -1047,14 +1047,15 @@ func (c *EASClient) FetchMessageBody(
 			}
 			sizeVal, _ := strconv.ParseInt(strings.TrimSpace(a.childText("EstimatedDataSize")), 10, 64)
 			res.Attachments = append(res.Attachments, AttachmentMeta{
-				ID:          attachmentLocalID(messageID, fileRef),
-				MessageID:   messageID,
-				RemoteID:    fileRef,
-				Name:        name,
-				ContentType: strings.TrimSpace(a.childText("ContentType")),
-				SizeBytes:   sizeVal,
-				IsInline:    a.childText("IsInline") == "1",
-				ContentID:   strings.TrimSpace(a.childText("ContentId")),
+				ID:              attachmentLocalID(messageID, fileRef),
+				MessageID:       messageID,
+				RemoteID:        fileRef,
+				Name:            name,
+				ContentType:     strings.TrimSpace(a.childText("ContentType")),
+				SizeBytes:       sizeVal,
+				IsInline:        a.childText("IsInline") == "1",
+				ContentID:       strings.TrimSpace(a.childText("ContentId")),
+				ContentLocation: strings.TrimSpace(a.childText("ContentLocation")),
 			})
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"mime"
 	"net/http"
 	"net/url"
@@ -2727,7 +2728,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		}
 		atts, _ := store.ListAttachments(messageID)
 		summary.BodyCached = true
-		if bodyType == "html" && strings.Contains(strings.ToLower(bodyHTML), "cid:") {
+		if bodyType == "html" && htmlHasUnresolvedInlineImages(bodyHTML) {
 			bodyHTML = s.resolveInlineCIDImages(ctx, summary, bodyHTML, atts)
 		}
 		return MessageDetail{
@@ -2777,7 +2778,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	atts, _ := store.ListAttachments(summary.ID)
 	summary.BodyCached = true
 	renderedHTML := remote.BodyHTML
-	if remote.BodyType == "html" && strings.Contains(strings.ToLower(renderedHTML), "cid:") {
+	if remote.BodyType == "html" && htmlHasUnresolvedInlineImages(renderedHTML) {
 		renderedHTML = s.resolveInlineCIDImages(ctx, summary, renderedHTML, atts)
 	}
 	return MessageDetail{
@@ -2834,54 +2835,301 @@ func (s *MailService) fetchRemoteMessageBody(
 	return remote, err
 }
 
-// resolveInlineCIDImages 按需解析邮件内联附件（cid:xxx）并替换为安全 data: URI，确保工作截屏与图表完整显示。
-func (s *MailService) resolveInlineCIDImages(ctx context.Context, summary MessageSummary, htmlBody string, atts []AttachmentMeta) string {
-	if len(atts) == 0 || !strings.Contains(strings.ToLower(htmlBody), "cid:") {
+const missingInlineImageSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="178" height="60" viewBox="0 0 178 60"><rect width="178" height="60" rx="8" fill="#f4f4f5"/><g fill="none" stroke="#a1a1aa" stroke-width="1.6" stroke-linejoin="round" transform="translate(16,18)"><rect x="0.8" y="3" width="22.4" height="18" rx="2"/><circle cx="8" cy="9" r="1.8" fill="#a1a1aa" stroke="none"/><path d="M1.5 17.5l5.2-4.4 3.6 2.8 2.8-2.2 7.4 5.2"/></g><text x="50" y="36" fill="#71717a" font-size="13" font-family="-apple-system,PingFang SC,sans-serif">图片未随邮件附带</text></svg>`
+
+var (
+	missingInlineImageSrc = "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(missingInlineImageSVG))
+	inlineImgTagPattern   = regexp.MustCompile(`(?i)<img\b[^>]*>`)
+	inlineVMLImagePattern = regexp.MustCompile(`(?i)<v:imagedata\b[^>]*>`)
+	inlineSrcAttrPattern  = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
+	outlookCIDSpanPattern = regexp.MustCompile(`(?i)<span\b[^>]*\bid\s*=\s*["']cid:([^"']+)["'][^>]*>\s*&lt;\s*([^<&]+?)\s*&gt;\s*</span>`)
+)
+
+func htmlHasUnresolvedInlineImages(htmlBody string) bool {
+	lower := strings.ToLower(htmlBody)
+	return strings.Contains(lower, "cid:") || strings.Contains(lower, "file:")
+}
+
+// resolveInlineCIDImages 把正文里的 cid: 与 Outlook 本地 file:// 图片换成内联附件的 data URI。
+// 对不上附件字节的本地路径不再交给沙箱加载，改为说明图片未随邮件附带。
+func (s *MailService) resolveInlineCIDImages(ctx context.Context, _ MessageSummary, htmlBody string, atts []AttachmentMeta) string {
+	if !htmlHasUnresolvedInlineImages(htmlBody) {
 		return htmlBody
 	}
-	out := htmlBody
+	return applyInlineImageSources(htmlBody, s.inlineImageDataURIs(ctx, htmlBody, atts))
+}
+
+func (s *MailService) inlineImageDataURIs(ctx context.Context, htmlBody string, atts []AttachmentMeta) map[string]string {
+	if len(atts) == 0 {
+		return nil
+	}
+	lowerHTML := strings.ToLower(htmlBody)
+	byKey := map[string]string{}
+	clashes := map[string]struct{}{}
 	for _, att := range atts {
-		cid := strings.Trim(strings.TrimSpace(att.ContentID), "<>")
-		if cid == "" {
-			continue
-		}
 		if att.SizeBytes > maxInlineImageBytes {
 			continue
 		}
-		if !strings.Contains(out, "cid:"+cid) && !strings.Contains(strings.ToLower(out), "cid:"+strings.ToLower(cid)) {
+		keys := inlineImageKeys(att)
+		if !htmlReferencesAnyKey(lowerHTML, keys) {
 			continue
 		}
-		var data []byte
-		if att.Downloaded && att.LocalPath != "" {
-			if raw, err := os.ReadFile(att.LocalPath); err == nil {
-				data = raw
-			}
-		}
-		if len(data) == 0 {
-			downloaded, err := s.DownloadAttachment(ctx, att.ID)
-			if err != nil || downloaded.LocalPath == "" {
-				continue
-			}
-			if raw, err := os.ReadFile(downloaded.LocalPath); err == nil {
-				data = raw
-			}
-		}
+		data := s.readInlineAttachmentBytes(ctx, att)
 		if len(data) == 0 {
 			continue
 		}
-		ct := att.ContentType
+		ct := inlineImageContentType(att, data)
 		if ct == "" {
-			ct = mime.TypeByExtension(filepath.Ext(att.Name))
+			continue
 		}
-		if ct == "" {
-			ct = "image/png"
+		uri := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data)
+		for _, key := range keys {
+			addInlineImageKey(byKey, clashes, key, uri)
 		}
-		dataURI := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data)
-		// 兼容标准 cid:xxx 以及部分系统发信模板误拼接的域名前缀畸形写法（如 https://portal.example.comcid:xxx）
-		cidPattern := regexp.MustCompile(`(?i)(?:https?://[^"'\s<>]*?)?cid:` + regexp.QuoteMeta(cid))
-		out = cidPattern.ReplaceAllLiteralString(out, dataURI)
 	}
+	return byKey
+}
+
+func (s *MailService) readInlineAttachmentBytes(ctx context.Context, att AttachmentMeta) []byte {
+	if att.Downloaded && att.LocalPath != "" {
+		if raw, err := os.ReadFile(att.LocalPath); err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+	if strings.TrimSpace(att.ID) == "" {
+		return nil
+	}
+	downloaded, err := s.DownloadAttachment(ctx, att.ID)
+	if err != nil || downloaded.LocalPath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(downloaded.LocalPath)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func inlineImageKeys(att AttachmentMeta) []string {
+	var keys []string
+	push := func(raw string) {
+		raw = strings.TrimSpace(strings.Trim(raw, "<>"))
+		if raw == "" {
+			return
+		}
+		keys = append(keys, raw)
+		if base := fileURLBase(raw); base != "" && !strings.EqualFold(base, raw) {
+			keys = append(keys, base)
+		}
+		if i := strings.Index(raw, "@"); i > 0 {
+			keys = append(keys, raw[:i])
+		}
+	}
+	push(att.ContentID)
+	push(att.Name)
+	push(att.ContentLocation)
+	return keys
+}
+
+func htmlReferencesAnyKey(lowerHTML string, keys []string) bool {
+	for _, key := range keys {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if len(key) >= 3 && strings.Contains(lowerHTML, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func addInlineImageKey(dst map[string]string, clashes map[string]struct{}, key, uri string) {
+	key = strings.ToLower(strings.TrimSpace(strings.Trim(key, "<>")))
+	if len(key) < 3 || uri == "" {
+		return
+	}
+	if _, clash := clashes[key]; clash {
+		return
+	}
+	if prev, ok := dst[key]; ok && prev != uri {
+		delete(dst, key)
+		clashes[key] = struct{}{}
+		return
+	}
+	dst[key] = uri
+}
+
+func inlineImageContentType(att AttachmentMeta, data []byte) string {
+	ct := strings.TrimSpace(att.ContentType)
+	if i := strings.Index(ct, ";"); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	if strings.HasPrefix(strings.ToLower(ct), "image/") {
+		return ct
+	}
+	if len(data) > 0 {
+		detected := http.DetectContentType(data)
+		if i := strings.Index(detected, ";"); i >= 0 {
+			detected = detected[:i]
+		}
+		if strings.HasPrefix(detected, "image/") {
+			return detected
+		}
+	}
+	for _, name := range []string{att.Name, fileURLBase(att.ContentLocation)} {
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext == "" || ext == ".tmp" {
+			continue
+		}
+		if guessed := mime.TypeByExtension(ext); strings.HasPrefix(guessed, "image/") {
+			return guessed
+		}
+	}
+	return ""
+}
+
+func fileURLBase(raw string) string {
+	s := strings.TrimSpace(html.UnescapeString(raw))
+	s = strings.ReplaceAll(s, "\\", "/")
+	if strings.Contains(strings.ToLower(s), "://") {
+		if u, err := url.Parse(s); err == nil && u.Path != "" {
+			if unesc, err2 := url.PathUnescape(u.Path); err2 == nil && unesc != "" {
+				s = unesc
+			} else {
+				s = u.Path
+			}
+		}
+	}
+	s = strings.TrimRight(s, "/")
+	if i := strings.LastIndex(s, "/"); i >= 0 && i < len(s)-1 {
+		s = s[i+1:]
+	}
+	if unesc, err := url.PathUnescape(s); err == nil && unesc != "" {
+		s = unesc
+	}
+	return s
+}
+
+func lookupInlineImage(src string, byKey map[string]string) (string, bool) {
+	src = strings.TrimSpace(html.UnescapeString(src))
+	if src == "" {
+		return "", false
+	}
+	low := strings.ToLower(src)
+	if cid, ok := inlineCIDToken(src); ok {
+		if uri, ok := byKey[strings.ToLower(cid)]; ok {
+			return uri, true
+		}
+		if at := strings.Index(cid, "@"); at > 0 {
+			if uri, ok := byKey[strings.ToLower(cid[:at])]; ok {
+				return uri, true
+			}
+		}
+		return "", false
+	}
+	if strings.HasPrefix(low, "file:") {
+		if uri, ok := byKey[low]; ok {
+			return uri, true
+		}
+		if base := strings.ToLower(fileURLBase(src)); base != "" {
+			if uri, ok := byKey[base]; ok {
+				return uri, true
+			}
+		}
+		return "", false
+	}
+	if !strings.ContainsAny(src, ":/\\") {
+		if uri, ok := byKey[low]; ok {
+			return uri, true
+		}
+	}
+	return "", false
+}
+
+func applyInlineImageSources(htmlBody string, byKey map[string]string) string {
+	out := inlineImgTagPattern.ReplaceAllStringFunc(htmlBody, func(tag string) string {
+		return rewriteInlineSrc(tag, byKey, true)
+	})
+	out = inlineVMLImagePattern.ReplaceAllStringFunc(out, func(tag string) string {
+		return rewriteInlineSrc(tag, byKey, false)
+	})
+	out = outlookCIDSpanPattern.ReplaceAllStringFunc(out, func(span string) string {
+		sub := outlookCIDSpanPattern.FindStringSubmatch(span)
+		if len(sub) < 3 {
+			return span
+		}
+		src := missingInlineImageSrc
+		if uri, ok := lookupInlineImage("cid:"+sub[1], byKey); ok {
+			src = uri
+		}
+		alt := strings.TrimSpace(sub[2])
+		if alt == "" {
+			alt = "图片未随邮件附带"
+		}
+		return `<img src="` + src + `" alt="` + html.EscapeString(alt) + `" style="max-width:100%;height:auto;">`
+	})
 	return out
+}
+
+func rewriteInlineSrc(tag string, byKey map[string]string, usePlaceholder bool) string {
+	return inlineSrcAttrPattern.ReplaceAllStringFunc(tag, func(attr string) string {
+		sub := inlineSrcAttrPattern.FindStringSubmatch(attr)
+		if len(sub) < 4 {
+			return attr
+		}
+		src, quote := srcFromAttrMatch(sub, attr)
+		if uri, ok := lookupInlineImage(src, byKey); ok {
+			return "src=" + quote + uri + quote
+		}
+		if usePlaceholder && isUnresolvedLocalImageSrc(src) {
+			return "src=" + quote + missingInlineImageSrc + quote
+		}
+		return attr
+	})
+}
+
+func srcFromAttrMatch(sub []string, attr string) (src, quote string) {
+	switch {
+	case sub[1] != "":
+		return sub[1], `"`
+	case sub[2] != "" || strings.Contains(attr, `='`):
+		return sub[2], `'`
+	default:
+		return sub[3], `"`
+	}
+}
+
+func isUnresolvedLocalImageSrc(src string) bool {
+	s := strings.TrimSpace(html.UnescapeString(src))
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "file:") {
+		return true
+	}
+	_, ok := inlineCIDToken(s)
+	return ok
+}
+
+// inlineCIDToken 识别标准 cid: 以及贴在主机名后的畸形写法（https://portal.example.comcid:xxx）。
+// 不把 data URI 或普通路径里偶然出现的字符当成内联引用。
+func inlineCIDToken(src string) (string, bool) {
+	src = strings.TrimSpace(src)
+	low := strings.ToLower(src)
+	if strings.HasPrefix(low, "cid:") {
+		return strings.Trim(src[4:], " <>\"'"), true
+	}
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		rest := src
+		if i := strings.Index(rest, "://"); i >= 0 {
+			rest = rest[i+3:]
+		}
+		host := rest
+		if i := strings.IndexAny(host, "/?#"); i >= 0 {
+			host = host[:i]
+		}
+		hostLow := strings.ToLower(host)
+		if i := strings.Index(hostLow, "cid:"); i >= 0 {
+			return strings.Trim(host[i+4:], " <>\"'"), true
+		}
+	}
+	return "", false
 }
 
 // ---- L3 附件按需下载与系统原生预览 ----
