@@ -38,11 +38,12 @@
    WebKit 会把 iframe 单独栅格化，再乘上祖先的 zoom。非整数缩放（舒适 1.07 / 大 1.14）
    在 1x 外接屏上会把笔画抹虚；MacBook Retina 像素密度高，同样的缩放看不出来。
    在 iframe 上反向 zoom，使这一层有效缩放回到 1，文字按设备像素重绘。
-   宽高乘回系数，抵消反向 zoom 对边框盒的缩小，仍然铺满正文区。 */
+   宽度铺满正文区，高度由沙箱按实际排版回传。 */
 .mail-body-iframe {
+  flex: none;
   zoom: calc(1 / var(--aura-ui-zoom, 1));
-  width: calc(100% * var(--aura-ui-zoom, 1));
-  height: calc(100% * var(--aura-ui-zoom, 1));
+  width: 100%;
+  height: 1px;
   border: 0;
   background: #fff;
 }
