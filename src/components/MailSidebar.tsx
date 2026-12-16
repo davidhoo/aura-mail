@@ -476,7 +476,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           </span>
           <button
             onClick={() => onOpenSettings('accounts')}
-            title="添加 Exchange / Outlook 账号"
+            title="添加邮箱账号"
             className="flex h-4 w-4 items-center justify-center rounded text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-800"
           >
             <Plus className="h-3 w-3" />
@@ -504,7 +504,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
               className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-zinc-300/90 bg-white/50 px-2.5 py-2.5 text-[12px] font-medium text-zinc-600 transition hover:border-blue-400 hover:bg-white hover:text-blue-600"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>接入 Exchange / Outlook</span>
+              <span>接入邮箱账号</span>
             </button>
           ) : (
             accounts.map((acc) => {
@@ -522,7 +522,9 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                         ? `${acc.email} · 双通道已启用（内网 EWS / 外网免 VPN EAS），当前走 ${
                             acc.activeTransport === 'eas' ? 'EAS 免 VPN' : 'EWS 内网'
                           }`
-                        : `${acc.email} · 最近 ${acc.syncWindowDays} 天按需同步`
+                        : acc.provider === 'imap'
+                          ? `${acc.email} · IMAP 按需同步`
+                          : `${acc.email} · 最近 ${acc.syncWindowDays} 天按需同步`
                   }
                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
                     acc.paused
@@ -559,15 +561,17 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                   >
                     {acc.paused
                       ? '已暂停'
-                      : acc.provider === 'exchange-graph'
-                        ? 'Graph'
-                        : acc.provider === 'exchange-eas'
-                          ? 'EAS'
-                          : acc.easFallbackEndpoint
-                            ? acc.activeTransport === 'eas'
-                              ? '免VPN'
-                              : 'EWS+'
-                            : 'EWS'}
+                      : acc.provider === 'imap'
+                        ? 'IMAP'
+                        : acc.provider === 'exchange-graph'
+                          ? 'Graph'
+                          : acc.provider === 'exchange-eas'
+                            ? 'EAS'
+                            : acc.easFallbackEndpoint
+                              ? acc.activeTransport === 'eas'
+                                ? '免VPN'
+                                : 'EWS+'
+                              : 'EWS'}
                   </span>
                 </button>
               );

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -96,6 +97,10 @@ func (s *MailService) startEASPushSupervisor(stopCh <-chan struct{}) {
 			if acc.Paused {
 				continue
 			}
+			if acc.Provider == ProviderIMAP {
+				want[acc.ID] = acc
+				continue
+			}
 			// 纯 EAS 账号，或双通道 EWS 账号已配置免 VPN EAS 且当前处于外网 EAS 通道
 			if acc.Provider == ProviderExchangeEAS {
 				want[acc.ID] = acc
@@ -132,16 +137,24 @@ func (s *MailService) startEASPushSupervisor(stopCh <-chan struct{}) {
 				continue
 			}
 			wCtx, cancel := context.WithCancel(context.Background())
+			mode := "eas-push"
+			if acc.Provider == ProviderIMAP {
+				mode = "imap-idle"
+			}
 			s.pushWorkers[id] = &pushWorkerHandle{
 				cancel: cancel,
 				status: PushStatus{
 					AccountID:    id,
-					Mode:         "eas-push",
+					Mode:         mode,
 					Active:       true,
 					HeartbeatSec: 480,
 				},
 			}
-			go s.runEASPushLoop(wCtx, acc.ID)
+			if acc.Provider == ProviderIMAP {
+				go s.runIMAPIdleLoop(wCtx, acc.ID)
+			} else {
+				go s.runEASPushLoop(wCtx, acc.ID)
+			}
 		}
 		s.pushMu.Unlock()
 	}
@@ -156,6 +169,79 @@ func (s *MailService) startEASPushSupervisor(stopCh <-chan struct{}) {
 			return
 		case <-ticker.C:
 			reconcile()
+		}
+	}
+}
+
+func (s *MailService) runIMAPIdleLoop(ctx context.Context, accountID string) {
+	backoff := 5 * time.Second
+	const maxBackoff = 90 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		store, err := s.ensureStore()
+		if err != nil {
+			return
+		}
+		acc, err := store.GetAccount(accountID)
+		if err != nil || acc.Paused || acc.Provider != ProviderIMAP {
+			return
+		}
+		folders, err := store.ListFolders(accountID)
+		if err != nil || len(folders) == 0 {
+			if !sleepWithContext(ctx, 15*time.Second) {
+				return
+			}
+			continue
+		}
+		inbox, ok := imapFolderByType(folders, "inbox")
+		if !ok || inbox.RemoteID == "" {
+			if !sleepWithContext(ctx, 20*time.Second) {
+				return
+			}
+			continue
+		}
+		secret, err := s.resolveValidSecret(ctx, acc)
+		if err != nil {
+			if !sleepWithContext(ctx, backoff) {
+				return
+			}
+			continue
+		}
+		s.setPushStatus(accountID, func(st *PushStatus) {
+			st.Mode = "imap-idle"
+			st.Active = true
+			st.LastError = ""
+		})
+		err = s.getIMAPClient().IdleMailbox(ctx, imapAuthFor(acc, secret), inbox.RemoteID, func() {
+			s.syncIMAPInboxFromIdle(accountID)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errIMAPIdleUnsupported) {
+			s.setPushStatus(accountID, func(st *PushStatus) {
+				st.Mode = "poll"
+				st.Active = false
+				st.LastError = ""
+			})
+			return
+		}
+		s.setPushStatus(accountID, func(st *PushStatus) {
+			st.Active = false
+			if err != nil {
+				st.LastError = err.Error()
+			}
+		})
+		if !sleepWithContext(ctx, backoff) {
+			return
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }

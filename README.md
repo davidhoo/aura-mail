@@ -7,16 +7,17 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）与可选的双层本地/内网 AI 模型。
+**Aura Mail** 致力于把工作邮箱从「按时间倒序堆砌的电子信封列表」，升级为「低干扰、键盘优先、隐私可控的 AI 幕僚长工作台」。它基于 **MyGo（纯 Go 后端 + macOS 原生 WKWebView）** 与 **React 19 / TypeScript / Tailwind CSS v4** 构建，原生支持企业 Exchange（Graph / EWS / ActiveSync 双通道）、通用 IMAP / SMTP 邮箱与可选的双层本地/内网 AI 模型。
 
 ---
 
 ## 核心特性
 
-### 1. 多协议 Exchange 邮件引擎（纯 Go 零 CGO）
+### 1. 多协议邮件引擎（纯 Go 零 CGO）
 - **Microsoft Graph（M365 / Outlook）**：支持 OAuth 2.0（自动刷新 Token）与 Access Token 快速接入。
 - **自建 Exchange EWS**：支持 NTLM / Basic / Bearer 鉴权，内网直连同步。
 - **免 VPN Exchange ActiveSync（EAS）**：纯 Go 实现 WBXML 编解码、设备策略协商与 **EAS Ping 秒级实时推送**。
+- **通用 IMAP / SMTP 邮箱**：密码、授权码或网页授权（Gmail / Outlook 的 XOAUTH2）接入，仅建立 TLS / STARTTLS 加密连接；支持 IDLE 实时推送、同步、搜索、收发、草稿、附件、已读/星标/分类回写、文件夹改名与会议邀请回执。
 - **单账号双通道无缝容灾**：内网优先走高速 EWS，离开内网或未连 VPN 自动无感切至 EAS，共享同一套本地 SQLite 索引、附件缓存与系统钥匙串凭据；所有写操作严格防止超时重复发信。
 - **完整办公协同能力**：服务器草稿箱双向同步与续写（保留密送与附件）、会议邀请卡片一键回应（接受/暂定/谢绝）、外出自动回复（OOF）、富文本 HTML 签名与内联插图、原生 A4 PDF 打印导出。
 
@@ -56,7 +57,7 @@
 
 ## 快速配置
 
-1. 启动后按 `⌘,` 打开设置中心，在 **「邮件账号」** 添加你的 Exchange（EWS / ActiveSync）或 Microsoft 365 / Outlook（Graph OAuth）账号。
+1. 启动后按 `⌘,` 打开设置中心，在 **「邮件账号」** 添加你的 Exchange（EWS / ActiveSync）、Microsoft 365 / Outlook（Graph OAuth）或通用 IMAP / SMTP 邮箱账号。
 2. 如需开启双通道容灾，可在已添加的 EWS 账号卡片中点击 **「开启免 VPN 备用通道」** 绑定 ActiveSync 地址。
 3. AI 引擎默认关闭；如需使用，可在 **「AI 与双层模型」** 中开启，填入你的本机或企业内网 OpenAI 兼容网关 / System One 决策服务地址并测试连通（若使用公网模型服务，请先关闭「纯内网硬隔离」）。
 
@@ -116,6 +117,11 @@ aura-mail/
 ├── exchange_ews.go            # Exchange EWS 客户端（NTLM / Basic / Bearer）
 ├── exchange_eas.go            # Exchange ActiveSync 客户端（纯 Go WBXML + Ping）
 ├── wbxml.go                   # 纯 Go WBXML 编解码器
+├── imap_client.go             # IMAP 客户端（会话复用 / 同步 / 正文与附件 / 标志 / 移动 / 搜索 / IDLE）
+├── imap_oauth.go              # Gmail / Outlook 的 IMAP XOAUTH2 网页授权
+├── imap_message.go            # IMAP 远端标识、MIME 结构解析与字符集解码
+├── smtp_client.go             # SMTP 发信客户端（隐式 TLS / 强制 STARTTLS）
+├── mail_imap.go               # IMAP 账号接入、增量对账、发信与草稿回写
 ├── credentials.go             # macOS Keychain 分片加密凭据存储
 ├── ai_engine.go               # 双层 AI 客户端、纯内网网络层隔离护栏与配置管理
 ├── ai_decision.go             # System 1 毫秒级分类分流与真值表决策逻辑

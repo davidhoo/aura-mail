@@ -1232,8 +1232,39 @@ func buildRFC5322MIME(fromName, fromEmail string, to, cc, bcc []string, subject,
 }
 
 func buildRFC5322MIMEWithImportance(fromName, fromEmail string, to, cc, bcc []string, subject, bodyText, bodyHTML string, attachments []outgoingFilePayload, importance string) []byte {
-	bodyText = sanitizeMIMEControlChars(bodyText)
-	bodyHTML = sanitizeMIMEControlChars(bodyHTML)
+	return buildMIMEMessage(mimeMessageOptions{
+		FromName: fromName, FromEmail: fromEmail,
+		To: to, Cc: cc, Bcc: bcc,
+		Subject: subject, BodyText: bodyText, BodyHTML: bodyHTML,
+		Attachments: attachments, Importance: importance,
+	})
+}
+
+// mimeMessageOptions 描述一封待组装的 RFC 5322 报文；EAS 与 SMTP 发信共用同一套组装逻辑。
+type mimeMessageOptions struct {
+	FromName       string
+	FromEmail      string
+	To, Cc, Bcc    []string
+	Subject        string
+	BodyText       string
+	BodyHTML       string
+	Attachments    []outgoingFilePayload
+	Importance     string
+	MessageID      string    // 含尖括号的完整 Message-ID；留空则自动生成本地占位 ID
+	InReplyTo      string    // 回复/转发时指向原邮件的 Message-ID（含尖括号）
+	References     string    // 会话引用链（空格分隔，含尖括号）
+	OmitBcc        bool      // SMTP 外发时不得把密送名单写进报文头
+	Date           time.Time // 留空取当前时间
+	CalendarICS    string    // 非空时作为 text/calendar 部件与纯文本组成 alternative
+	CalendarMethod string    // 如 REPLY
+}
+
+func buildMIMEMessage(o mimeMessageOptions) []byte {
+	fromName, fromEmail := o.FromName, o.FromEmail
+	to, cc, bcc := o.To, o.Cc, o.Bcc
+	subject, importance, attachments := o.Subject, o.Importance, o.Attachments
+	bodyText := sanitizeMIMEControlChars(o.BodyText)
+	bodyHTML := sanitizeMIMEControlChars(o.BodyHTML)
 	var inlineFiles, regularFiles []outgoingFilePayload
 	for _, f := range attachments {
 		if f.IsInline && strings.TrimSpace(f.ContentID) != "" {
@@ -1253,14 +1284,29 @@ func buildRFC5322MIMEWithImportance(fromName, fromEmail string, to, cc, bcc []st
 	if ccHdr := formatMIMEAddrList(cc); ccHdr != "" {
 		fmt.Fprintf(&b, "Cc: %s\r\n", ccHdr)
 	}
-	if bccHdr := formatMIMEAddrList(bcc); bccHdr != "" {
+	if bccHdr := formatMIMEAddrList(bcc); bccHdr != "" && !o.OmitBcc {
 		fmt.Fprintf(&b, "Bcc: %s\r\n", bccHdr)
 	}
 	if strings.TrimSpace(subject) != "" {
 		fmt.Fprintf(&b, "Subject: %s\r\n", mime.BEncoding.Encode("utf-8", subject))
 	}
-	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
-	fmt.Fprintf(&b, "Message-ID: <aura-%d@auramail.local>\r\n", time.Now().UnixNano())
+	date := o.Date
+	if date.IsZero() {
+		date = time.Now()
+	}
+	fmt.Fprintf(&b, "Date: %s\r\n", date.Format(time.RFC1123Z))
+	if id := strings.TrimSpace(o.MessageID); id != "" {
+		fmt.Fprintf(&b, "Message-ID: %s\r\n", id)
+	} else {
+		fmt.Fprintf(&b, "Message-ID: <aura-%d@auramail.local>\r\n", time.Now().UnixNano())
+	}
+	if v := strings.TrimSpace(o.InReplyTo); v != "" {
+		fmt.Fprintf(&b, "In-Reply-To: %s\r\n", v)
+	}
+	if v := strings.Join(strings.Fields(o.References), " "); v != "" {
+		// 引用链可能很长，按 RFC 5322 在空格处折行，避免单行超过 998 字节
+		fmt.Fprintf(&b, "References: %s\r\n", strings.ReplaceAll(v, " ", "\r\n "))
+	}
 	if strings.EqualFold(strings.TrimSpace(importance), "high") {
 		b.WriteString("Importance: high\r\nX-Priority: 1\r\n")
 	} else if strings.EqualFold(strings.TrimSpace(importance), "low") {
@@ -1278,6 +1324,23 @@ func buildRFC5322MIMEWithImportance(fromName, fromEmail string, to, cc, bcc []st
 	hasRegular := len(regularFiles) > 0
 
 	writeBodyPart := func(dst *bytes.Buffer) {
+		if ics := strings.TrimSpace(o.CalendarICS); ics != "" && !hasHTML {
+			method := strings.TrimSpace(o.CalendarMethod)
+			if method == "" {
+				method = "REPLY"
+			}
+			fmt.Fprintf(dst, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", altBoundary)
+			fmt.Fprintf(dst, "--%s\r\n", altBoundary)
+			dst.WriteString("Content-Type: text/plain; charset=\"utf-8\"\r\n")
+			dst.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+			dst.WriteString(encodeBase64Lines([]byte(bodyText)))
+			fmt.Fprintf(dst, "--%s\r\n", altBoundary)
+			fmt.Fprintf(dst, "Content-Type: text/calendar; method=%s; charset=\"utf-8\"\r\n", method)
+			dst.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+			dst.WriteString(encodeBase64Lines([]byte(ics)))
+			fmt.Fprintf(dst, "--%s--\r\n", altBoundary)
+			return
+		}
 		if hasHTML {
 			fmt.Fprintf(dst, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", altBoundary)
 			fmt.Fprintf(dst, "--%s\r\n", altBoundary)

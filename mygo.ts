@@ -86,9 +86,11 @@ export interface Account {
   easFallbackEndpoint?: string;
   /** 运行时当前通道："ews" | "eas"（不持久化） */
   activeTransport?: string;
+  /** IMAP 账号的发信服务器（如 smtps://smtp.example.com:465） */
+  smtpEndpoint?: string;
   tenantId?: string;
   clientId?: string;
-  /** oauth | token | ntlm | basic | bearer */
+  /** oauth | token | ntlm | basic | bearer | eas-basic | password */
   authMode: string;
   username?: string;
   colorDot: string;
@@ -314,6 +316,45 @@ export interface GraphTokenConnectInput {
   maxBodyCacheMB: number;
 }
 
+/**
+ * IMAPConnectInput 用于接入通用 IMAP 收信 + SMTP 发信邮箱（密码或应用专用密码 / 授权码）。
+ * 服务器地址可写 host、host:port 或带协议头（imaps:// imap:// smtps:// smtp://）；
+ * 不带协议头时按端口推断：993/465 走隐式 TLS，143/587 走 STARTTLS，一律拒绝明文认证。
+ */
+export interface IMAPConnectInput {
+  label: string;
+  displayName?: string;
+  email: string;
+  username: string;
+  password: string;
+  /** 如 imap.example.com:993 */
+  imapServer: string;
+  /** 如 smtp.example.com:465 */
+  smtpServer: string;
+  syncWindowDays: number;
+  maxBodyCacheMB: number;
+}
+
+/**
+ * IMAPOAuthLoginInput 用浏览器 OAuth 接入 Gmail 或 Outlook 的 IMAP / SMTP（XOAUTH2）。
+ * 需要用户自己的公开客户端 Client ID，本应用不内置第三方密钥。
+ */
+export interface IMAPOAuthLoginInput {
+  label: string;
+  displayName?: string;
+  email?: string;
+  /** gmail | microsoft */
+  provider: string;
+  clientId: string;
+  /** 仅 Gmail 桌面应用需要，只进钥匙串 */
+  clientSecret?: string;
+  tenantId?: string;
+  imapServer?: string;
+  smtpServer?: string;
+  syncWindowDays: number;
+  maxBodyCacheMB: number;
+}
+
 /** InlineAttachmentInput 表示正文 HTML 中通过 cid: 引用的内联图片附件。 */
 export interface InlineAttachmentInput {
   contentId: string;
@@ -339,7 +380,7 @@ export interface LocalDraft {
 }
 
 /** MailProviderType 表示支持的邮件协议类型。 */
-export type MailProviderType = "exchange-graph" | "exchange-ews" | "exchange-eas";
+export type MailProviderType = "exchange-graph" | "exchange-ews" | "exchange-eas" | "imap";
 
 /** MeetingInfo 保存从 Exchange 会议邀请邮件解析出的结构化日程信息。 */
 export interface MeetingInfo {
@@ -712,6 +753,11 @@ export const MailService = {
   connectExchangeEWS: bind<[EWSConnectInput], Account>("MailService.ConnectExchangeEWS", (input: EWSConnectInput) => [input]),
   /** ConnectExchangeGraphToken 使用临时 Bearer Access Token 快速接入 Microsoft Graph（只读验证并同步，Token 仅存系统钥匙串）。 */
   connectExchangeGraphToken: bind<[GraphTokenConnectInput], Account>("MailService.ConnectExchangeGraphToken", (input: GraphTokenConnectInput) => [input]),
+  /**
+   * ConnectIMAP 接入通用 IMAP 收信 + SMTP 发信邮箱。
+   * 收信与发信两端都验证通过才创建账号，凭据只存入 macOS 钥匙串。
+   */
+  connectIMAP: bind<[IMAPConnectInput], Account>("MailService.ConnectIMAP", (input: IMAPConnectInput) => [input]),
   /** CreateFolder 在账号根目录或指定父文件夹下创建新目录并同步到服务器。 */
   createFolder: bind<[CreateFolderInput], Folder>("MailService.CreateFolder", (input: CreateFolderInput) => [input]),
   /** DeleteFolder 安全删除自定义文件夹（严禁删除收件箱/已发送/草稿/垃圾邮件/已删除邮件等系统目录）。 */
@@ -761,6 +807,8 @@ export const MailService = {
   loadOlderMessages: bind<[string, string], SyncResult>("MailService.LoadOlderMessages", (accountID: string, folderID: string) => [accountID, folderID]),
   /** LoginExchangeGraphOAuth 启动浏览器 OAuth 2.0 PKCE 最小只读登录（兼容个人 Outlook.com 与 M365）。 */
   loginExchangeGraphOAuth: bind<[GraphOAuthLoginInput], Account>("MailService.LoginExchangeGraphOAuth", (input: GraphOAuthLoginInput) => [input]),
+  /** LoginIMAPOAuth 用浏览器完成 Gmail 或 Outlook 的 IMAP / SMTP 授权，两端都验证通过才创建账号。 */
+  loginIMAPOAuth: bind<[IMAPOAuthLoginInput], Account>("MailService.LoginIMAPOAuth", (input: IMAPOAuthLoginInput) => [input]),
   markLocalRead: bind<[string, boolean], void>("MailService.MarkLocalRead", (messageID: string, isRead: boolean) => [messageID, isRead]),
   /** MoveMessages 将单封或批量邮件移动到同账号下的目标文件夹（支持拖拽归类与右键移动）。 */
   moveMessages: bind<[MoveMessagesInput], number>("MailService.MoveMessages", (input: MoveMessagesInput) => [input]),
