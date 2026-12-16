@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Archive,
   BellOff,
@@ -18,13 +18,16 @@ import {
   TodayBriefingData,
   WaitingFollowUpItem,
 } from '../services/mailClient';
+import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 
 interface TodayBriefingPaneProps {
   data: TodayBriefingData | null;
   accountId: string;
   loading: boolean;
+  loadError?: string | null;
   triaging: boolean;
   selectedMessageId: string | null;
+  scrollToken?: string;
   onSelectMessage: (msg: MessageSummary) => void;
   onRunTriage: (force?: boolean) => void;
   onRefresh: () => void;
@@ -39,8 +42,10 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   data,
   accountId,
   loading,
+  loadError = null,
   triaging,
   selectedMessageId,
+  scrollToken = '',
   onSelectMessage,
   onRunTriage,
   onRefresh,
@@ -60,6 +65,26 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   const waitingItems = data?.waitingItems || [];
   const noiseGroups = data?.noiseGroups || [];
   const foldedCount = noiseGroups.reduce((sum, g) => sum + g.count, 0);
+
+  // 恢复选中时展开所在噪音组，并把该行滚入可视区
+  useEffect(() => {
+    if (!selectedMessageId || !data) return;
+    const group = data.noiseGroups.find((g) => g.messages.some((m) => m.id === selectedMessageId));
+    if (!group) return;
+    const key = `${accountId}::${group.id}`;
+    setExpandedGroups((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  }, [selectedMessageId, data, accountId]);
+
+  const selectedGroupId =
+    data?.noiseGroups.find((group) => group.messages.some((message) => message.id === selectedMessageId))
+      ?.id ?? '';
+  const selectedGroupOpen = selectedGroupId
+    ? Boolean(expandedGroups[`${accountId}::${selectedGroupId}`])
+    : false;
+  useScrollSelectedMessage(
+    selectedMessageId,
+    `${scrollToken}:${selectedGroupId}:${selectedGroupOpen ? 1 : 0}`
+  );
 
   const handleGenerateDigest = async (groupId: string, messageIds: string[]) => {
     const key = groupKey(groupId);
@@ -110,6 +135,25 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
       </div>
 
       <div className="flex-1 space-y-5 overflow-y-auto px-3.5 py-4">
+        {!data && loading ? (
+          <div className="mt-12 flex items-center justify-center gap-2 text-[12.5px] text-zinc-400">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>正在加载…</span>
+          </div>
+        ) : !data && loadError ? (
+          <div className="mx-auto mt-12 max-w-[280px] text-center">
+            <p className="text-[13px] font-medium text-zinc-700">今日聚焦加载失败</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">{loadError}</p>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+            >
+              重试
+            </button>
+          </div>
+        ) : (
+        <>
         {/* 自然语言简报头 */}
         <div className="rounded-2xl border border-indigo-500/12 bg-gradient-to-br from-indigo-50/65 via-white/95 to-blue-50/45 p-3.5">
           <p className="text-[12.5px] leading-relaxed text-zinc-700">
@@ -158,6 +202,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                 return (
                   <div
                     key={msg.id}
+                    data-msg-id={msg.id}
                     onClick={() => onSelectMessage(msg)}
                     className={`group cursor-pointer rounded-2xl border p-3 transition ${
                       selected
@@ -244,6 +289,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
               {waitingItems.map((item) => (
                 <div
                   key={item.message.id}
+                  data-msg-id={item.message.id}
                   onClick={() => onSelectMessage(item.message)}
                   className={`cursor-pointer rounded-2xl border p-3 transition ${
                     selectedMessageId === item.message.id
@@ -353,6 +399,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                           <button
                             key={m.id}
                             type="button"
+                            data-msg-id={m.id}
                             onClick={() => onSelectMessage(m)}
                             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
                               selectedMessageId === m.id
@@ -373,6 +420,8 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
               })}
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </section>

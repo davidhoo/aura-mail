@@ -32,6 +32,24 @@ import {
   TodayBriefingData,
   WaitingFollowUpItem,
 } from './services/mailClient';
+import {
+  decideSelection,
+  draftsForAccount,
+  forgetAccountSelections,
+  forgetMessageEverywhere,
+  forgetSelectionIfMatch,
+  listSelectionKey,
+  localDraftIdFromSelection,
+  localDraftSelectionId,
+  openedMessageMemoryTarget,
+  rememberedDraftAfterLocalCopy,
+  sameAccountScope,
+  serverDraftOpenStillCurrent,
+  searchOwnsNavigation,
+  searchResultsReady,
+  selectionModeKey,
+  draftScrollIdentity,
+} from './services/listSelection';
 
 const INITIAL_STATS: CacheStats = {
   accountCount: 0,
@@ -77,9 +95,15 @@ export function App() {
   };
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const openServerDraftSeqRef = useRef(0);
+  const pendingServerDraftRef = useRef<{ messageId: string } | null>(null);
 
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const [selectedSummary, setSelectedSummary] = useState<MessageSummary | null>(null);
+  // 当前 messages / todayBriefing 对应的列表身份；null 表示这份列表还没加载完
+  const [listLoadedKey, setListLoadedKey] = useState<string | null>(null);
+  const [listLoadError, setListLoadError] = useState<string | null>(null);
+  const [metadataReady, setMetadataReady] = useState(false);
   const [checkedMessageIds, setCheckedMessageIds] = useState<string[]>([]);
   const [messageDetail, setMessageDetail] = useState<MessageDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -97,7 +121,108 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [committedSearchQuery, setCommittedSearchQuery] = useState('');
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
+  const searchSeqRef = useRef(0);
+
+  // 仅本次运行有效：每份列表（账号 + 视图 + 文件夹）记住上次打开的邮件。退出即丢。
+  const listMemoryRef = useRef(new Map<string, string>());
+  const searchPinnedRef = useRef<string | null>(null);
+  const appliedScopeRef = useRef('');
+  const selectedIdRef = useRef<string | null>(null);
+  const selectedSummaryRef = useRef<MessageSummary | null>(null);
+  const messagesRef = useRef(messages);
+  const todayBriefingRef = useRef(todayBriefing);
+  const listLoadedKeyRef = useRef(listLoadedKey);
+  const searchResultRef = useRef(searchResult);
+  const searchActiveRef = useRef(false);
+  const draftsRef = useRef(drafts);
+  const serverDraftsRef = useRef(serverDrafts);
+  const metadataReadyRef = useRef(metadataReady);
+  selectedIdRef.current = selectedMessageId;
+  selectedSummaryRef.current = selectedSummary;
+  messagesRef.current = messages;
+  todayBriefingRef.current = todayBriefing;
+  listLoadedKeyRef.current = listLoadedKey;
+  searchResultRef.current = searchResult;
+  searchActiveRef.current = committedSearchQuery.trim().length > 0;
+  draftsRef.current = drafts;
+  serverDraftsRef.current = serverDrafts;
+  metadataReadyRef.current = metadataReady;
+
+  const scopeKey = listSelectionKey({
+    accountId: activeAccountId,
+    view: activeView,
+    folderId: activeFolderId,
+  });
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey);
+  const searchOn = committedSearchQuery.trim().length > 0;
+  const [prevSearchOn, setPrevSearchOn] = useState(searchOn);
+  const [prevCommittedQuery, setPrevCommittedQuery] = useState(committedSearchQuery);
+
+  const blankOpenMessage = () => {
+    detailReqIdRef.current += 1;
+    setSelectedMessageId(null);
+    setSelectedSummary(null);
+    setMessageDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  };
+
+  // 切换列表时先于绘制对齐选中态，避免右侧仍停留在上一份列表的邮件
+  if (scopeKey !== prevScopeKey) {
+    setPrevScopeKey(scopeKey);
+    // 离开这次点击所在的列表后，旧的打开请求不能再弹出撰写窗口。
+    if (pendingServerDraftRef.current) {
+      openServerDraftSeqRef.current += 1;
+      pendingServerDraftRef.current = null;
+    }
+    setListLoadedKey(null);
+    setListLoadError(null);
+    setCheckedMessageIds([]);
+    if (activeView === 'today') {
+      setTodayBriefing(null);
+      setBriefingLoading(true);
+    }
+    if (activeView !== 'drafts') setMessages([]);
+    if (searchOn) {
+      // 同一账号下搜索不区分文件夹。清掉结果却不重新检索时，界面会一直停在「正在检索」。
+      if (!sameAccountScope(prevScopeKey, scopeKey)) {
+        searchPinnedRef.current = null;
+        setSearchResult(null);
+        setSearchError(null);
+        if (selectedMessageId) blankOpenMessage();
+      }
+    } else {
+      const remembered = listMemoryRef.current.get(scopeKey) ?? null;
+      if (selectedMessageId !== remembered) blankOpenMessage();
+    }
+  }
+  if (searchOn !== prevSearchOn) {
+    setPrevSearchOn(searchOn);
+    if (searchOn && pendingServerDraftRef.current) {
+      openServerDraftSeqRef.current += 1;
+      pendingServerDraftRef.current = null;
+    }
+    setCheckedMessageIds([]);
+    if (searchOn) {
+      searchPinnedRef.current = null;
+      if (selectedMessageId) blankOpenMessage();
+    } else if (scopeKey === prevScopeKey) {
+      const remembered = listMemoryRef.current.get(scopeKey) ?? null;
+      if (selectedMessageId !== remembered) blankOpenMessage();
+    }
+  }
+  // 关键词一变就是一份新的临时列表：清掉上一词的勾选和钉选，并作废还在飞的请求
+  if (committedSearchQuery !== prevCommittedQuery) {
+    setPrevCommittedQuery(committedSearchQuery);
+    setCheckedMessageIds([]);
+    searchPinnedRef.current = null;
+    searchSeqRef.current += 1;
+    setSearchResult(null);
+    setSearchError(null);
+    setSearching(committedSearchQuery.trim().length > 0);
+  }
 
   // 长按 Command 键柔和浮现全局快捷键提示
   const rawCommandHints = useCommandHints(320);
@@ -164,28 +289,47 @@ export function App() {
       setServerDrafts(srvDrafts);
       setCacheStats(stats);
       setCategoryPresets(presets);
+      setMetadataReady(true);
     } catch {
-      // 忽略启动阶段瞬时错误
+      // 忽略启动阶段瞬时错误，草稿记忆要等这份数据成功后再对齐
     }
   }, []);
 
-  const refreshTodayBriefing = useCallback(async (accId?: string) => {
+  const refreshTodayBriefing = useCallback(async (accId?: string): Promise<boolean> => {
     const targetAcc = accId ?? activeQueryRef.current.accountId;
-    setBriefingLoading(true);
+    const stillThisBriefing = () =>
+      activeQueryRef.current.view === 'today' && activeQueryRef.current.accountId === targetAcc;
+    const key = listSelectionKey({ accountId: targetAcc, view: 'today', folderId: null });
+    if (stillThisBriefing()) setBriefingLoading(true);
     try {
       const data = await mailClient.getTodayBriefing(targetAcc);
-      setTodayBriefing(data);
-    } catch {
-      // 忽略瞬时错误
+      if (stillThisBriefing()) {
+        setTodayBriefing(data);
+        setListLoadError(null);
+        setListLoadedKey(key);
+      }
+      return true;
+    } catch (err) {
+      if (stillThisBriefing()) {
+        const text = err instanceof Error ? err.message : '今日聚焦加载失败';
+        if (listLoadedKeyRef.current === key) showToast(text);
+        else setListLoadError(text);
+      }
+      return false;
     } finally {
-      setBriefingLoading(false);
+      if (stillThisBriefing()) setBriefingLoading(false);
     }
-  }, []);
+  }, [showToast]);
 
   const refreshMessages = useCallback(
     async (override?: { accountId: string; folderId: string | null; view: SidebarView }) => {
       const target = override ?? activeQueryRef.current;
-      if (target.view === 'drafts') return;
+      const key = listSelectionKey(target);
+      const stillThisList = () => listSelectionKey(activeQueryRef.current) === key;
+      if (target.view === 'drafts') {
+        if (stillThisList()) setListLoadedKey(key);
+        return;
+      }
       if (target.view === 'today') {
         await refreshTodayBriefing(target.accountId);
         return;
@@ -198,16 +342,21 @@ export function App() {
           view: target.view,
           limit: 300,
         });
-        if (reqId === listReqIdRef.current) {
+        if (reqId === listReqIdRef.current && stillThisList()) {
           setMessages(list);
+          setListLoadError(null);
+          setListLoadedKey(key);
         }
-      } catch {
-        if (reqId === listReqIdRef.current) {
-          setMessages([]);
+      } catch (err) {
+        if (reqId === listReqIdRef.current && stillThisList()) {
+          const text = err instanceof Error ? err.message : '邮件列表加载失败';
+          // 已经展示过的列表保持原样；首次失败不能记成空列表，否则会丢掉选中记忆
+          if (listLoadedKeyRef.current === key) showToast(text);
+          else setListLoadError(text);
         }
       }
     },
-    []
+    [refreshTodayBriefing, showToast]
   );
 
   useEffect(() => {
@@ -241,8 +390,73 @@ export function App() {
     };
   }, [refreshMessages, refreshMetadata]);
 
+  const messageInCurrentList = (messageId: string) => {
+    const scope = activeQueryRef.current;
+    if (listLoadedKeyRef.current !== listSelectionKey(scope)) return true;
+    if (scope.view === 'drafts') {
+      if (!metadataReadyRef.current) return true;
+      const rows = draftsForAccount(scope.accountId, draftsRef.current, serverDraftsRef.current);
+      return (
+        rows.local.some((draft) => localDraftSelectionId(draft.id) === messageId) ||
+        rows.server.some((message) => message.id === messageId)
+      );
+    }
+    if (scope.view === 'today') {
+      const data = todayBriefingRef.current;
+      if (!data) return false;
+      return (
+        data.actionMessages.some((m) => m.id === messageId) ||
+        data.waitingItems.some((item) => item.message.id === messageId) ||
+        data.noiseGroups.some((group) => group.messages.some((m) => m.id === messageId))
+      );
+    }
+    return messagesRef.current.some((m) => m.id === messageId);
+  };
+
+  const clearVisibleSelection = useCallback(() => {
+    detailReqIdRef.current += 1;
+    setSelectedMessageId(null);
+    setSelectedSummary(null);
+    setMessageDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, []);
+
+  // current：只忘掉当前列表的记录。everywhere：删除/移走后，任何列表都不要再恢复这封。
+  const dismissSelection = useCallback(
+    (messageIds: string[], mode: 'current' | 'everywhere') => {
+      if (messageIds.length === 0) return;
+      if (mode === 'everywhere') forgetMessageEverywhere(listMemoryRef.current, messageIds);
+      else forgetSelectionIfMatch(listMemoryRef.current, activeQueryRef.current, messageIds);
+      if (searchPinnedRef.current && messageIds.includes(searchPinnedRef.current)) {
+        searchPinnedRef.current = null;
+      }
+      if (selectedIdRef.current && messageIds.includes(selectedIdRef.current)) {
+        clearVisibleSelection();
+      }
+    },
+    [clearVisibleSelection]
+  );
+
   const loadMessageDetail = useCallback(
-    async (msg: MessageSummary) => {
+    async (msg: MessageSummary, opts?: { remember?: boolean; markRead?: boolean }) => {
+      const remember = opts?.remember !== false;
+      // 恢复上次选中时只打开详情。用户若已手动标为未读，不能再写回已读。
+      const markRead = opts?.markRead !== false;
+      const searchingNow = searchActiveRef.current;
+      const result = searchResultRef.current;
+      const inCurrentResults = searchingNow
+        ? [...(result?.localMatches ?? []), ...(result?.remoteMatches ?? [])].some((m) => m.id === msg.id)
+        : messageInCurrentList(msg.id);
+      const memoryTarget = openedMessageMemoryTarget({
+        remember,
+        searchActive: searchingNow,
+        inCurrentResults,
+      });
+      if (memoryTarget === 'search') searchPinnedRef.current = msg.id;
+      else if (memoryTarget === 'list') {
+        listMemoryRef.current.set(listSelectionKey(activeQueryRef.current), msg.id);
+      }
       const reqId = ++detailReqIdRef.current;
       setSelectedMessageId(msg.id);
       setSelectedSummary(msg);
@@ -255,8 +469,8 @@ export function App() {
         if (reqId !== detailReqIdRef.current) return;
         setMessageDetail(detail);
         setSelectedSummary(detail);
-        // 标记为已读（未开启只读锁时会同步至服务器）；同步失败必须给出可见反馈，不再静默吞错
-        if (!detail.isRead) {
+        // 显式打开未读邮件时才标为已读（未开启只读锁时会同步至服务器）
+        if (markRead && !detail.isRead) {
           void mailClient.setMessageRead(detail.id, true).catch((err) => {
             showToast(
               err instanceof Error
@@ -286,6 +500,122 @@ export function App() {
     },
     [showToast]
   );
+
+  const loadDetailRef = useRef(loadMessageDetail);
+  loadDetailRef.current = loadMessageDetail;
+
+  const selectLocalDraft = useCallback((draft: LocalDraft, opts?: { remember?: boolean }) => {
+    const remember = opts?.remember !== false;
+    if (remember && !searchActiveRef.current) {
+      listMemoryRef.current.set(
+        listSelectionKey(activeQueryRef.current),
+        localDraftSelectionId(draft.id)
+      );
+    }
+    detailReqIdRef.current += 1;
+    setSelectedMessageId(localDraftSelectionId(draft.id));
+    setSelectedSummary(null);
+    setMessageDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, []);
+
+  // 列表数据到达后，按该列表自己的记忆恢复或清空右侧详情
+  useEffect(() => {
+    const scope = {
+      accountId: activeAccountId,
+      view: activeView,
+      folderId: activeFolderId,
+    };
+    const query = committedSearchQuery.trim();
+    const searchActive = query.length > 0;
+    const modeKey = selectionModeKey(scope, query);
+    const listKey = listSelectionKey(scope);
+    let visibleMessages: MessageSummary[] | null = null;
+    let visibleIds: Set<string> | null = null;
+    if (searchActive) {
+      if (searchResult && searchResult.query.trim() === query) {
+        visibleMessages = [...searchResult.localMatches, ...searchResult.remoteMatches];
+        visibleIds = new Set(visibleMessages.map((message) => message.id));
+      }
+    } else if (activeView === 'drafts') {
+      if (metadataReady && listLoadedKey === listKey) {
+        const rows = draftsForAccount(activeAccountId, drafts, serverDrafts);
+        visibleMessages = rows.server;
+        visibleIds = new Set([
+          ...rows.local.map((draft) => localDraftSelectionId(draft.id)),
+          ...rows.server.map((message) => message.id),
+        ]);
+      }
+    } else if (activeView === 'today') {
+      if (listLoadedKey === listKey && todayBriefing) {
+        visibleMessages = [
+          ...todayBriefing.actionMessages,
+          ...todayBriefing.waitingItems.map((item) => item.message),
+          ...todayBriefing.noiseGroups.flatMap((group) => group.messages),
+        ];
+        visibleIds = new Set(visibleMessages.map((message) => message.id));
+      }
+    } else if (listLoadedKey === listKey) {
+      visibleMessages = messages;
+      visibleIds = new Set(messages.map((message) => message.id));
+    }
+
+    const storedId = searchActive ? null : (listMemoryRef.current.get(listKey) ?? null);
+    let rememberedId = storedId;
+    if (!searchActive && activeView === 'drafts' && visibleIds && storedId) {
+      const resolved = rememberedDraftAfterLocalCopy(storedId, drafts, serverDrafts, visibleIds);
+      if (resolved && resolved !== storedId) {
+        listMemoryRef.current.set(listKey, resolved);
+        rememberedId = resolved;
+      }
+    }
+    const selectedId =
+      rememberedId !== storedId && selectedIdRef.current === storedId
+        ? null
+        : selectedIdRef.current;
+    const decision = decideSelection({
+      ready: visibleIds !== null,
+      searchActive,
+      scopeChanged: appliedScopeRef.current !== modeKey,
+      selectedId,
+      rememberedId,
+      visibleIds: visibleIds ?? new Set<string>(),
+      searchPinnedId: searchPinnedRef.current,
+    });
+    if (decision.dropRemembered) listMemoryRef.current.delete(listKey);
+    if (decision.nextSearchPin !== undefined) searchPinnedRef.current = decision.nextSearchPin;
+    if (decision.markApplied) appliedScopeRef.current = modeKey;
+    if (decision.action === 'clear') {
+      if (selectedIdRef.current) clearVisibleSelection();
+    } else if (decision.action === 'load' && decision.loadId) {
+      const localDraftId = localDraftIdFromSelection(decision.loadId);
+      if (localDraftId) {
+        const draft = drafts.find((item) => item.id === localDraftId) ?? null;
+        if (draft) selectLocalDraft(draft, { remember: false });
+        else if (selectedIdRef.current) clearVisibleSelection();
+      } else {
+        const msg = visibleMessages?.find((message) => message.id === decision.loadId) ?? null;
+        // 恢复详情不标已读，避免覆盖用户刚刚手动标成的未读
+        if (msg) void loadDetailRef.current(msg, { remember: false, markRead: false });
+        else if (selectedIdRef.current) clearVisibleSelection();
+      }
+    }
+  }, [
+    activeAccountId,
+    activeFolderId,
+    activeView,
+    clearVisibleSelection,
+    committedSearchQuery,
+    drafts,
+    listLoadedKey,
+    messages,
+    metadataReady,
+    searchResult,
+    selectLocalDraft,
+    serverDrafts,
+    todayBriefing,
+  ]);
 
   const handleSyncAllOrActive = useCallback(async () => {
     if (accounts.length === 0 || syncing) return;
@@ -416,15 +746,10 @@ export function App() {
           setActiveAccountId('all');
           setActiveFolderId(null);
           setActiveView('inbox');
-          setSelectedMessageId(null);
-          setSelectedSummary(null);
-          setMessageDetail(null);
           void refreshMessages({ accountId: 'all', folderId: null, view: 'inbox' });
         } else {
-          if (updated.paused && selectedSummary?.accountId === updated.id) {
-            setSelectedMessageId(null);
-            setSelectedSummary(null);
-            setMessageDetail(null);
+          if (updated.paused && selectedSummary?.accountId === updated.id && selectedMessageId) {
+            dismissSelection([selectedMessageId], 'current');
           }
           void refreshMessages();
         }
@@ -439,7 +764,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : '更新账号暂停状态失败');
       }
     },
-    [activeAccountId, refreshMessages, refreshMetadata, selectedSummary?.accountId, showToast]
+    [activeAccountId, dismissSelection, refreshMessages, refreshMetadata, selectedMessageId, selectedSummary?.accountId, showToast]
   );
 
   const activeFolder = useMemo(
@@ -488,9 +813,12 @@ export function App() {
   ]);
 
   const clearSearch = useCallback(() => {
+    searchSeqRef.current += 1;
     setSearchQuery('');
     setCommittedSearchQuery('');
     setSearchResult(null);
+    setSearchError(null);
+    setSearching(false);
   }, []);
 
   const handleSearchSender = useCallback((query: string) => {
@@ -503,8 +831,11 @@ export function App() {
   const handleSearchQueryChange = useCallback((q: string, isComposing: boolean) => {
     setSearchQuery(q);
     if (!q.trim()) {
+      searchSeqRef.current += 1;
       setCommittedSearchQuery('');
       setSearchResult(null);
+      setSearchError(null);
+      setSearching(false);
       return;
     }
     if (!isComposing) {
@@ -516,25 +847,39 @@ export function App() {
     async (includeRemote: boolean, overrideQuery?: string) => {
       const q = (overrideQuery ?? committedSearchQuery ?? searchQuery).trim();
       if (!q) {
+        searchSeqRef.current += 1;
         setSearchResult(null);
+        setSearchError(null);
+        setSearching(false);
         return;
       }
       if (q !== committedSearchQuery.trim()) {
         setCommittedSearchQuery(q);
       }
+      const seq = ++searchSeqRef.current;
+      const accountId = activeAccountId;
       setSearching(true);
+      setSearchError(null);
       try {
         const res = await mailClient.searchMessages({
-          accountId: activeAccountId,
+          accountId,
           query: q,
           includeRemote,
           limit: 30,
         });
+        if (seq !== searchSeqRef.current || activeQueryRef.current.accountId !== accountId) return;
         setSearchResult(res);
+        setSearchError(null);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '搜索失败');
+        if (seq === searchSeqRef.current) {
+          const text = err instanceof Error ? err.message : '搜索失败';
+          // 同一关键词已经有结果时保留它们；只有根本没拿到结果才进入失败态，避免一直停在「正在检索」
+          setSearchResult((prev) => (prev && prev.query.trim() === q ? prev : null));
+          setSearchError(text);
+          showToast(text);
+        }
       } finally {
-        setSearching(false);
+        if (seq === searchSeqRef.current) setSearching(false);
       }
     },
     [activeAccountId, committedSearchQuery, searchQuery, showToast]
@@ -697,24 +1042,23 @@ export function App() {
       for (const id of messageIds) {
         await mailClient.setLocalArchived(id, true);
       }
+      if (activeQueryRef.current.view !== 'archived') dismissSelection(messageIds, 'current');
       await refreshTodayBriefing();
       showToast(`已将 ${messageIds.length} 封折叠邮件归档（仅本地，服务器原邮件不变）`);
     },
-    [refreshTodayBriefing, showToast]
+    [dismissSelection, refreshTodayBriefing, showToast]
   );
 
   const handleArchiveLocal = useCallback(
     async (messageId: string, archived: boolean) => {
       await mailClient.setLocalArchived(messageId, archived);
-      if (selectedMessageId === messageId && activeView !== 'archived') {
-        setSelectedMessageId(null);
-        setSelectedSummary(null);
-        setMessageDetail(null);
-      }
+      const view = activeQueryRef.current.view;
+      const leaves = archived ? view !== 'archived' : view === 'archived';
+      if (leaves) dismissSelection([messageId], 'current');
       await refreshMessages();
       showToast(archived ? '已仅在本地归档（服务器原邮件保持不变）' : '已取消本地归档');
     },
-    [activeView, refreshMessages, selectedMessageId, showToast]
+    [dismissSelection, refreshMessages, showToast]
   );
 
   const handleBatchArchiveLocal = useCallback(
@@ -726,16 +1070,9 @@ export function App() {
         }
         const idSet = new Set(ids);
         setCheckedMessageIds((prev) => prev.filter((id) => !idSet.has(id)));
-        if (
-          archived &&
-          selectedMessageId &&
-          idSet.has(selectedMessageId) &&
-          activeView !== 'archived'
-        ) {
-          setSelectedMessageId(null);
-          setSelectedSummary(null);
-          setMessageDetail(null);
-        }
+        const view = activeQueryRef.current.view;
+        const leaves = archived ? view !== 'archived' : view === 'archived';
+        if (leaves) dismissSelection(ids, 'current');
         await refreshMessages();
         showToast(
           archived
@@ -746,21 +1083,17 @@ export function App() {
         showToast(err instanceof Error ? err.message : '批量归档失败');
       }
     },
-    [activeView, refreshMessages, selectedMessageId, showToast]
+    [dismissSelection, refreshMessages, showToast]
   );
 
   const handleSnoozeLocal = useCallback(
     async (messageId: string) => {
       await mailClient.setLocalSnoozed(messageId, '明天上午 09:00');
-      if (selectedMessageId === messageId) {
-        setSelectedMessageId(null);
-        setSelectedSummary(null);
-        setMessageDetail(null);
-      }
+      if (activeQueryRef.current.view !== 'snoozed') dismissSelection([messageId], 'current');
       await refreshMessages();
       showToast('已加入本地稍后处理（不影响服务器邮件）');
     },
-    [refreshMessages, selectedMessageId, showToast]
+    [dismissSelection, refreshMessages, showToast]
   );
 
   const handleToggleRead = useCallback(
@@ -793,11 +1126,7 @@ export function App() {
       } else {
         await mailClient.batchDeleteMessages({ messageIds: ids });
       }
-      if (selectedMessageId && ids.includes(selectedMessageId)) {
-        setSelectedMessageId(null);
-        setSelectedSummary(null);
-        setMessageDetail(null);
-      }
+      dismissSelection(ids, 'everywhere');
       setCheckedMessageIds((prev) => prev.filter((id) => !ids.includes(id)));
       setPendingDeleteMsgs([]);
       await refreshMetadata();
@@ -812,7 +1141,7 @@ export function App() {
     } finally {
       setDeleting(false);
     }
-  }, [deleting, pendingDeleteMsgs, refreshMessages, refreshMetadata, selectedMessageId, showToast]);
+  }, [deleting, dismissSelection, pendingDeleteMsgs, refreshMessages, refreshMetadata, showToast]);
 
   const handleBatchSetRead = useCallback(
     async (ids: string[], isRead: boolean) => {
@@ -842,11 +1171,7 @@ export function App() {
           messageIds,
           targetFolderId: targetFolder.id,
         });
-        if (selectedMessageId && messageIds.includes(selectedMessageId)) {
-          setSelectedMessageId(null);
-          setSelectedSummary(null);
-          setMessageDetail(null);
-        }
+        dismissSelection(messageIds, 'current');
         setCheckedMessageIds((prev) => prev.filter((id) => !messageIds.includes(id)));
         setMovingMsgs([]);
         setMoveFilter('');
@@ -863,7 +1188,7 @@ export function App() {
         setMovingBusy(false);
       }
     },
-    [movingBusy, refreshMessages, refreshMetadata, selectedMessageId, showToast]
+    [dismissSelection, movingBusy, refreshMessages, refreshMetadata, showToast]
   );
 
   const handleDropMessagesToFolder = useCallback(
@@ -1232,29 +1557,66 @@ export function App() {
     async (draftId: string) => {
       await mailClient.deleteLocalDraft(draftId);
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
+      dismissSelection([localDraftSelectionId(draftId)], 'everywhere');
       showToast('已删除草稿');
     },
-    [showToast]
+    [dismissSelection, showToast]
   );
 
   const handleOpenServerDraft = useCallback(
     async (messageId: string) => {
+      const seq = ++openServerDraftSeqRef.current;
+      const openedKey = listSelectionKey(activeQueryRef.current);
+      pendingServerDraftRef.current = { messageId };
       try {
         const draft = await mailClient.openServerDraft(messageId);
         await refreshMetadata();
+        const stillCurrent = serverDraftOpenStillCurrent({
+          requestScopeKey: openedKey,
+          currentScopeKey: listSelectionKey(activeQueryRef.current),
+          searchActive: searchActiveRef.current,
+          selectedId: selectedIdRef.current,
+          serverMessageId: messageId,
+          localDraftId: draft.id,
+          requestEpoch: seq,
+          currentEpoch: openServerDraftSeqRef.current,
+        });
+        // 记忆仍指向这封服务器草稿时，改到本地副本。只写当初那份列表。
+        if (listMemoryRef.current.get(openedKey) === messageId) {
+          listMemoryRef.current.set(openedKey, localDraftSelectionId(draft.id));
+        }
+        if (!stillCurrent) {
+          const returnedToSameDraft =
+            !searchActiveRef.current &&
+            listSelectionKey(activeQueryRef.current) === openedKey &&
+            (selectedIdRef.current === messageId ||
+              selectedIdRef.current === localDraftSelectionId(draft.id));
+          if (returnedToSameDraft) selectLocalDraft(draft, { remember: false });
+          return;
+        }
+        pendingServerDraftRef.current = null;
+        selectLocalDraft(draft, { remember: false });
         setComposeCtx({ mode: 'compose', draft });
         setComposeOpen(true);
       } catch (err) {
+        if (seq !== openServerDraftSeqRef.current) return;
         showToast(err instanceof Error ? err.message : '打开服务器草稿失败');
       }
     },
-    [refreshMetadata, showToast]
+    [refreshMetadata, selectLocalDraft, showToast]
   );
 
   const focusSearch = useCallback(() => {
     searchInputRef.current?.focus();
     searchInputRef.current?.select();
   }, []);
+
+  useEffect(() => {
+    const pending = pendingServerDraftRef.current;
+    if (!pending || selectedMessageId === pending.messageId) return;
+    openServerDraftSeqRef.current += 1;
+    pendingServerDraftRef.current = null;
+  }, [selectedMessageId]);
 
   // 响应 macOS 原生菜单栏事件（消除与 WebView 快捷键冲突）
   useEffect(() => {
@@ -1375,29 +1737,57 @@ export function App() {
         });
         setComposeOpen(true);
       } else if (key === 'j' || key === 'k' || key === 'arrowdown' || key === 'arrowup') {
-        // 搜索激活态下中栏展示的是搜索结果，J/K 必须在搜索结果内导航，避免选到屏幕外的旧列表邮件。
-        // 非搜索态：今日聚焦视图用当前视图的可见列表导航（待你行动 → 等 TA 回复 → 噪音组），
-        // 其他视图回退到 messages，避免误用旧收件箱列表打开无关邮件并标为已读。
-        const isSearchNow = committedSearchQuery.trim().length > 0 && searchResult !== null;
-        const navList: MessageSummary[] = isSearchNow
-          ? [...searchResult.localMatches, ...searchResult.remoteMatches]
-          : activeView === 'today' && todayBriefing
+        const goNext = key === 'j' || key === 'arrowdown';
+        const step = (ids: string[]) => {
+          if (ids.length === 0) return -1;
+          const idx = ids.findIndex((id) => id === selectedMessageId);
+          if (idx === -1) return 0;
+          return goNext ? Math.min(idx + 1, ids.length - 1) : Math.max(idx - 1, 0);
+        };
+        // 搜索框里已有关键词时，结果没回来就不能碰到被挡住的文件夹邮件，否则会把它们标成已读。
+        const typedQuery = searchQuery.trim() || committedSearchQuery.trim();
+        if (searchOwnsNavigation(typedQuery)) {
+          if (
+            !searchResult ||
+            !searchResultsReady(committedSearchQuery, searchResult.query, true)
+          ) {
+            return;
+          }
+          const navList = [...searchResult.localMatches, ...searchResult.remoteMatches];
+          const nextIdx = step(navList.map((message) => message.id));
+          if (nextIdx < 0) return;
+          e.preventDefault();
+          void loadMessageDetail(navList[nextIdx]);
+          return;
+        }
+        if (activeView === 'drafts') {
+          const rows = draftsForAccount(activeAccountId, drafts, serverDrafts);
+          const items = [
+            ...rows.local.map((draft) => ({ id: localDraftSelectionId(draft.id), draft, message: null as MessageSummary | null })),
+            ...rows.server.map((message) => ({ id: message.id, draft: null as LocalDraft | null, message })),
+          ];
+          const nextIdx = step(items.map((item) => item.id));
+          if (nextIdx < 0) return;
+          e.preventDefault();
+          const next = items[nextIdx];
+          if (next.draft) selectLocalDraft(next.draft);
+          else if (next.message) void loadMessageDetail(next.message, { markRead: false });
+          return;
+        }
+        // 今日聚焦用当前视图的可见列表；其他视图只用这份列表，避免误开上一份列表的邮件。
+        const navList: MessageSummary[] =
+          activeView === 'today' && todayBriefing
             ? [
                 ...todayBriefing.actionMessages,
                 ...todayBriefing.waitingItems.map((it) => it.message),
                 ...todayBriefing.noiseGroups.flatMap((g) => g.messages),
               ]
-            : messages;
-        if (navList.length === 0) return;
+            : activeView === 'today'
+              ? []
+              : messages;
+        const nextIdx = step(navList.map((message) => message.id));
+        if (nextIdx < 0) return;
         e.preventDefault();
-        const goNext = key === 'j' || key === 'arrowdown';
-        const idx = navList.findIndex((m) => m.id === selectedMessageId);
-        const nextIdx =
-          idx === -1
-            ? 0
-            : goNext
-              ? Math.min(idx + 1, navList.length - 1)
-              : Math.max(idx - 1, 0);
         void loadMessageDetail(navList[nextIdx]);
       } else if (key === 's' && selectedMessageId) {
         e.preventDefault();
@@ -1427,6 +1817,9 @@ export function App() {
     clearSearch,
     committedSearchQuery,
     composeOpen,
+    drafts,
+    selectLocalDraft,
+    serverDrafts,
     focusSearch,
     folderDialog,
     handleArchiveLocal,
@@ -1462,6 +1855,18 @@ export function App() {
   }, [categoryPresets]);
 
   const isSearchActive = committedSearchQuery.trim().length > 0;
+  const openedLocalDraftId = selectedMessageId ? localDraftIdFromSelection(selectedMessageId) : null;
+  const openedLocalDraft = openedLocalDraftId
+    ? drafts.find((draft) => draft.id === openedLocalDraftId) ?? null
+    : null;
+  const scopedDrafts = draftsForAccount(activeAccountId, drafts, serverDrafts);
+  const listScrollToken = isSearchActive
+    ? `search:${committedSearchQuery}:${searchResult?.query ?? ''}:${
+        searchResult ? searchResult.localMatches.length + searchResult.remoteMatches.length : 0
+      }`
+    : activeView === 'drafts'
+      ? `drafts:${listLoadedKey ?? ''}:${activeAccountId}:${draftScrollIdentity(activeAccountId, drafts, serverDrafts)}`
+      : `${listLoadedKey ?? ''}:${scopeKey}:${listLoadError ?? ''}`;
   const hasBlockingModal =
     settingsOpen ||
     composeOpen ||
@@ -1480,12 +1885,7 @@ export function App() {
         activeFolderId={activeFolderId}
         accounts={accounts}
         folders={folders}
-        draftCount={
-          drafts.length +
-          serverDrafts.filter(
-            (m) => !drafts.some((d) => d.remoteId && d.remoteId === m.remoteId)
-          ).length
-        }
+        draftCount={scopedDrafts.local.length + scopedDrafts.server.length}
         cacheStats={cacheStats}
         syncing={syncing}
         searchInputRef={searchInputRef}
@@ -1568,8 +1968,10 @@ export function App() {
               data={todayBriefing}
               accountId={activeAccountId}
               loading={briefingLoading}
+              loadError={listLoadedKey === scopeKey ? null : listLoadError}
               triaging={aiTriaging}
               selectedMessageId={selectedMessageId}
+              scrollToken={listScrollToken}
               onSelectMessage={(msg) => void loadMessageDetail(msg)}
               onRunTriage={(force) => void handleRunAITriage(force)}
               onRefresh={() => void refreshTodayBriefing()}
@@ -1582,6 +1984,7 @@ export function App() {
           ) : (
           <MailListPane
             activeView={activeView}
+            activeAccountId={activeAccountId}
             activeFolder={activeFolder}
             accounts={accounts}
             messages={messages}
@@ -1592,9 +1995,14 @@ export function App() {
             checkedMessageIds={checkedMessageIds}
             searchQuery={committedSearchQuery}
             searchResult={searchResult}
+            searchError={searchError}
             searching={searching}
             loadingOlder={loadingOlder}
             syncHint={syncHint}
+            scrollToken={listScrollToken}
+            listLoading={!searchOn && activeView !== 'drafts' && listLoadedKey !== scopeKey && !listLoadError}
+            listLoadError={!searchOn && activeView !== 'drafts' && listLoadedKey !== scopeKey ? listLoadError : null}
+            onRetryList={() => void refreshMessages()}
             onRunSearch={(includeRemote) => void handleRunSearch(includeRemote)}
             onClearSearch={clearSearch}
             onSelectMessage={(msg) => void loadMessageDetail(msg)}
@@ -1613,6 +2021,7 @@ export function App() {
             onQuickForward={(msg) => handleOpenForward(msg)}
             onLoadOlder={() => void handleLoadOlder()}
             onOpenDraft={(draft) => {
+              selectLocalDraft(draft);
               setComposeCtx({
                 mode: draft.replyToMessageId ? 'reply' : 'compose',
                 replyToMessageId: draft.replyToMessageId,
@@ -1620,7 +2029,11 @@ export function App() {
               });
               setComposeOpen(true);
             }}
-            onOpenServerDraft={(messageId) => void handleOpenServerDraft(messageId)}
+            onOpenServerDraft={(messageId) => {
+              const msg = serverDrafts.find((item) => item.id === messageId);
+              if (msg) void loadMessageDetail(msg, { markRead: false });
+              void handleOpenServerDraft(messageId);
+            }}
             onDeleteDraft={(id) => void handleDeleteDraft(id)}
             onOpenConnectAccount={() => {
               setSettingsSection('accounts');
@@ -1668,6 +2081,16 @@ export function App() {
           <MailDetailPane
             selectedSummary={selectedSummary}
             detail={messageDetail}
+            openedDraft={openedLocalDraft}
+            onEditDraft={(draft) => {
+              selectLocalDraft(draft);
+              setComposeCtx({
+                mode: draft.replyToMessageId ? 'reply' : 'compose',
+                replyToMessageId: draft.replyToMessageId,
+                draft,
+              });
+              setComposeOpen(true);
+            }}
             account={activeAccountForDetail}
             categoryPresets={categoryPresets}
             categoryColorMap={categoryColorMap}
@@ -1735,12 +2158,12 @@ export function App() {
           void refreshMessages({ accountId: acc.id, folderId: null, view: 'inbox' });
         }}
         onAccountRemoved={(accId) => {
+          forgetAccountSelections(listMemoryRef.current, accId);
+          const open = selectedSummaryRef.current;
+          if (open?.accountId === accId) dismissSelection([open.id], 'everywhere');
           if (activeAccountId === accId) {
             setActiveAccountId('all');
           }
-          setSelectedMessageId(null);
-          setSelectedSummary(null);
-          setMessageDetail(null);
           void refreshMetadata();
           void refreshMessages();
         }}
@@ -1752,15 +2175,11 @@ export function App() {
             setActiveAccountId('all');
             setActiveFolderId(null);
             setActiveView('inbox');
-            setSelectedMessageId(null);
-            setSelectedSummary(null);
-            setMessageDetail(null);
             void refreshMessages({ accountId: 'all', folderId: null, view: 'inbox' });
           } else {
-            if (updated.paused && selectedSummary?.accountId === updated.id) {
-              setSelectedMessageId(null);
-              setSelectedSummary(null);
-              setMessageDetail(null);
+            const open = selectedSummaryRef.current;
+            if (updated.paused && open?.accountId === updated.id) {
+              dismissSelection([open.id], 'current');
             }
             void refreshMessages();
           }
