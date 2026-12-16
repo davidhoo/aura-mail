@@ -53,6 +53,7 @@ import {
   formatMailTime,
   getCategoryChipStyle,
   isDesktopRuntime,
+  LocalDraft,
   mailClient,
   MessageDetail,
   MessageSummary,
@@ -87,6 +88,8 @@ import { copyTextToClipboard } from '../utils/clipboard';
 interface MailDetailPaneProps {
   selectedSummary: MessageSummary | null;
   detail: MessageDetail | null;
+  openedDraft?: LocalDraft | null;
+  onEditDraft?: (draft: LocalDraft) => void;
   account?: Account;
   categoryPresets?: CategoryPreset[];
   categoryColorMap?: Record<string, string>;
@@ -480,6 +483,8 @@ function buildSafeIframeDoc(
 export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   selectedSummary,
   detail,
+  openedDraft = null,
+  onEditDraft,
   account,
   categoryPresets = [],
   categoryColorMap,
@@ -855,6 +860,39 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   );
 
   if (!selectedSummary) {
+    if (openedDraft) {
+      return (
+        <div className="flex h-full flex-col bg-white/70">
+          <div className="native-titlebar-height app-drag-region shrink-0 border-b border-black/[0.04]" />
+          <div className="flex min-h-0 flex-1 flex-col px-8 py-6">
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-blue-600">草稿</p>
+                <h2 className="mt-1 truncate text-[18px] font-semibold text-zinc-900">
+                  {openedDraft.subject || '（无主题草稿）'}
+                </h2>
+                <p className="mt-1 truncate text-[12.5px] text-zinc-500">
+                  收件人：{openedDraft.to || '未填写'}
+                </p>
+              </div>
+              {onEditDraft && (
+                <button
+                  type="button"
+                  onClick={() => onEditDraft(openedDraft)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-zinc-900 px-3 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-zinc-800"
+                >
+                  <PenLine className="h-3.5 w-3.5" />
+                  <span>继续编辑</span>
+                </button>
+              )}
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-800">
+              {openedDraft.body || '（空白正文）'}
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col bg-white/70">
         <div className="native-titlebar-height app-drag-region shrink-0 border-b border-black/[0.04]" />
