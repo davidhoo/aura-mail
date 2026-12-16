@@ -10,55 +10,68 @@ on:
         description: '要发布的 Git Tag（例如 v0.1.0）'
         required: true
         type: string
+      include_intel:
+        description: '是否同时构建 Intel (amd64) 安装包（默认仅构建 Apple Silicon arm64 以节省 macOS 免费额度）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   release-macos:
     name: 构建并发布 macOS Release
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
-      - name: 确定发布 Tag 与版本号
+      - name: 确定发布 Tag、版本号与构建架构
         id: meta
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.tag }}"
+            INCLUDE_INTEL="${{ inputs.include_intel }}"
           else
             TAG="${GITHUB_REF_NAME}"
+            INCLUDE_INTEL="false"
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "include_intel=${INCLUDE_INTEL}" >> "$GITHUB_OUTPUT"
 
       - name: 检出完整历史
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
       - name: 安装 Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: 安装 pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: 安装前端依赖
         run: pnpm install --frozen-lockfile
 
-      - name: 运行质量校验（go vet / go test / pnpm build）
+      - name: 运行质量校验与前端构建（go vet / go test / pnpm build）
         run: |
           go vet ./...
           go test -count=1 ./...
@@ -98,23 +111,31 @@ jobs:
             echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 构建并打包 Apple Silicon (arm64) 与 Intel (amd64)
+      - name: 构建并打包 Apple Silicon (arm64)
         shell: bash
         run: |
           chmod +x scripts/package-macos.sh scripts/generate-release-notes.sh
           ./scripts/package-macos.sh arm64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
+
+      - name: 构建并打包 Intel (amd64，仅手动勾选时执行)
+        if: steps.meta.outputs.include_intel == 'true'
+        shell: bash
+        run: |
           ./scripts/package-macos.sh amd64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
 
       - name: 生成 SHA256 校验清单
         shell: bash
         run: |
-          (cd release && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          (cd release && shopt -s nullglob && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
       - name: 生成中文更新日志
         shell: bash
         run: |
-          ./scripts/generate-release-notes.sh "${{ steps.meta.outputs.tag }}" "${{ steps.sign.outputs.mode }}" > release/RELEASE_NOTES.md
+          ./scripts/generate-release-notes.sh \
+            "${{ steps.meta.outputs.tag }}" \
+            "${{ steps.sign.outputs.mode }}" \
+            "${{ steps.meta.outputs.include_intel }}" > release/RELEASE_NOTES.md
           cat release/RELEASE_NOTES.md
 
       - name: 发布 GitHub Release 并上传产物
@@ -122,15 +143,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
           TAG="${{ steps.meta.outputs.tag }}"
+          FILES=(release/*.dmg release/*.zip release/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --title "Aura Mail ${TAG}" \
               --notes-file release/RELEASE_NOTES.md
-            gh release upload "$TAG" release/*.dmg release/*.zip release/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "${FILES[@]}" --clobber
           else
             gh release create "$TAG" \
-              release/*.dmg release/*.zip release/SHA256SUMS.txt \
+              "${FILES[@]}" \
               --title "Aura Mail ${TAG}" \
               --notes-file release/RELEASE_NOTES.md
           fi

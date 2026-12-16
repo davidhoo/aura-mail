@@ -21,9 +21,9 @@
    ```
 
 流水线会自动完成：
-1. 在 `macos-15` Runner 运行 `go vet`、`go test` 与 `pnpm build`；
+1. 在 `macos-15` Runner 运行 `go vet`、`go test` 与 `pnpm build`（日常 Push/PR 的 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 已运行在 `ubuntu-latest`，以节省 macOS 10x 免费额度并避免排队）；
 2. 导入固定代码签名证书（若未配置 Secrets 则优雅回退为 Ad-Hoc 签名）；
-3. 分别构建 **Apple Silicon (`darwin/arm64`)** 与 **Intel (`darwin/amd64`)** 两个架构的 `Aura Mail.app`，执行 `codesign --verify --deep --strict` 校验，并生成标准 `.dmg` 与 `.zip`；
+3. 默认构建 **Apple Silicon (`darwin/arm64`)** 架构的 `Aura Mail.app`，执行 `codesign --verify --deep --strict` 校验，并生成标准 `.dmg` 与 `.zip`（**Intel `darwin/amd64`** 默认不在 Tag 自动发布中构建，以节省免费额度；如需同时产出 Intel 安装包，可在 GitHub Actions 手动运行 `Release macOS` 并勾选 `include_intel`）；
 4. 生成 `SHA256SUMS.txt` 校验清单；
 5. 通过 [`scripts/generate-release-notes.sh`](../scripts/generate-release-notes.sh) 生成中文更新日志（优先读取 `CHANGELOG.md` 对应版本，若缺失则自动按上一 Tag 至今的提交记录分类汇总）；
 6. 创建（或幂等更新）GitHub Release 并上传全部产物。

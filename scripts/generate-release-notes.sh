@@ -6,9 +6,18 @@ set -euo pipefail
 # 2. 若 CHANGELOG.md 中无对应版本节，则按上一个 Tag 至当前 Tag 的提交记录自动分类生成；
 # 3. 底部统一附加安装方式、代码签名说明与 SHA256 校验指引。
 
-TAG="${1:?用法: $0 <tag> [sign_mode]}"
+TAG="${1:?用法: $0 <tag> [sign_mode] [include_intel]}"
 SIGN_MODE="${2:-ad-hoc}"
+INCLUDE_INTEL="${3:-auto}"
 VERSION="${TAG#v}"
+
+if [[ "$INCLUDE_INTEL" == "auto" ]]; then
+  if [[ -f "release/aura-mail-${VERSION}-amd64.dmg" || -f "release/aura-mail-${VERSION}-amd64.zip" ]]; then
+    INCLUDE_INTEL="true"
+  else
+    INCLUDE_INTEL="false"
+  fi
+fi
 
 extract_from_changelog() {
   local ver="$1"
@@ -101,10 +110,27 @@ cat <<EOF
 | 架构 | 适用机型 | 推荐安装包 |
 | :--- | :--- | :--- |
 | **Apple Silicon (\`arm64\`)** | M1–M6 等 Apple Silicon 系列 Mac | \`aura-mail-${VERSION}-arm64.dmg\`（或 \`.zip\`） |
+EOF
+
+if [[ "$INCLUDE_INTEL" == "true" ]]; then
+  cat <<EOF
 | **Intel (\`amd64\`)** | x86_64 Intel Mac | \`aura-mail-${VERSION}-amd64.dmg\`（或 \`.zip\`） |
+EOF
+fi
+
+cat <<EOF
 
 - 安装方式：双击 \`.dmg\` 并将 **Aura Mail.app** 拖入 **Applications（应用程序）** 目录即可。
 - 校验文件完整性：下载 \`SHA256SUMS.txt\` 后运行 \`shasum -a 256 -c SHA256SUMS.txt\`。
+EOF
+
+if [[ "$INCLUDE_INTEL" != "true" ]]; then
+  cat <<'EOF'
+- **Intel Mac（x86_64）说明**：为节省开源 CI 免费额度，默认 Tag 发布仅预构建 Apple Silicon（`arm64`）；如需 Intel 安装包，可在 GitHub Actions 手动运行 `Release macOS` 并勾选 `include_intel`，或按 README 在本地源码构建。
+EOF
+fi
+
+cat <<EOF
 
 ### 🔐 签名与首次打开提示
 
