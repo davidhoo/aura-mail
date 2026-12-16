@@ -34,6 +34,19 @@
   }
 }
 
+/* 正文 iframe 不能跟着 #root 的 zoom 被当成位图缩放。
+   WebKit 会把 iframe 单独栅格化，再乘上祖先的 zoom。非整数缩放（舒适 1.07 / 大 1.14）
+   在 1x 外接屏上会把笔画抹虚；MacBook Retina 像素密度高，同样的缩放看不出来。
+   在 iframe 上反向 zoom，使这一层有效缩放回到 1，文字按设备像素重绘。
+   宽高乘回系数，抵消反向 zoom 对边框盒的缩小，仍然铺满正文区。 */
+.mail-body-iframe {
+  zoom: calc(1 / var(--aura-ui-zoom, 1));
+  width: calc(100% * var(--aura-ui-zoom, 1));
+  height: calc(100% * var(--aura-ui-zoom, 1));
+  border: 0;
+  background: #fff;
+}
+
 /* 仅在 2x 及以上高分屏使用灰度字体平滑；1x 屏沿用 macOS 系统默认抗锯齿与字体加重，
    避免关闭次像素/笔画平滑后中文与正文字形变细、发虚。text-rendering 保持默认 auto。 */
 @media (min-resolution: 2dppx) {
