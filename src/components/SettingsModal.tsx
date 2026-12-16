@@ -47,6 +47,7 @@ import {
   SyncSettings,
 } from '../services/mailClient';
 import { SettingsSection } from './MailSidebar';
+import { useRemoteImageSettings } from '../services/remoteImages';
 import { isRichHtmlSignature, sanitizeSignatureHtml } from '../utils/signatureHtml';
 
 /** 富文本邮件签名编辑器：支持直接从 Apple Mail / Outlook / 网页粘贴带颜色、字号、表格和图片的签名，并可切 HTML 源码微调。 */
@@ -812,6 +813,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToast,
 }) => {
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [remoteImages, updateRemoteImages] = useRemoteImageSettings();
   const [adding, setAdding] = useState(false);
   const [connectMode, setConnectMode] = useState<ConnectMode>('eas');
   const [showAdvancedConnect, setShowAdvancedConnect] = useState(false);
@@ -2184,6 +2186,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 ))}
+                <div className="flex items-center justify-between gap-5 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                  <div>
+                    <div className="text-[13px] font-semibold text-zinc-900">
+                      允许所有邮件加载远程图片
+                    </div>
+                    <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+                      关闭时，含远程图片的邮件会单独提示。点过「加载此邮件图片」的邮件，下次打开会自动加载。开启后，阅读、打印和导出 PDF
+                      都会请求邮件中的 http/https 图片，发件人可能据此知道你打开了邮件。随邮件附带的图片始终显示。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={remoteImages.loadAll}
+                    aria-label="允许所有邮件加载远程图片"
+                    onClick={() => updateRemoteImages({ loadAll: !remoteImages.loadAll })}
+                    className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                      remoteImages.loadAll ? 'bg-blue-600' : 'bg-zinc-300'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        remoteImages.loadAll ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
             )}
 

@@ -8,6 +8,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { TodayBriefingPane } from './components/TodayBriefingPane';
 import { FLOATING_HOST_ID, Portal, Z_LAYER } from './components/FloatingLayer';
 import { useCommandHints } from './hooks/useCommandHints';
+import { isRemoteImagesAllowedForMessage, loadRemoteImageSettings } from './services/remoteImages';
 import { loadTypographySettings } from './services/typography';
 import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
 import { useListPaneWidth } from './hooks/useListPaneWidth';
@@ -997,11 +998,13 @@ export function App() {
       try {
         const detail = await mailClient.getMessageDetail(msg.id);
         const typography = loadTypographySettings();
+        const allowRemoteImages =
+          loadRemoteImageSettings().loadAll || isRemoteImagesAllowedForMessage(detail.id);
         if (isDesktopRuntime()) {
-          const html = buildPrintableMailHtml(detail, false, typography);
+          const html = buildPrintableMailHtml(detail, allowRemoteImages, typography);
           await mailClient.printMailHTML(detail.subject || msg.subject || '邮件打印', html);
         } else {
-          printMailDetail(detail, false);
+          printMailDetail(detail, allowRemoteImages);
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打印邮件失败');
