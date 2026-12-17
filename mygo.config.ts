@@ -10,6 +10,13 @@ export default {
   frontendDist: "dist",
   bindings: "mygo.ts",
   out: "build",
+  updates: {
+    publicKey: "AKWoZzL/E9qP9j27euGZpflM231QcJKFniRLry5DOCs=",
+    github: "liuweifeng/aura-mail",
+    tagPrefix: "v",
+    changelog: "CHANGELOG.md",
+    deltas: 3,
+  },
   macos: {
     infoPlist: {
       CFBundleDevelopmentRegion: "zh-Hans",

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   ExternalLink,
   HardDrive,
   HelpCircle,
@@ -23,6 +24,8 @@ import {
 import { AccountConfigCard } from './AccountConfigCard';
 import { AISettingsPanel } from './AISettingsPanel';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { UpdateSettingsPanel } from './UpdateSettingsPanel';
+import type { UseUpdaterResult } from '../hooks/useUpdater';
 import {
   Account,
   CacheStats,
@@ -44,6 +47,7 @@ interface SettingsModalProps {
   initialSection: SettingsSection;
   accounts: Account[];
   cacheStats: CacheStats;
+  updater: UseUpdaterResult;
   onClose: () => void;
   onAccountAdded: (account: Account) => void;
   onAccountRemoved: (accountId: string) => void;
@@ -60,6 +64,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialSection,
   accounts,
   cacheStats,
+  updater,
   onClose,
   onAccountAdded,
   onAccountRemoved,
@@ -353,6 +358,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'appearance', label: '外观与字体', icon: <Type className="h-4 w-4" /> },
     { id: 'cache', label: '同步与空间', icon: <HardDrive className="h-4 w-4" /> },
     { id: 'safety', label: '隐私与安全', icon: <ShieldCheck className="h-4 w-4" /> },
+    { id: 'updates', label: '软件更新', icon: <Download className="h-4 w-4" /> },
   ];
 
   return (
@@ -427,6 +433,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   '管理新邮件提醒频率、桌面通知与本地缓存空间（仅按需下载，不爆盘）'}
                 {section === 'safety' &&
                   '所有删除均进废纸篓可恢复，密码仅存系统钥匙串，AI 绝不自动发信'}
+                {section === 'updates' &&
+                  '从 GitHub Releases 检查新版本，查看中文更新日志并安装经签名校验的更新'}
               </p>
             </div>
             <button
@@ -1477,6 +1485,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Tab 3: AI 双层推理引擎配置 */}
             {section === 'ai-roadmap' && <AISettingsPanel onToast={onToast} />}
+
+            {/* Tab 4: 应用内自动更新 */}
+            {section === 'updates' && <UpdateSettingsPanel updater={updater} onToast={onToast} />}
           </div>
         </div>
       </div>

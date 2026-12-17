@@ -45,6 +45,17 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "include_intel=${INCLUDE_INTEL}" >> "$GITHUB_OUTPUT"
 
+      - name: 校验自动更新签名密钥 Secrets
+        shell: bash
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+            echo "::error::缺少仓库 Secret MYGO_UPDATER_PRIVATE_KEY，无法生成签名更新包与更新清单" >&2
+            exit 1
+          fi
+          echo "已检测到更新签名私钥 Secret（内容不打印）"
+
       - name: 检出完整历史
         uses: actions/checkout@v7
         with:
@@ -113,6 +124,9 @@ jobs:
 
       - name: 构建并打包 Apple Silicon (arm64)
         shell: bash
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           chmod +x scripts/package-macos.sh scripts/generate-release-notes.sh
           ./scripts/package-macos.sh arm64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
@@ -120,13 +134,16 @@ jobs:
       - name: 构建并打包 Intel (amd64，仅手动勾选时执行)
         if: steps.meta.outputs.include_intel == 'true'
         shell: bash
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/package-macos.sh amd64 "${{ steps.meta.outputs.version }}" "${{ steps.sign.outputs.identity }}" release
 
       - name: 生成 SHA256 校验清单
         shell: bash
         run: |
-          (cd release && shopt -s nullglob && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          (cd release && shopt -s nullglob && shasum -a 256 *.dmg *.zip *.tar.gz *.delta > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
 
       - name: 生成中文更新日志
@@ -138,25 +155,39 @@ jobs:
             "${{ steps.meta.outputs.include_intel }}" > release/RELEASE_NOTES.md
           cat release/RELEASE_NOTES.md
 
-      - name: 发布 GitHub Release 并上传产物
+      - name: 发布 GitHub Release 并上传产物（更新清单最后上传）
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           TAG="${{ steps.meta.outputs.tag }}"
-          FILES=(release/*.dmg release/*.zip release/SHA256SUMS.txt)
+          ASSETS=(release/*.dmg release/*.zip release/SHA256SUMS.txt release/*.tar.gz release/*.delta)
+          MANIFESTS=(release/update-*.json)
+          if [[ ${#MANIFESTS[@]} -eq 0 ]]; then
+            echo "::error::未找到更新清单 update-*.json，拒绝发布不完整的自动更新产物" >&2
+            exit 1
+          fi
+          IS_DRAFT="false"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
             gh release edit "$TAG" \
               --title "Aura Mail ${TAG}" \
               --notes-file release/RELEASE_NOTES.md
-            gh release upload "$TAG" "${FILES[@]}" --clobber
           else
             gh release create "$TAG" \
-              "${FILES[@]}" \
+              --draft \
               --title "Aura Mail ${TAG}" \
               --notes-file release/RELEASE_NOTES.md
+            IS_DRAFT="true"
           fi
+          # 先上传安装包与更新归档/增量包，最后上传更新清单，确保 App 读到清单时被引用文件已全部就绪
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          gh release upload "$TAG" "${MANIFESTS[@]}" --clobber
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            gh release edit "$TAG" --draft=false
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort
 
       - name: 清理临时 Keychain 与证书文件
         if: always()

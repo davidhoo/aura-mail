@@ -91,7 +91,13 @@ Aura Mail 采用 **MyGo（纯 Go 零 CGO 原生桌面框架 + macOS WKWebView）
 
 ---
 
-## 五、后续演进规划
+## 五、应用内自动更新
+
+- **更新源与签名**：`mygo.config.ts` 的 `updates` 把固定更新源（`liuweifeng/aura-mail` 的 GitHub Releases，`tagPrefix: "v"`）与 Ed25519 公钥编入应用；`mygo build` 使用 CI 中的 `MYGO_UPDATER_PRIVATE_KEY` 对更新归档/增量包签名并生成 `update-darwin-<arch>.json` 清单，更新日志取自 `CHANGELOG.md` 对应版本段落。
+- **后端服务（`update_service.go`）**：绑定 `UpdaterService` 封装 `mygo.Updater`，提供 `GetStatus` / `Check` / `DownloadAndInstall` / `RestartToUpdate`，通过 `update:progress` 事件广播下载进度，并把 mygo 的英文技术错误映射为清晰中文提示；安装失败不影响旧版本，新版本首次启动失败由 mygo 自动回滚。
+- **前端体验**：`useUpdater` 管理启动后静默检查（可在设置中关闭）、手动检查、进度与安装重启；设置页「软件更新」面板展示当前版本、检查结果、中文更新日志与下载/安装进度，原生菜单提供「检查更新…」入口。更新包仅在签名与完整性校验通过后才会替换 `.app`，替换在应用退出后完成并自动重启。
+
+## 六、后续演进规划
 
 - **更多邮箱协议**：扩展 Gmail API (OAuth 2.0) 与 JMAP (RFC 8620) 适配器。IMAP 已覆盖 IDLE、XOAUTH2、分类关键字与会议回执。
 - **Local MCP Server**：在客户端内托管仅绑定 `127.0.0.1` 的受控 MCP Server（Bearer Token + Origin 校验 + PII 脱敏 + HR 敏感拦截 + 审计日志 + 永久 Draft-Only），面向本机编码/办公 Agent 提供结构化邮件上下文。

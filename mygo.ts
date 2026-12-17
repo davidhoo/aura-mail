@@ -694,6 +694,35 @@ export interface UpdateAccountProfileInput {
   readOnlyMode: boolean;
 }
 
+/** UpdateInfo 描述检测到的新版本及其更新日志（中文 Markdown，来源于 CHANGELOG.md 对应版本段落）。 */
+export interface UpdateInfo {
+  version: string;
+  notes: string;
+  date?: string;
+}
+
+/** UpdateProgressEvent 是更新包下载进度事件（总量未知时为 0）。 */
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+/** UpdateStatus 汇总当前版本、自动更新能力与最近一次检查结果。 */
+export interface UpdateStatus {
+  currentVersion: string;
+  /** Enabled 表示当前构建与安装位置支持应用内自动更新（开发构建/只读位置为 false）。 */
+  enabled: boolean;
+  disabledReason?: string;
+  /** Available 表示检测到可安装的新版本。 */
+  available: boolean;
+  update?: UpdateInfo;
+  checkedAt: number;
+  rolledBack?: string;
+  /** InstalledVersion 非空表示新版本已下载并通过签名校验，等待重启生效。 */
+  installedVersion?: string;
+}
+
 /** UpdateSyncPolicyInput 用于更新账号的滑动同步时间窗与正文 LRU 缓存上限。 */
 export interface UpdateSyncPolicyInput {
   accountId: string;
@@ -884,6 +913,24 @@ export const MailService = {
   updateSyncSettings: bind<[SyncSettings], SyncSettings>("MailService.UpdateSyncSettings", (settings: SyncSettings) => [settings]),
 } as const;
 
+/**
+ * UpdaterService 向前端提供应用内自动更新：检查 GitHub Releases 上的签名更新清单、展示中文更新日志、
+ * 下载并校验签名后安装，最后由界面重启到新版本。更新源固定为 mygo.config.ts 中配置的仓库。
+ */
+export const UpdaterService = {
+  /** Check 从 GitHub Releases 检查是否有比当前版本更新的签名版本；返回最新状态，失败时返回中文错误。 */
+  check: bind<[], UpdateStatus>("UpdaterService.Check", () => []),
+  /**
+   * DownloadAndInstall 下载当前检测到的新版本，校验签名与完整性后安装；成功后需调用 RestartToUpdate 重启生效。
+   * 安装失败不会修改当前应用，旧版本仍可正常使用，可再次调用重试。
+   */
+  downloadAndInstall: bind<[], void>("UpdaterService.DownloadAndInstall", () => []),
+  /** GetStatus 返回当前版本、自动更新能力与最近一次检查结果（不发起网络请求）。 */
+  getStatus: bind<[], UpdateStatus>("UpdaterService.GetStatus", () => []),
+  /** RestartToUpdate 重启应用以启用已安装的新版本；未安装任何更新时为空操作。 */
+  restartToUpdate: bind<[], void>("UpdaterService.RestartToUpdate", () => []),
+} as const;
+
 // ---- Events ----
 
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
@@ -894,4 +941,6 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
+  /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */
+  updateProgress: event<UpdateProgressEvent>("update:progress"),
 } as const;

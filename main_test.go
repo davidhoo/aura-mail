@@ -38,3 +38,22 @@ func TestBuildMainWindowOptionsDefaultsTo100PercentPageZoom(t *testing.T) {
 		t.Errorf("主窗口应加载应用根页面，实际 %q", opts.URL)
 	}
 }
+
+func TestBuildAppMenuHasCheckUpdatesItem(t *testing.T) {
+	menu := buildAppMenu()
+	for _, item := range menu.Items() {
+		for _, sub := range item.Submenu {
+			if sub.ID != "app-check-updates" {
+				continue
+			}
+			if sub.Label != "检查更新…" {
+				t.Fatalf("检查更新菜单项文案应为「检查更新…」，实际 %q", sub.Label)
+			}
+			if sub.Click == nil {
+				t.Fatal("检查更新菜单项缺少点击回调")
+			}
+			return
+		}
+	}
+	t.Fatal("应用菜单缺少「检查更新…」入口")
+}

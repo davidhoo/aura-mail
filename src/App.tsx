@@ -12,6 +12,7 @@ import { isRemoteImagesAllowedForMessage, loadRemoteImageSettings } from './serv
 import { loadTypographySettings } from './services/typography';
 import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
 import { useListPaneWidth } from './hooks/useListPaneWidth';
+import { useUpdater } from './hooks/useUpdater';
 import {
   Account,
   AttachmentMeta,
@@ -272,6 +273,20 @@ export function App() {
     const timer = window.setTimeout(() => setToast(null), 3600);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // 应用内自动更新：启动后静默检查（可关闭），设置页与原生菜单共用同一状态
+  const updater = useUpdater({
+    onUpdateFound: (next) => {
+      if (next.update) {
+        showToast(
+          `发现新版本 v${next.update.version}，可在「设置 → 软件更新」中查看更新日志并安装`
+        );
+      }
+    },
+    onRolledBack: (version) => {
+      showToast(`上次更新到 v${version} 未能正常启动，已自动回滚，当前版本可正常使用`);
+    },
+  });
 
   const refreshMetadata = useCallback(async () => {
     try {
@@ -1639,9 +1654,14 @@ export function App() {
         case 'search':
           focusSearch();
           break;
+        case 'check-updates':
+          setSettingsSection('updates');
+          setSettingsOpen(true);
+          void updater.checkForUpdates();
+          break;
       }
     });
-  }, [focusSearch, handleSyncAllOrActive]);
+  }, [focusSearch, handleSyncAllOrActive, updater.checkForUpdates]);
 
   // 键盘优先审阅流（仅处理非输入框状态，兼容中文输入法组合态，且与原生菜单协同）
   useEffect(() => {
@@ -2148,6 +2168,7 @@ export function App() {
         initialSection={settingsSection}
         accounts={accounts}
         cacheStats={cacheStats}
+        updater={updater}
         onClose={() => setSettingsOpen(false)}
         onAccountAdded={(acc) => {
           activeQueryRef.current = { accountId: acc.id, folderId: null, view: 'inbox' };
