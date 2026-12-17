@@ -2076,6 +2076,7 @@ func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	defer tx.Rollback()
 
 	// 纯 EWS 的 FindItem 只有 DisplayTo，邮箱是空串。已回填的 to/cc 含 @ 时，不用空地址覆盖；发件人邮箱不走这层保护。
+	// 已有邮件的 folder_id 不被空值清掉。搜索路径另外禁止把非空文件夹改写成收件箱。
 	stmt, err := tx.Prepare(`
 INSERT INTO messages (
 	id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
@@ -2084,7 +2085,7 @@ INSERT INTO messages (
 	local_archived, local_snoozed_until, body_cached, source
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id, remote_id) DO UPDATE SET
-	folder_id = excluded.folder_id,
+	folder_id = CASE WHEN excluded.folder_id != '' THEN excluded.folder_id ELSE messages.folder_id END,
 	eas_remote_id = CASE WHEN excluded.eas_remote_id != '' THEN excluded.eas_remote_id ELSE messages.eas_remote_id END,
 	conversation_id = excluded.conversation_id,
 	conversation_guid = CASE WHEN excluded.conversation_guid != '' THEN excluded.conversation_guid ELSE messages.conversation_guid END,
@@ -2404,7 +2405,7 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				if _, err := tx.Exec(`
 UPDATE messages
 SET remote_id = ?,
-	folder_id = ?,
+	folder_id = CASE WHEN ? != '' THEN ? ELSE folder_id END,
 	conversation_id = ?,
 	conversation_guid = CASE WHEN ? != '' THEN ? ELSE conversation_guid END,
 	internet_message_id = CASE WHEN ? != '' THEN ? ELSE internet_message_id END,
@@ -2424,7 +2425,7 @@ SET remote_id = ?,
 	meeting_json = CASE WHEN ? != '' THEN ? ELSE meeting_json END,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
 WHERE id = ?`,
-					m.RemoteID, m.FolderID, m.ConversationID, convGUID, convGUID,
+					m.RemoteID, m.FolderID, m.FolderID, m.ConversationID, convGUID, convGUID,
 					m.InternetMessageID, m.InternetMessageID,
 					m.Subject, m.SenderName, m.SenderEmail, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON),
 					m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
@@ -2542,6 +2543,30 @@ LIMIT ? OFFSET ?`, whereClause)
 		result = append(result, m)
 	}
 	return result, rows.Err()
+}
+
+// messageFolderID 按远端 id 或本地 id 读取已入库邮件的文件夹。folder_id 为空视为未找到。
+func (s *MailStore) messageFolderID(accountID, remoteID, messageID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var folderID string
+	if strings.TrimSpace(accountID) != "" && strings.TrimSpace(remoteID) != "" {
+		err := s.db.QueryRow(
+			`SELECT folder_id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`,
+			accountID, remoteID,
+		).Scan(&folderID)
+		if err == nil && strings.TrimSpace(folderID) != "" {
+			return folderID, true
+		}
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return "", false
+	}
+	err := s.db.QueryRow(`SELECT folder_id FROM messages WHERE id = ?`, messageID).Scan(&folderID)
+	if err != nil || strings.TrimSpace(folderID) == "" {
+		return "", false
+	}
+	return folderID, true
 }
 
 func (s *MailStore) GetMessageSummary(messageID string) (MessageSummary, error) {

@@ -3556,6 +3556,85 @@ func ewsContactSearchFolders(folders []Folder, inboxFolderID string) []EWSSearch
 	return scopes
 }
 
+// ewsSearchFolderSpec 把 EWS 检索范围映射到本地文件夹类型。只处理已发送和归档，不把它们当成收件箱。
+func ewsSearchFolderSpec(distinguishedID string) (folderType, remoteID, displayName string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(distinguishedID)) {
+	case "sentitems":
+		return "sent", "distinguished:sentitems", "已发送", true
+	case "archive":
+		return "archive", "distinguished:archive", "归档", true
+	default:
+		return "", "", "", false
+	}
+}
+
+func folderIDByType(folders []Folder, folderType, inboxFolderID string) string {
+	for _, folder := range folders {
+		if folder.FolderType == folderType && folder.ID != "" && folder.ID != inboxFolderID {
+			return folder.ID
+		}
+	}
+	return ""
+}
+
+// ensureEWSSearchFolder 为没有本地 id 的已发送或归档命中找到自己的文件夹。
+// 本地已有对应类型就复用；没有时写入一条 sent 或 archive 文件夹，不会建成收件箱。
+func ensureEWSSearchFolder(store *MailStore, acc Account, folders *[]Folder, distinguishedID, inboxFolderID string) string {
+	folderType, remoteID, displayName, ok := ewsSearchFolderSpec(distinguishedID)
+	if !ok || store == nil || folders == nil {
+		return ""
+	}
+	if id := folderIDByType(*folders, folderType, inboxFolderID); id != "" {
+		return id
+	}
+	if listed, err := store.ListFolders(acc.ID); err == nil {
+		*folders = listed
+		if id := folderIDByType(listed, folderType, inboxFolderID); id != "" {
+			return id
+		}
+	}
+	created := Folder{
+		ID:          folderLocalID(acc.ID, remoteID),
+		AccountID:   acc.ID,
+		RemoteID:    remoteID,
+		DisplayName: displayName,
+		FolderType:  folderType,
+	}
+	if created.ID == "" || created.ID == inboxFolderID || created.FolderType == "" || created.FolderType == "inbox" {
+		return ""
+	}
+	if err := store.UpsertFolders([]Folder{created}); err != nil {
+		return ""
+	}
+	listed, err := store.ListFolders(acc.ID)
+	if err != nil {
+		return ""
+	}
+	*folders = listed
+	for _, folder := range listed {
+		if folder.RemoteID == remoteID && folder.FolderType == folderType && folder.ID != "" && folder.ID != inboxFolderID {
+			return folder.ID
+		}
+	}
+	return folderIDByType(listed, folderType, inboxFolderID)
+}
+
+// preserveSearchFolderID 保留已在非空文件夹里的邮件。搜索入库不能把 folder_id 写成空，也不能改成收件箱。
+func preserveSearchFolderID(store *MailStore, item MessageSummary, inboxFolderID string) string {
+	incoming := strings.TrimSpace(item.FolderID)
+	if store == nil {
+		return incoming
+	}
+	existing, ok := store.messageFolderID(item.AccountID, item.RemoteID, item.ID)
+	if !ok || strings.TrimSpace(existing) == "" {
+		return incoming
+	}
+	if incoming == "" || (inboxFolderID != "" && incoming == inboxFolderID && existing != inboxFolderID) {
+		return existing
+	}
+	return incoming
+}
+
 // SearchMessages 先在本地 SQLite 中秒级匹配，可选并发调用 Exchange 服务端全文检索覆盖多年历史邮件。
 func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (SearchResult, error) {
 	store, err := s.ensureStore()
@@ -3654,9 +3733,14 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		var persistable []MessageSummary
 		for _, item := range remoteList {
 			item.Source = "remote-search"
-			// EWS 命中只保留各自邮件夹的本地 id。已发送或归档没有本地 id 时留空，避免写进收件箱。
+			// 非 EWS 的空文件夹仍回落到收件箱。EWS 已发送或归档没有本地 id 时解析自己的文件夹，禁止写成收件箱。
 			if item.FolderID == "" && acc.Provider != ProviderExchangeEWS {
 				item.FolderID = inboxFolderID
+			}
+			if item.FolderID == "" && acc.Provider == ProviderExchangeEWS {
+				if resolved := ensureEWSSearchFolder(store, acc, &folders, item.searchDistinguishedFolder, inboxFolderID); resolved != "" {
+					item.FolderID = resolved
+				}
 			}
 			if viaEAS && hasEASFallback(acc) {
 				// EAS Search 返回的 folderID 是 folderLocalID(accID, colID)，映射到已对齐的本地 folderID
@@ -3667,6 +3751,7 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 					}
 				}
 			}
+			item.FolderID = preserveSearchFolderID(store, item, inboxFolderID)
 			if item.FolderID != "" {
 				persistable = append(persistable, item)
 			}

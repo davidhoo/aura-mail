@@ -934,6 +934,7 @@ func (c *EWSClient) searchEWSFolder(ctx context.Context, accountID, endpoint str
 		// 空字符串也要写回去，避免解析阶段残留别的夹的 id。
 		page.Messages[i].FolderID = folder.FolderID
 		page.Messages[i].Source = "remote-search"
+		page.Messages[i].searchDistinguishedFolder = strings.TrimSpace(folder.DistinguishedID)
 	}
 	return page.Messages, nil
 }
