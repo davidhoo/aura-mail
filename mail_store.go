@@ -1315,6 +1315,12 @@ func (s *MailStore) DeleteAccountLocal(accountID string) error {
 // ---- L0 文件夹管理 ----
 
 func (s *MailStore) UpsertFolders(folders []Folder) error {
+	return s.UpsertFoldersKeepingPlaceholders(folders, nil)
+}
+
+// UpsertFoldersKeepingPlaceholders 与 UpsertFolders 相同，但 keepPlaceholderIDs 里的占位夹即使还没有邮件也先保留。
+// 同一次搜索会先解析目录、再写入邮件；待写入邮件仍引用占位夹时不能把它删掉。
+func (s *MailStore) UpsertFoldersKeepingPlaceholders(folders []Folder, keepPlaceholderIDs map[string]struct{}) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -1347,7 +1353,100 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 			return err
 		}
 	}
+	if err := absorbSearchPlaceholderFolders(tx, folders, keepPlaceholderIDs); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// noteResolvedFolderRemoteID 把占位父夹的 remote id 换成已解析的真实 FolderId，本地 id 保持不变。
+// 已有别的行占用该 remote id 时不改，避免唯一约束冲突。
+func (s *MailStore) noteResolvedFolderRemoteID(folderID, accountID, remoteID string) error {
+	folderID = strings.TrimSpace(folderID)
+	accountID = strings.TrimSpace(accountID)
+	remoteID = strings.TrimSpace(remoteID)
+	if folderID == "" || accountID == "" || !ewsRemoteFolderIDSendable(remoteID) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var owner string
+	err := s.db.QueryRow(`SELECT id FROM folders WHERE account_id = ? AND remote_id = ?`, accountID, remoteID).Scan(&owner)
+	if err == nil && owner != "" && owner != folderID {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE folders SET remote_id = ? WHERE id = ? AND account_id = ?`, remoteID, folderID, accountID)
+	return err
+}
+
+// absorbSearchPlaceholderFolders 在真实已发送或归档夹入库后，把检索占位夹里的邮件并入该夹并删除占位夹。
+// 只处理 local-search: 与 distinguished: 前缀，避免和 EAS 目录或真实 FolderId 并列保留两份。
+// keepPlaceholderIDs 中的占位夹仍被本批待写入邮件引用，只合并已落库邮件，不删除文件夹。
+func absorbSearchPlaceholderFolders(tx *sql.Tx, incoming []Folder, keepPlaceholderIDs map[string]struct{}) error {
+	type pair struct {
+		accountID  string
+		folderType string
+	}
+	done := make(map[pair]struct{}, len(incoming))
+	for _, folder := range incoming {
+		if folder.FolderType != "sent" && folder.FolderType != "archive" {
+			continue
+		}
+		if !ewsRemoteFolderIDSendable(folder.RemoteID) {
+			continue
+		}
+		key := pair{accountID: folder.AccountID, folderType: folder.FolderType}
+		if _, ok := done[key]; ok {
+			continue
+		}
+		done[key] = struct{}{}
+		var keepID string
+		if err := tx.QueryRow(
+			`SELECT id FROM folders WHERE account_id = ? AND remote_id = ?`,
+			folder.AccountID, folder.RemoteID,
+		).Scan(&keepID); err != nil || strings.TrimSpace(keepID) == "" {
+			continue
+		}
+		rows, err := tx.Query(`
+SELECT id FROM folders
+WHERE account_id = ? AND folder_type = ? AND id != ?
+  AND (remote_id LIKE 'local-search:%' OR remote_id LIKE 'distinguished:%')`,
+			folder.AccountID, folder.FolderType, keepID)
+		if err != nil {
+			return err
+		}
+		var placeholderIDs []string
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			if id != "" && id != keepID {
+				placeholderIDs = append(placeholderIDs, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, placeholderID := range placeholderIDs {
+			if _, err := tx.Exec(`UPDATE messages SET folder_id = ? WHERE folder_id = ?`, keepID, placeholderID); err != nil {
+				return err
+			}
+			if _, keep := keepPlaceholderIDs[placeholderID]; keep {
+				continue
+			}
+			if _, err := tx.Exec(`DELETE FROM folders WHERE id = ?`, placeholderID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // PruneStaleEmptyFolders 清理本次同步已过滤掉且本地无任何缓存邮件的旧杂项目录（例如 EWS 非邮件系统文件夹）。
@@ -1685,6 +1784,11 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				return nil, err
 			}
 			merged = append(merged, inc)
+		}
+	}
+	if !viaEAS {
+		if err := absorbSearchPlaceholderFolders(tx, incoming, nil); err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -2076,6 +2180,7 @@ func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	defer tx.Rollback()
 
 	// 纯 EWS 的 FindItem 只有 DisplayTo，邮箱是空串。已回填的 to/cc 含 @ 时，不用空地址覆盖；发件人邮箱不走这层保护。
+	// 已有邮件的 folder_id 不被空值清掉。搜索路径另外禁止把非空文件夹改写成收件箱。
 	stmt, err := tx.Prepare(`
 INSERT INTO messages (
 	id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
@@ -2084,7 +2189,7 @@ INSERT INTO messages (
 	local_archived, local_snoozed_until, body_cached, source
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id, remote_id) DO UPDATE SET
-	folder_id = excluded.folder_id,
+	folder_id = CASE WHEN excluded.folder_id != '' THEN excluded.folder_id ELSE messages.folder_id END,
 	eas_remote_id = CASE WHEN excluded.eas_remote_id != '' THEN excluded.eas_remote_id ELSE messages.eas_remote_id END,
 	conversation_id = excluded.conversation_id,
 	conversation_guid = CASE WHEN excluded.conversation_guid != '' THEN excluded.conversation_guid ELSE messages.conversation_guid END,
@@ -2163,33 +2268,42 @@ VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE m
 
 // UpsertMessageSummariesDual 双通道邮件无重复合并：按协议 ID + 16 字节 ConversationGUID + 秒级时间 + 发件人双向精准去重，保留已有 L2/L3 缓存。
 func (s *MailStore) UpsertMessageSummariesDual(messages []MessageSummary, viaEAS bool) error {
-	_, err := s.upsertMessageSummariesDual(messages, viaEAS)
+	_, _, err := s.upsertMessageSummariesDual(messages, viaEAS)
 	return err
 }
 
 // UpsertMessageSummariesDualTracked 与 UpsertMessageSummariesDual 合并规则完全一致，但额外返回本次真正新插入（非合并更新）的邮件摘要，
 // 供后台轮询/实时推送精确识别真正新到的邮件，避免双通道切换（EAS 收取后 EWS 再同步导致 remote_id 变化）时重复计未读或重复通知。
 func (s *MailStore) UpsertMessageSummariesDualTracked(messages []MessageSummary, viaEAS bool) ([]MessageSummary, error) {
-	return s.upsertMessageSummariesDual(messages, viaEAS)
+	inserted, _, err := s.upsertMessageSummariesDual(messages, viaEAS)
+	return inserted, err
 }
 
-func (s *MailStore) upsertMessageSummariesDual(messages []MessageSummary, viaEAS bool) ([]MessageSummary, error) {
+// UpsertMessageSummariesDualIdentities 入库并返回与入参等长的实际身份。
+// ID 是本次真正写下或合并到的本地 id；该条没有写入成功时 ID 为空。remote id 可能已换成稳定键或已有行，不能再拿入参里的 EWS LongId 反查。
+func (s *MailStore) UpsertMessageSummariesDualIdentities(messages []MessageSummary, viaEAS bool) ([]MessageSummary, error) {
+	_, stored, err := s.upsertMessageSummariesDual(messages, viaEAS)
+	return stored, err
+}
+
+func (s *MailStore) upsertMessageSummariesDual(messages []MessageSummary, viaEAS bool) ([]MessageSummary, []MessageSummary, error) {
 	inserted := make([]MessageSummary, 0)
+	stored := make([]MessageSummary, len(messages))
 	if len(messages) == 0 {
-		return inserted, nil
+		return inserted, stored, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return inserted, err
+		return inserted, nil, err
 	}
 	defer tx.Rollback()
 
 	delFTS, err := tx.Prepare(`DELETE FROM messages_fts WHERE message_id = ?`)
 	if err != nil {
-		return inserted, err
+		return inserted, nil, err
 	}
 	defer delFTS.Close()
 
@@ -2198,7 +2312,7 @@ INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_e
 VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE message_id = ?), ''))
 `)
 	if err != nil {
-		return inserted, err
+		return inserted, nil, err
 	}
 	defer insFTS.Close()
 
@@ -2275,7 +2389,24 @@ LIMIT 2`, accID, folderID, mid)
 		return ""
 	}
 
-	for _, m := range messages {
+	rememberStored := func(i int, id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || i < 0 || i >= len(stored) {
+			return
+		}
+		var folderID, remoteID string
+		if err := tx.QueryRow(`SELECT folder_id, remote_id FROM messages WHERE id = ?`, id).Scan(&folderID, &remoteID); err != nil {
+			return
+		}
+		stored[i] = MessageSummary{
+			ID:        id,
+			AccountID: messages[i].AccountID,
+			FolderID:  folderID,
+			RemoteID:  remoteID,
+		}
+	}
+
+	for i, m := range messages {
 		toJSON, _ := json.Marshal(nonNilAddresses(m.To))
 		ccJSON, _ := json.Marshal(nonNilAddresses(m.Cc))
 		catsJSON, _ := json.Marshal(nonNilStrings(m.Categories))
@@ -2309,7 +2440,7 @@ LIMIT 2`, accID, folderID, mid)
 			}
 			if existingID != "" {
 				if err := clearEASConflicts(m.AccountID, m.FolderID, easID, existingID); err != nil {
-					return inserted, err
+					return inserted, nil, err
 				}
 				if _, err := tx.Exec(`
 UPDATE messages
@@ -2329,8 +2460,9 @@ SET eas_remote_id = ?,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
 WHERE id = ?`, easID, convGUID, m.InternetMessageID, m.InternetMessageID, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON), m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.LocalStarred),
 					flagSt, flagSt, imp, imp, lastVerb, lastVerb, string(catsJSON), string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
-					return inserted, err
+					return inserted, nil, err
 				}
+				rememberStored(i, existingID)
 				continue
 			}
 			newRemote := easStableRemoteKey(m.FolderID, convGUID, m.InternetMessageID, m.ReceivedAt, m.SenderEmail, m.Subject)
@@ -2342,7 +2474,7 @@ WHERE id = ?`, easID, convGUID, m.InternetMessageID, m.InternetMessageID, string
 				targetID = conflictID
 			}
 			if err := clearEASConflicts(m.AccountID, m.FolderID, easID, targetID); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
 			if _, err := tx.Exec(`
 INSERT INTO messages (
@@ -2368,14 +2500,15 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 				boolToInt(m.LocalStarred), flagSt, imp, lastVerb, string(catsJSON), meetingJSON,
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
 			if _, err := delFTS.Exec(targetID); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
 			if _, err := insFTS.Exec(targetID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, targetID); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
+			rememberStored(i, targetID)
 			if conflictID == "" {
 				inserted = append(inserted, MessageSummary{
 					ID:          targetID,
@@ -2404,7 +2537,7 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				if _, err := tx.Exec(`
 UPDATE messages
 SET remote_id = ?,
-	folder_id = ?,
+	folder_id = CASE WHEN ? != '' THEN ? ELSE folder_id END,
 	conversation_id = ?,
 	conversation_guid = CASE WHEN ? != '' THEN ? ELSE conversation_guid END,
 	internet_message_id = CASE WHEN ? != '' THEN ? ELSE internet_message_id END,
@@ -2424,19 +2557,20 @@ SET remote_id = ?,
 	meeting_json = CASE WHEN ? != '' THEN ? ELSE meeting_json END,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
 WHERE id = ?`,
-					m.RemoteID, m.FolderID, m.ConversationID, convGUID, convGUID,
+					m.RemoteID, m.FolderID, m.FolderID, m.ConversationID, convGUID, convGUID,
 					m.InternetMessageID, m.InternetMessageID,
 					m.Subject, m.SenderName, m.SenderEmail, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON),
 					m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 					boolToInt(m.LocalStarred), flagSt, flagSt, imp, lastVerb, lastVerb, string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
-					return inserted, err
+					return inserted, nil, err
 				}
 				if _, err := delFTS.Exec(existingID); err != nil {
-					return inserted, err
+					return inserted, nil, err
 				}
 				if _, err := insFTS.Exec(existingID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, existingID); err != nil {
-					return inserted, err
+					return inserted, nil, err
 				}
+				rememberStored(i, existingID)
 				continue
 			}
 			if _, err := tx.Exec(`
@@ -2451,18 +2585,22 @@ INSERT INTO messages (
 				m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
 				boolToInt(m.LocalStarred), flagSt, imp, lastVerb, string(catsJSON), meetingJSON,
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
 			if _, err := delFTS.Exec(m.ID); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
 			if _, err := insFTS.Exec(m.ID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, m.ID); err != nil {
-				return inserted, err
+				return inserted, nil, err
 			}
+			rememberStored(i, m.ID)
 			inserted = append(inserted, m)
 		}
 	}
-	return inserted, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return inserted, nil, err
+	}
+	return inserted, stored, nil
 }
 
 func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
@@ -2542,6 +2680,50 @@ LIMIT ? OFFSET ?`, whereClause)
 		result = append(result, m)
 	}
 	return result, rows.Err()
+}
+
+// messageIdentityByRemote 返回同账号同 remote id 已落库的本地 id 与文件夹。
+// ON CONFLICT(account_id, remote_id) 会保留旧 id，搜索结果必须用这条实际 id。
+func (s *MailStore) messageIdentityByRemote(accountID, remoteID string) (messageID, folderID string, ok bool) {
+	accountID = strings.TrimSpace(accountID)
+	remoteID = strings.TrimSpace(remoteID)
+	if accountID == "" || remoteID == "" {
+		return "", "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.db.QueryRow(
+		`SELECT id, folder_id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`,
+		accountID, remoteID,
+	).Scan(&messageID, &folderID)
+	if err != nil || strings.TrimSpace(messageID) == "" {
+		return "", "", false
+	}
+	return messageID, folderID, true
+}
+
+// messageFolderID 按远端 id 或本地 id 读取已入库邮件的文件夹。folder_id 为空视为未找到。
+func (s *MailStore) messageFolderID(accountID, remoteID, messageID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var folderID string
+	if strings.TrimSpace(accountID) != "" && strings.TrimSpace(remoteID) != "" {
+		err := s.db.QueryRow(
+			`SELECT folder_id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`,
+			accountID, remoteID,
+		).Scan(&folderID)
+		if err == nil && strings.TrimSpace(folderID) != "" {
+			return folderID, true
+		}
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return "", false
+	}
+	err := s.db.QueryRow(`SELECT folder_id FROM messages WHERE id = ?`, messageID).Scan(&folderID)
+	if err != nil || strings.TrimSpace(folderID) == "" {
+		return "", false
+	}
+	return folderID, true
 }
 
 func (s *MailStore) GetMessageSummary(messageID string) (MessageSummary, error) {
@@ -3036,7 +3218,73 @@ func (s *MailStore) SaveAttachmentFile(accountID, messageID, attachmentID, fileN
 	return target, err
 }
 
-// ---- 本地 FTS5 搜索 ----
+// ---- 本地搜索 ----
+
+// emailLikeSearchQuery 判断查询词是不是邮箱或邮箱前缀。这类词按地址边界匹配，避免 li@ 命中 ali@。
+func emailLikeSearchQuery(q string) bool {
+	if strings.ContainsAny(q, " \t\r\n") {
+		return false
+	}
+	return strings.IndexByte(q, '@') > 0
+}
+
+func escapeLikePattern(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\\' || r == '%' || r == '_' {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// localSearchPredicate 构造主题、参与人与正文的匹配条件。
+// 普通关键词仍做子串匹配，并覆盖收件人、抄送和已缓存的密送。
+// 邮箱查询改为地址边界：字段开头，或引号、尖括号、空白和分隔符之后，避免短前缀误命中。
+func localSearchPredicate(query string) (string, []any) {
+	cols := []string{
+		"m.subject",
+		"m.sender_name",
+		"m.sender_email",
+		"m.to_json",
+		"m.cc_json",
+		"COALESCE(b.bcc_json, '')",
+		"m.body_preview",
+		"COALESCE(b.body_text, '')",
+	}
+	var parts []string
+	var args []any
+	if emailLikeSearchQuery(query) {
+		escaped := escapeLikePattern(query)
+		patterns := []string{
+			escaped + "%",
+			"%\"" + escaped + "%",
+			"%<" + escaped + "%",
+			"% " + escaped + "%",
+			"%," + escaped + "%",
+			"%;" + escaped + "%",
+			"%(" + escaped + "%",
+			"%:" + escaped + "%",
+			"%\n" + escaped + "%",
+			"%\t" + escaped + "%",
+		}
+		for _, col := range cols {
+			for _, pattern := range patterns {
+				parts = append(parts, col+" LIKE ? ESCAPE '\\'")
+				args = append(args, pattern)
+			}
+		}
+		return strings.Join(parts, " OR "), args
+	}
+	like := "%" + query + "%"
+	for _, col := range cols {
+		parts = append(parts, col+" LIKE ?")
+		args = append(args, like)
+	}
+	return strings.Join(parts, " OR "), args
+}
 
 func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSummary, error) {
 	q := strings.TrimSpace(query)
@@ -3050,44 +3298,41 @@ func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	likePattern := "%" + q + "%"
+	predicate, matchArgs := localSearchPredicate(q)
 	var (
 		rows *sql.Rows
 		err  error
 	)
 
-	// 同时使用 FTS5 和 LIKE 回退，确保中文短词（如两字姓名/术语）也能稳定命中
-	if accountID != "" && accountID != "all" {
-		rows, err = s.db.Query(`
+	// LIKE 覆盖主题、发件人、收件人、抄送、密送、预览和正文，保证中文短词与只出现在参与人里的邮件都能命中
+	const searchColumns = `
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
 	m.local_snoozed_until, m.body_cached
-FROM messages m
+FROM messages m`
+	if accountID != "" && accountID != "all" {
+		args := make([]any, 0, 2+len(matchArgs))
+		args = append(args, accountID)
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE m.account_id = ?
-	AND (
-		m.subject LIKE ? OR m.sender_name LIKE ? OR m.sender_email LIKE ?
-		OR m.body_preview LIKE ? OR COALESCE(b.body_text, '') LIKE ?
-	)
+	AND (`+predicate+`)
 ORDER BY m.received_at DESC
-LIMIT ?`, accountID, likePattern, likePattern, likePattern, likePattern, likePattern, limit)
+LIMIT ?`, args...)
 	} else {
-		rows, err = s.db.Query(`
-SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
-	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
-	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached
-FROM messages m
+		args := make([]any, 0, 1+len(matchArgs))
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
 JOIN accounts a ON a.id = m.account_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE a.paused = 0
-	AND (
-		m.subject LIKE ? OR m.sender_name LIKE ? OR m.sender_email LIKE ?
-		OR m.body_preview LIKE ? OR COALESCE(b.body_text, '') LIKE ?
-	)
+	AND (`+predicate+`)
 ORDER BY m.received_at DESC
-LIMIT ?`, likePattern, likePattern, likePattern, likePattern, likePattern, limit)
+LIMIT ?`, args...)
 	}
 	if err != nil {
 		return nil, err

@@ -98,6 +98,9 @@ type MessageSummary struct {
 	LocalSnoozedUntil string         `json:"localSnoozedUntil,omitempty"`
 	BodyCached        bool           `json:"bodyCached"`
 	Source            string         `json:"source,omitempty"` // local | remote-search
+	// searchDistinguishedFolder 只在服务端标记 EWS 检索命中来自哪个 DistinguishedFolderId。
+	// 不序列化，也不占用 FolderID；FolderID 为空仍表示没有可借用的本地文件夹。
+	searchDistinguishedFolder string
 }
 
 // CategoryPreset 表示 Exchange 分类标签预设（含从 EWS CategoryList 同步的语义色）。

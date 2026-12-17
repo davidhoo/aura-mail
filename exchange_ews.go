@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -379,6 +380,69 @@ func (c *EWSClient) VerifyConnection(ctx context.Context, endpoint string, authT
 	return "Inbox", nil
 }
 
+// GetDistinguishedFolder 通过 GetFolder DistinguishedFolderId 读取真实 FolderId。
+// 调用方只把返回的 FolderId 写入本地目录，不能把 distinguished 名称当成 FolderId。
+func (c *EWSClient) GetDistinguishedFolder(ctx context.Context, endpoint string, authType EWSAuthType, username, password, distinguishedID string) (Folder, error) {
+	distinguishedID = strings.ToLower(strings.TrimSpace(distinguishedID))
+	if distinguishedID == "" {
+		return Folder{}, errors.New("缺少 DistinguishedFolderId")
+	}
+	body := fmt.Sprintf(
+		`<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="%s"/></m:FolderIds></m:GetFolder>`,
+		xmlEscape(distinguishedID),
+	)
+	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
+	if err != nil {
+		return Folder{}, err
+	}
+	var parsed struct {
+		Body struct {
+			Response struct {
+				Messages struct {
+					Item struct {
+						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
+						MessageText   string `xml:"MessageText"`
+						Folders       struct {
+							Folder []struct {
+								FolderID struct {
+									ID string `xml:"Id,attr"`
+								} `xml:"FolderId"`
+								DisplayName string `xml:"DisplayName"`
+							} `xml:"Folder"`
+						} `xml:"Folders"`
+					} `xml:"GetFolderResponseMessage"`
+				} `xml:"ResponseMessages"`
+			} `xml:"GetFolderResponse"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return Folder{}, fmt.Errorf("解析 EWS GetFolder 响应失败：%w", err)
+	}
+	msg := parsed.Body.Response.Messages.Item
+	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
+		text := strings.TrimSpace(msg.MessageText)
+		if text == "" {
+			text = strings.TrimSpace(msg.ResponseCode)
+		}
+		if text == "" {
+			text = "未返回文件夹"
+		}
+		return Folder{}, fmt.Errorf("EWS GetFolder 失败：%s", text)
+	}
+	if len(msg.Folders.Folder) == 0 {
+		return Folder{}, errors.New("EWS GetFolder 未返回 FolderId")
+	}
+	remoteID := strings.TrimSpace(msg.Folders.Folder[0].FolderID.ID)
+	if remoteID == "" || syntheticEWSFolderRemoteID(remoteID) {
+		return Folder{}, errors.New("EWS GetFolder 未返回可发送的 FolderId")
+	}
+	return Folder{
+		RemoteID:    remoteID,
+		DisplayName: strings.TrimSpace(msg.Folders.Folder[0].DisplayName),
+	}, nil
+}
+
 // ListFolders L0：深度只读拉取 Exchange 邮件文件夹及其全部子文件夹（如收件箱下的子收件箱），并过滤非邮件系统目录。
 func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string, authType EWSAuthType, username, password string) ([]Folder, error) {
 	const (
@@ -532,6 +596,9 @@ func (c *EWSClient) FetchFolderMessages(
 ) (RemoteMessagePage, error) {
 	if pageSize <= 0 || pageSize > 100 {
 		pageSize = 50
+	}
+	if syntheticEWSFolderRemoteID(folderRemoteID) {
+		return RemoteMessagePage{}, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
 	}
 	offset := 0
 	if strings.TrimSpace(cursor) != "" {
@@ -862,8 +929,19 @@ func (c *EWSClient) DownloadAttachment(ctx context.Context, endpoint string, aut
 	return base64.StdEncoding.DecodeString(strings.TrimSpace(msg.Attachments.FileAttachment[0].Content))
 }
 
-// SearchMessages 通过 EWS FindItem + QueryString 在 Exchange 服务器上直接检索历史全量邮件。
-func (c *EWSClient) SearchMessages(ctx context.Context, accountID, inboxFolderID, endpoint string, authType EWSAuthType, username, password, query string, limit int) ([]MessageSummary, error) {
+// EWSSearchFolder 是一次远端检索要覆盖的已知邮件夹。
+// DistinguishedID 使用 EWS DistinguishedFolderId，例如 inbox、sentitems、archive。
+type EWSSearchFolder struct {
+	DistinguishedID string
+	FolderID        string
+	Traversal       string
+	Optional        bool
+}
+
+// SearchMessages 通过 EWS FindItem + QueryString 检索历史邮件。
+// 调用方应至少传入收件箱和已发送。FindItem 只使用 Shallow。
+// 某个夹没有自己的本地 FolderID 时，命中保持空文件夹，不借用其他夹的 id。
+func (c *EWSClient) SearchMessages(ctx context.Context, accountID, endpoint string, authType EWSAuthType, username, password, query string, limit int, folders []EWSSearchFolder) ([]MessageSummary, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return []MessageSummary{}, nil
@@ -871,6 +949,63 @@ func (c *EWSClient) SearchMessages(ctx context.Context, accountID, inboxFolderID
 	if limit <= 0 || limit > 50 {
 		limit = 25
 	}
+	if len(folders) == 0 {
+		folders = []EWSSearchFolder{{DistinguishedID: "inbox", Traversal: "Shallow"}}
+	}
+
+	var firstErr error
+	seen := make(map[string]struct{})
+	out := make([]MessageSummary, 0)
+	for _, folder := range folders {
+		if strings.TrimSpace(folder.DistinguishedID) == "" || ctx.Err() != nil {
+			continue
+		}
+		hits, err := c.searchEWSFolder(ctx, accountID, endpoint, authType, username, password, q, limit, folder)
+		if err != nil {
+			if folder.Optional || ewsFolderNotFound(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, item := range hits {
+			if item.RemoteID == "" {
+				continue
+			}
+			if _, ok := seen[item.RemoteID]; ok {
+				continue
+			}
+			seen[item.RemoteID] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ReceivedAt > out[j].ReceivedAt })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+func (c *EWSClient) searchEWSFolder(ctx context.Context, accountID, endpoint string, authType EWSAuthType, username, password, query string, limit int, folder EWSSearchFolder) ([]MessageSummary, error) {
+	page, err := c.findEWSByQuery(ctx, accountID, endpoint, authType, username, password, query, limit, folder.DistinguishedID, folder.FolderID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range page.Messages {
+		// 空字符串也要写回去，避免解析阶段残留别的夹的 id。
+		page.Messages[i].FolderID = folder.FolderID
+		page.Messages[i].Source = "remote-search"
+		page.Messages[i].searchDistinguishedFolder = strings.TrimSpace(folder.DistinguishedID)
+	}
+	return page.Messages, nil
+}
+
+func (c *EWSClient) findEWSByQuery(ctx context.Context, accountID, endpoint string, authType EWSAuthType, username, password, query string, limit int, distinguishedID, folderID string) (RemoteMessagePage, error) {
 	body := fmt.Sprintf(
 		`<m:FindItem Traversal="Shallow">`+
 			`<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>`+
@@ -894,23 +1029,24 @@ func (c *EWSClient) SearchMessages(ctx context.Context, accountID, inboxFolderID
 			`<t:FieldURI FieldURI="message:IsRead"/>`+
 			`</t:AdditionalProperties></m:ItemShape>`+
 			`<m:IndexedPageItemView MaxEntriesReturned="%d" Offset="0" BasePoint="Beginning"/>`+
-			`<m:ParentFolderIds><t:DistinguishedFolderId Id="inbox"/></m:ParentFolderIds>`+
+			`<m:ParentFolderIds><t:DistinguishedFolderId Id="%s"/></m:ParentFolderIds>`+
 			`<m:QueryString>%s</m:QueryString>`+
 			`</m:FindItem>`,
-		limit, xmlEscape(q),
+		limit, xmlEscape(distinguishedID), xmlEscape(query),
 	)
 	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
 	if err != nil {
-		return nil, err
+		return RemoteMessagePage{}, err
 	}
-	page, err := parseEWSFindItemResponse(data, accountID, inboxFolderID, 0)
-	if err != nil {
-		return nil, err
+	return parseEWSFindItemResponse(data, accountID, folderID, 0)
+}
+
+func ewsFolderNotFound(err error) bool {
+	e := asEWSRequestError(err)
+	if e == nil {
+		return false
 	}
-	for i := range page.Messages {
-		page.Messages[i].Source = "remote-search"
-	}
-	return page.Messages, nil
+	return strings.Contains(strings.ToLower(e.ResponseCode), "foldernotfound")
 }
 
 type ewsFindItemEntry struct {
@@ -2135,9 +2271,13 @@ func (c *EWSClient) CreateFolder(ctx context.Context, endpoint string, authType 
 	if displayName == "" {
 		return Folder{}, errors.New("文件夹名称不能为空")
 	}
+	parentRemoteID = strings.TrimSpace(parentRemoteID)
+	if syntheticEWSFolderRemoteID(parentRemoteID) {
+		return Folder{}, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
+	}
 	parentXML := `<t:DistinguishedFolderId Id="msgfolderroot"/>`
-	if strings.TrimSpace(parentRemoteID) != "" {
-		parentXML = fmt.Sprintf(`<t:FolderId Id="%s"/>`, xmlEscape(strings.TrimSpace(parentRemoteID)))
+	if parentRemoteID != "" {
+		parentXML = fmt.Sprintf(`<t:FolderId Id="%s"/>`, xmlEscape(parentRemoteID))
 	}
 	body := fmt.Sprintf(
 		`<m:CreateFolder><m:ParentFolderId>%s</m:ParentFolderId>`+
@@ -2249,6 +2389,9 @@ func (c *EWSClient) DeleteFolder(ctx context.Context, endpoint string, authType 
 func (c *EWSClient) MoveMessages(ctx context.Context, endpoint string, authType EWSAuthType, username, password string, remoteIDs []string, targetFolderRemoteID string) (map[string]string, error) {
 	if len(remoteIDs) == 0 {
 		return map[string]string{}, nil
+	}
+	if syntheticEWSFolderRemoteID(targetFolderRemoteID) {
+		return nil, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
 	}
 	var idsXML strings.Builder
 	for _, rid := range remoteIDs {

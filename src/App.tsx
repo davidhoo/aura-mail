@@ -52,6 +52,7 @@ import {
   selectionModeKey,
   draftScrollIdentity,
 } from './services/listSelection';
+import { contactSearchRequest } from './services/contactSearch';
 
 const INITIAL_STATS: CacheStats = {
   accountCount: 0,
@@ -965,13 +966,6 @@ export function App() {
     return off;
   }, [openMessageFromNotification]);
 
-  const handleSearchSender = useCallback((query: string) => {
-    const q = query.trim();
-    if (!q) return;
-    setSearchQuery(q);
-    setCommittedSearchQuery(q);
-  }, []);
-
   const handleSearchQueryChange = useCallback((q: string, isComposing: boolean) => {
     setSearchQuery(q);
     if (!q.trim()) {
@@ -1040,6 +1034,20 @@ export function App() {
       void handleRunSearch(false, q);
     }, 180);
     return () => window.clearTimeout(timer);
+  }, [committedSearchQuery, handleRunSearch]);
+
+  const handleSearchSender = useCallback((query: string) => {
+    const request = contactSearchRequest(query, committedSearchQuery);
+    if (!request) return;
+    // 只把邮箱写入现有搜索框。不改当前视图和文件夹，退出搜索后仍回到原来打开的邮件。
+    setSearchQuery(request.query);
+    searchInputRef.current?.focus();
+    if (request.rerun) {
+      // 查询词没变时效果不会重跑。再点同一个人必须重新检索，结果还在就保持可见。
+      void handleRunSearch(false, request.query);
+      return;
+    }
+    setCommittedSearchQuery(request.query);
   }, [committedSearchQuery, handleRunSearch]);
 
   // 本地轻量状态操作（绝不删改服务器）
