@@ -6,6 +6,7 @@ import {
   draftsForAccount,
   localDraftIdFromSelection,
   localDraftSelectionId,
+  notificationMessageScope,
   openedMessageMemoryTarget,
   rememberedDraftAfterLocalCopy,
   sameAccountScope,
@@ -54,6 +55,63 @@ describe('search navigation', () => {
         error: '网络中断',
       }),
       'idle'
+    );
+  });
+});
+
+describe('notificationMessageScope', () => {
+  it('opens a regular inbox mail in its account inbox view', () => {
+    assert.deepEqual(
+      notificationMessageScope({
+        accountId: 'acc-1',
+        folderId: 'fld-inbox',
+        folderType: 'inbox',
+      }),
+      { accountId: 'acc-1', view: 'inbox', folderId: null }
+    );
+  });
+
+  it('opens a mail in a custom folder through the folder view', () => {
+    assert.deepEqual(
+      notificationMessageScope({
+        accountId: 'acc-1',
+        folderId: 'fld-custom',
+        folderType: 'custom',
+      }),
+      { accountId: 'acc-1', view: 'folder', folderId: 'fld-custom' }
+    );
+  });
+
+  it('switches to archived or snoozed views for filtered mails', () => {
+    assert.deepEqual(
+      notificationMessageScope({
+        accountId: 'acc-1',
+        folderId: 'fld-inbox',
+        folderType: 'inbox',
+        localArchived: true,
+        localSnoozedUntil: '明天上午 09:00',
+      }),
+      { accountId: 'acc-1', view: 'archived', folderId: null }
+    );
+    assert.deepEqual(
+      notificationMessageScope({
+        accountId: 'acc-1',
+        folderId: 'fld-inbox',
+        folderType: 'inbox',
+        localSnoozedUntil: '明天上午 09:00',
+      }),
+      { accountId: 'acc-1', view: 'snoozed', folderId: null }
+    );
+  });
+
+  it('falls back to the folder view when folder metadata is missing', () => {
+    assert.deepEqual(
+      notificationMessageScope({
+        accountId: '',
+        folderId: 'fld-unknown',
+        folderType: '',
+      }),
+      { accountId: 'all', view: 'folder', folderId: 'fld-unknown' }
     );
   });
 });

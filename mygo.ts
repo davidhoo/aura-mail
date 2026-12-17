@@ -480,6 +480,12 @@ export interface MessageListQuery {
   offset?: number;
 }
 
+/** MessageLocation 描述一封邮件及其所在文件夹，供点击新邮件通知后定位目标邮件。 */
+export interface MessageLocation {
+  message: MessageSummary;
+  folder: Folder;
+}
+
 /** MessageSummary 是 L1 滑动窗口元数据，不包含大体积正文与附件字节流。 */
 export interface MessageSummary {
   id: string;
@@ -839,6 +845,8 @@ export const MailService = {
   listServerDrafts: bind<[string], MessageSummary[]>("MailService.ListServerDrafts", (accountID: string) => [accountID]),
   /** LoadOlderMessages 按需向服务器翻页加载更早批次的邮件元数据（解决大邮箱不强迫一次拉全量的问题）。 */
   loadOlderMessages: bind<[string, string], SyncResult>("MailService.LoadOlderMessages", (accountID: string, folderID: string) => [accountID, folderID]),
+  /** LocateMessage 按邮件 ID 查找本地摘要与所在文件夹，供点击新邮件通知后定位并打开目标邮件。 */
+  locateMessage: bind<[string], MessageLocation>("MailService.LocateMessage", (messageID: string) => [messageID]),
   /** LoginExchangeGraphOAuth 启动浏览器 OAuth 2.0 PKCE 最小只读登录（兼容个人 Outlook.com 与 M365）。 */
   loginExchangeGraphOAuth: bind<[GraphOAuthLoginInput], Account>("MailService.LoginExchangeGraphOAuth", (input: GraphOAuthLoginInput) => [input]),
   /** LoginIMAPOAuth 用浏览器完成 Gmail 或 Outlook 的 IMAP / SMTP 授权，两端都验证通过才创建账号。 */
@@ -846,6 +854,8 @@ export const MailService = {
   markLocalRead: bind<[string, boolean], void>("MailService.MarkLocalRead", (messageID: string, isRead: boolean) => [messageID, isRead]),
   /** MoveMessages 将单封或批量邮件移动到同账号下的目标文件夹（支持拖拽归类与右键移动）。 */
   moveMessages: bind<[MoveMessagesInput], number>("MailService.MoveMessages", (input: MoveMessagesInput) => [input]),
+  /** NotificationClickReady 由主窗口前端在挂载并订阅通知点击事件后调用，返回启动期间暂存的待打开邮件 ID。 */
+  notificationClickReady: bind<[], string>("MailService.NotificationClickReady", () => []),
   /** OpenAttachment 按需下载附件并用 macOS 原生方式预览/打开。 */
   openAttachment: bind<[string], AttachmentMeta>("MailService.OpenAttachment", (attachmentID: string) => [attachmentID]),
   /** OpenExternalURL 使用系统默认浏览器打开安全的 HTTP/HTTPS 链接（例如 Graph Explorer 或 Entra 应用配置指引）。 */
@@ -945,6 +955,8 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
+  /** NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。 */
+  mailNotificationClick: event<string>("mail:notification-click"),
   /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */
   updateProgress: event<UpdateProgressEvent>("update:progress"),
 } as const;

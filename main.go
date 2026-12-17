@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 )
@@ -133,11 +134,29 @@ func main() {
 	mygo.Bind(mailService)
 	mygo.Bind(newUpdaterService())
 
-	var mainWin *mygo.Window
-	mygo.App.OnNotificationClick(func(_ string) {
-		if mainWin != nil {
-			mainWin.Show()
-			mainWin.Focus()
+	var mainWin atomic.Pointer[mygo.Window]
+	bringMainWindowToFront := func() {
+		win := mainWin.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if win.IsMinimized() {
+			win.Restore()
+		}
+		mygo.App.Show()
+		win.Show()
+		win.Focus()
+	}
+	mygo.App.OnNotificationClick(func(id string) {
+		bringMainWindowToFront()
+		messageID, ok := parseNotificationClickMessageID(id)
+		if !ok {
+			return
+		}
+		if mailService.notificationClicks.record(messageID) {
+			if win := mainWin.Load(); win != nil && !win.IsDestroyed() {
+				_ = NotificationClick.Emit(win, messageID)
+			}
 		}
 	})
 
@@ -145,7 +164,7 @@ func main() {
 		mygo.App.SetMenu(buildAppMenu())
 
 		win := mygo.NewWindow(buildMainWindowOptions())
-		mainWin = win
+		mainWin.Store(win)
 
 		// 屏幕页面默认右键菜单：编辑区保留原生编辑项，非编辑区去掉浏览器式的返回/重新加载/检查元素
 		installNativeContextMenuPolicy(win.Page())

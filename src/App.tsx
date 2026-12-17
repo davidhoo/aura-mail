@@ -42,6 +42,7 @@ import {
   listSelectionKey,
   localDraftIdFromSelection,
   localDraftSelectionId,
+  notificationMessageScope,
   openedMessageMemoryTarget,
   rememberedDraftAfterLocalCopy,
   sameAccountScope,
@@ -129,6 +130,9 @@ export function App() {
   // 仅本次运行有效：每份列表（账号 + 视图 + 文件夹）记住上次打开的邮件。退出即丢。
   const listMemoryRef = useRef(new Map<string, string>());
   const searchPinnedRef = useRef<string | null>(null);
+  // 点击新邮件通知后待定位的目标邮件；列表刷新完成后由选中对齐逻辑打开并标为已读
+  const pendingNotificationTargetRef = useRef<{ id: string; scopeKey: string } | null>(null);
+  const notificationOpenSeqRef = useRef(0);
   const appliedScopeRef = useRef('');
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
@@ -458,6 +462,8 @@ export function App() {
       const remember = opts?.remember !== false;
       // 恢复上次选中时只打开详情。用户若已手动标为未读，不能再写回已读。
       const markRead = opts?.markRead !== false;
+      // 用户主动打开其他邮件时，放弃尚未完成的通知定位请求
+      pendingNotificationTargetRef.current = null;
       const searchingNow = searchActiveRef.current;
       const result = searchResultRef.current;
       const inCurrentResults = searchingNow
@@ -576,6 +582,27 @@ export function App() {
       visibleIds = new Set(messages.map((message) => message.id));
     }
 
+    const pendingTarget = pendingNotificationTargetRef.current;
+    if (pendingTarget) {
+      if (pendingTarget.scopeKey !== listKey || searchActive) {
+        pendingNotificationTargetRef.current = null;
+      } else if (visibleIds) {
+        pendingNotificationTargetRef.current = null;
+        appliedScopeRef.current = modeKey;
+        const targetMessage =
+          visibleMessages?.find((message) => message.id === pendingTarget.id) ?? null;
+        if (targetMessage) {
+          listMemoryRef.current.set(listKey, targetMessage.id);
+          // 通知点击等同用户主动打开邮件：加载正文详情并标为已读
+          void loadDetailRef.current(targetMessage, { remember: true, markRead: true });
+        } else {
+          showToast('该邮件已不在当前列表中，可能已被删除或移动');
+          if (selectedIdRef.current) clearVisibleSelection();
+        }
+        return;
+      }
+    }
+
     const storedId = searchActive ? null : (listMemoryRef.current.get(listKey) ?? null);
     let rememberedId = storedId;
     if (!searchActive && activeView === 'drafts' && visibleIds && storedId) {
@@ -629,6 +656,7 @@ export function App() {
     searchResult,
     selectLocalDraft,
     serverDrafts,
+    showToast,
     todayBriefing,
   ]);
 
@@ -835,6 +863,75 @@ export function App() {
     setSearchError(null);
     setSearching(false);
   }, []);
+
+  // 点击「新邮件」系统通知：定位目标邮件所在账号/文件夹，切到对应视图并打开详情
+  const openMessageFromNotification = useCallback(
+    async (messageId: string) => {
+      const id = messageId.trim();
+      if (!id) return;
+      const seq = ++notificationOpenSeqRef.current;
+      pendingNotificationTargetRef.current = null;
+      try {
+        const location = await mailClient.locateMessage(id);
+        if (seq !== notificationOpenSeqRef.current) return;
+        const summary = location.message;
+        const target = notificationMessageScope({
+          accountId: summary.accountId,
+          folderId: summary.folderId,
+          localArchived: summary.localArchived,
+          localSnoozedUntil: summary.localSnoozedUntil,
+          folderType: location.folder?.folderType,
+        });
+        const nextScope = {
+          accountId: target.accountId,
+          folderId: target.folderId,
+          view: target.view as SidebarView,
+        };
+        const targetScopeKey = listSelectionKey(nextScope);
+        const sameScope = listSelectionKey(activeQueryRef.current) === targetScopeKey;
+        activeQueryRef.current = nextScope;
+        searchActiveRef.current = false;
+        searchPinnedRef.current = null;
+        listMemoryRef.current.set(targetScopeKey, summary.id);
+        pendingNotificationTargetRef.current = { id: summary.id, scopeKey: targetScopeKey };
+        clearSearch();
+        setCheckedMessageIds([]);
+        if (sameScope) {
+          // 当前列表范围相同（例如从搜索或旧列表点回同一视图）：主动刷新，确保目标邮件进入可见列表
+          setListLoadedKey(null);
+          void refreshMessages(nextScope);
+        } else {
+          setActiveAccountId(target.accountId);
+          setActiveFolderId(target.folderId);
+          setActiveView(target.view as SidebarView);
+        }
+      } catch (err) {
+        if (seq !== notificationOpenSeqRef.current) return;
+        pendingNotificationTargetRef.current = null;
+        const detail = err instanceof Error ? err.message.trim() : '';
+        showToast(
+          detail
+            ? `无法打开通知对应的邮件：${detail}`
+            : '无法打开通知对应的邮件，可能已被删除或移动'
+        );
+      }
+    },
+    [clearSearch, refreshMessages, showToast]
+  );
+
+  // 订阅系统通知点击事件；前端挂载就绪后取出应用启动期间暂存的点击
+  useEffect(() => {
+    const off = mailClient.onNotificationClick((messageId) => {
+      void openMessageFromNotification(messageId);
+    });
+    void mailClient
+      .notificationClickReady()
+      .then((pendingMessageId) => {
+        if (pendingMessageId) void openMessageFromNotification(pendingMessageId);
+      })
+      .catch(() => {});
+    return off;
+  }, [openMessageFromNotification]);
 
   const handleSearchSender = useCallback((query: string) => {
     const q = query.trim();
