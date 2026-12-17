@@ -215,6 +215,133 @@ const RichSignatureEditor: React.FC<{
   );
 };
 
+/** 返回弹窗内当前可聚焦的交互元素列表（按 DOM 顺序）。 */
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true'
+  );
+}
+
+/** 弹窗可访问性焦点管理：打开移入焦点、Tab/Shift+Tab 焦点陷阱、Esc 关闭、关闭后还原焦点。 */
+function useDialogFocusTrap({
+  open,
+  dialogRef,
+  initialFocusRef,
+  onClose,
+  disableClose = false,
+}: {
+  open: boolean;
+  dialogRef: React.RefObject<HTMLDivElement | null>;
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
+  onClose: () => void;
+  disableClose?: boolean;
+}) {
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  const disableCloseRef = useRef(disableClose);
+
+  onCloseRef.current = onClose;
+  disableCloseRef.current = disableClose;
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      wasOpenRef.current = true;
+
+      const timer = window.setTimeout(() => {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const preferred = initialFocusRef?.current;
+        if (preferred && !preferred.hasAttribute('disabled')) {
+          preferred.focus();
+          return;
+        }
+        const focusable = getFocusableElements(dialog);
+        if (focusable.length > 0) {
+          focusable[0].focus();
+        } else {
+          dialog.focus();
+        }
+      }, 30);
+
+      return () => window.clearTimeout(timer);
+    }
+
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (prev.isConnected) prev.focus();
+        });
+      }
+    }
+  }, [open, dialogRef, initialFocusRef]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!disableCloseRef.current) {
+          onCloseRef.current();
+        }
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+
+        const focusable = getFocusableElements(dialog);
+        if (focusable.length === 0) {
+          e.preventDefault();
+          dialog.focus();
+          return;
+        }
+
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+        if (!active || !dialog.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+          return;
+        }
+
+        if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, dialogRef]);
+}
+
 /** 返回账号协议的中文展示标签。 */
 function getProviderLabel(acc: Account): string {
   if (acc.provider === 'imap') {
@@ -238,11 +365,20 @@ const CredentialUpdateDialog: React.FC<{
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [succeeded, setSucceeded] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   const isImapOAuth = acc.provider === 'imap' && acc.authMode === 'oauth';
   const isGraph = acc.provider === 'exchange-graph';
+
+  useDialogFocusTrap({
+    open,
+    dialogRef,
+    initialFocusRef: inputRef,
+    onClose,
+    disableClose: saving,
+  });
 
   useEffect(() => {
     if (!open) {
@@ -257,31 +393,13 @@ const CredentialUpdateDialog: React.FC<{
       setSucceeded(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 30);
     return () => {
-      window.clearTimeout(timer);
       if (closeTimerRef.current !== null) {
         window.clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
       }
     };
   }, [open]);
-
-  // 捕获 Escape：只关闭当前凭据弹窗，避免冒泡触发 App.tsx 关闭外层 SettingsModal
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!saving) onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, saving, onClose]);
 
   if (!open) return null;
 
@@ -322,11 +440,13 @@ const CredentialUpdateDialog: React.FC<{
         className="fixed inset-0 flex items-center justify-center bg-zinc-950/20 p-4 backdrop-blur-[2px]"
       >
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-labelledby={`cred-dialog-title-${acc.id}`}
           onClick={(e) => e.stopPropagation()}
-          className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-black/[0.08] bg-white/95 shadow-[0_24px_60px_rgba(15,23,42,0.2)] backdrop-blur-2xl"
+          className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-black/[0.08] bg-white/95 shadow-[0_24px_60px_rgba(15,23,42,0.2)] backdrop-blur-2xl focus:outline-none"
         >
           {/* 弹窗头部 */}
           <div className="flex items-start justify-between gap-3 border-b border-black/[0.05] px-5 py-4">
@@ -399,10 +519,11 @@ const CredentialUpdateDialog: React.FC<{
                   />
                   <button
                     type="button"
-                    tabIndex={-1}
                     onClick={() => setShowSecret((v) => !v)}
+                    aria-label={showSecret ? '隐藏内容' : '显示内容'}
+                    aria-pressed={showSecret}
                     title={showSecret ? '隐藏内容' : '显示内容'}
-                    className="absolute right-2 rounded-md p-1 text-zinc-400 hover:bg-black/[0.04] hover:text-zinc-700"
+                    className="absolute right-2 rounded-md p-1 text-zinc-400 hover:bg-black/[0.04] hover:text-zinc-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                   >
                     {showSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                   </button>
@@ -464,22 +585,24 @@ const RemoveAccountDialog: React.FC<{
   onConfirm: () => Promise<void>;
 }> = ({ acc, open, onClose, onConfirm }) => {
   const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+
+  useDialogFocusTrap({
+    open,
+    dialogRef,
+    initialFocusRef: cancelBtnRef,
+    onClose,
+    disableClose: removing,
+  });
 
   useEffect(() => {
     if (!open) {
       setRemoving(false);
-      return;
+      setError(null);
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!removing) onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, removing, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -493,17 +616,23 @@ const RemoveAccountDialog: React.FC<{
         className="fixed inset-0 flex items-center justify-center bg-zinc-950/20 p-4 backdrop-blur-[2px]"
       >
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
+          aria-labelledby={`remove-dialog-title-${acc.id}`}
           onClick={(e) => e.stopPropagation()}
-          className="w-full max-w-[400px] rounded-2xl border border-black/[0.08] bg-white/95 p-5 shadow-[0_24px_60px_rgba(15,23,42,0.2)] backdrop-blur-2xl"
+          className="w-full max-w-[400px] rounded-2xl border border-black/[0.08] bg-white/95 p-5 shadow-[0_24px_60px_rgba(15,23,42,0.2)] backdrop-blur-2xl focus:outline-none"
         >
           <div className="flex items-start gap-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600">
               <Trash2 className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-[13.5px] font-semibold text-zinc-900">
+              <h3
+                id={`remove-dialog-title-${acc.id}`}
+                className="text-[13.5px] font-semibold text-zinc-900"
+              >
                 从本机移除「{acc.label}」？
               </h3>
               <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
@@ -511,12 +640,19 @@ const RemoveAccountDialog: React.FC<{
               </p>
             </div>
           </div>
+          {error && (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/20 bg-rose-50/85 px-3 py-2 text-[11.5px] leading-relaxed text-rose-700">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{error}</span>
+            </div>
+          )}
           <div className="mt-4 flex items-center justify-end gap-2">
             <button
+              ref={cancelBtnRef}
               type="button"
               disabled={removing}
               onClick={onClose}
-              className="rounded-xl border border-black/[0.08] bg-white px-3.5 py-1.5 text-[12px] font-medium text-zinc-600 hover:bg-zinc-50"
+              className="rounded-xl border border-black/[0.08] bg-white px-3.5 py-1.5 text-[12px] font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-40"
             >
               取消
             </button>
@@ -525,8 +661,11 @@ const RemoveAccountDialog: React.FC<{
               disabled={removing}
               onClick={async () => {
                 setRemoving(true);
+                setError(null);
                 try {
                   await onConfirm();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : '移除账号失败，请稍后重试');
                 } finally {
                   setRemoving(false);
                 }
@@ -738,6 +877,12 @@ export const AccountConfigCard: React.FC<{
                 读写已放开
               </span>
             )}
+            {!acc.paused && acc.syncStatus === 'syncing' && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-700">
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                同步中
+              </span>
+            )}
           </div>
 
           <div
@@ -750,9 +895,13 @@ export const AccountConfigCard: React.FC<{
           <div className="mt-0.5 text-[11px] text-zinc-400">
             {acc.paused
               ? '已暂停同步与后台轮询，本地缓存与钥匙串凭据已完整保留'
-              : acc.lastSyncAt > 0
-                ? `上次同步：${formatFullDateTime(acc.lastSyncAt)}`
-                : '尚未完成同步'}
+              : acc.syncStatus === 'syncing'
+                ? acc.lastSyncAt > 0
+                  ? `正在同步邮件…（上次同步：${formatFullDateTime(acc.lastSyncAt)}）`
+                  : '正在同步邮件…'
+                : acc.lastSyncAt > 0
+                  ? `上次同步：${formatFullDateTime(acc.lastSyncAt)}`
+                  : '尚未完成同步'}
           </div>
         </div>
 
