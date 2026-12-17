@@ -1171,6 +1171,8 @@ func (c *EASClient) DownloadAttachment(
 }
 
 // SearchMessages 通过 EAS Search(Mailbox) 执行服务端历史全量搜索。
+// 请求固定 DeepTraversal 整箱。defaultInboxFolderID 不再当作缺省目录：
+// 结果没有 CollectionId 时文件夹留空，避免把已发送或其他目录的命中写成收件箱。
 func (c *EASClient) SearchMessages(
 	ctx context.Context,
 	accountID, defaultInboxFolderID, endpoint, username, password, deviceID, protocolVersion, policyKey, query string,
@@ -1225,7 +1227,7 @@ func (c *EASClient) SearchMessages(
 				if serverID == "" {
 					continue
 				}
-				folderID := defaultInboxFolderID
+				folderID := ""
 				if colID := strings.TrimSpace(resNode.childText("CollectionId")); colID != "" {
 					folderID = folderLocalID(accountID, colID)
 				}

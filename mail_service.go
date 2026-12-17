@@ -3931,11 +3931,12 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		pendingFolderIDs := map[string]struct{}{}
 		for _, item := range remoteList {
 			item.Source = "remote-search"
-			// 非 EWS 的空文件夹仍回落到收件箱。EWS 已发送或归档没有本地 id 时解析自己的文件夹，禁止写成收件箱。
-			if item.FolderID == "" && acc.Provider != ProviderExchangeEWS {
+			// EAS Search 是整箱检索。没有 CollectionId 时文件夹为空，不能回落到收件箱。
+			// 其他协议的空文件夹仍回落到收件箱。EWS 已发送或归档没有本地 id 时解析自己的文件夹。
+			if item.FolderID == "" && !viaEAS && acc.Provider != ProviderExchangeEWS {
 				item.FolderID = inboxFolderID
 			}
-			if item.FolderID == "" && acc.Provider == ProviderExchangeEWS {
+			if item.FolderID == "" && !viaEAS && acc.Provider == ProviderExchangeEWS {
 				key := strings.ToLower(strings.TrimSpace(item.searchDistinguishedFolder))
 				if folderID, seen := resolvedDistinguished[key]; seen {
 					if folderID != "" {
@@ -3950,11 +3951,27 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 				}
 			}
 			if viaEAS && hasEASFallback(acc) {
-				// EAS Search 返回的 folderID 是 folderLocalID(accID, colID)，映射到已对齐的本地 folderID
+				// EAS Search 的 folderID 是 folderLocalID(accID, CollectionId)，映射到已对齐的本地 folderID。
+				// 对不上已有目录时留空：不写入收件箱，也不用未落库的 id 让这一批外键失败。
+				mapped := ""
 				for _, f := range folders {
-					if f.EASRemoteID != "" && folderLocalID(acc.ID, f.EASRemoteID) == item.FolderID {
-						item.FolderID = f.ID
+					if f.EASRemoteID != "" && folderLocalID(acc.ID, f.EASRemoteID) == item.FolderID && f.ID != "" {
+						mapped = f.ID
 						break
+					}
+				}
+				if mapped != "" {
+					item.FolderID = mapped
+				} else if strings.TrimSpace(item.FolderID) != "" {
+					known := false
+					for _, f := range folders {
+						if f.ID == item.FolderID {
+							known = true
+							break
+						}
+					}
+					if !known {
+						item.FolderID = ""
 					}
 				}
 			}

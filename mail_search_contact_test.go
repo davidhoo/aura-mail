@@ -1267,10 +1267,13 @@ func TestSearchBatchResolvesDistinguishedFolderOnce(t *testing.T) {
 
 func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 	const (
-		existingLongID = "AAMkAG-existing-long-id"
-		newLongID      = "AAMkAG-new-long-id"
-		existingID     = "msg-eas-existing"
-		dateText       = "2026-12-02T00:00:00.000Z"
+		existingLongID  = "AAMkAG-existing-long-id"
+		newLongID       = "AAMkAG-new-long-id"
+		orphanLongID    = "AAMkAG-no-collection-id"
+		existingID      = "msg-eas-existing"
+		dateText        = "2026-12-02T00:00:00.000Z"
+		inboxCollection = "17"
+		sentCollection  = "8"
 	)
 	ewsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1289,6 +1292,7 @@ func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 		results := []*wbNode{
 			wbElem(cpSearch, "Result",
 				wbText(cpSearch, "LongId", existingLongID),
+				wbText(cpAirSync, "CollectionId", inboxCollection),
 				wbElem(cpSearch, "Properties",
 					wbText(cpEmail, "Subject", "已有往来"),
 					wbText(cpEmail, "From", "李 <li@example.com>"),
@@ -1297,8 +1301,17 @@ func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 			),
 			wbElem(cpSearch, "Result",
 				wbText(cpSearch, "LongId", newLongID),
+				wbText(cpAirSync, "CollectionId", sentCollection),
 				wbElem(cpSearch, "Properties",
 					wbText(cpEmail, "Subject", "新往来"),
+					wbText(cpEmail, "From", "李 <li@example.com>"),
+					wbText(cpEmail, "DateReceived", dateText),
+				),
+			),
+			wbElem(cpSearch, "Result",
+				wbText(cpSearch, "LongId", orphanLongID),
+				wbElem(cpSearch, "Properties",
+					wbText(cpEmail, "Subject", "无目录往来"),
 					wbText(cpEmail, "From", "李 <li@example.com>"),
 					wbText(cpEmail, "DateReceived", dateText),
 				),
@@ -1341,9 +1354,17 @@ func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("写入凭据失败：%v", err)
 	}
-	inbox := Folder{ID: "fld-inbox", AccountID: acc.ID, RemoteID: "inbox", EASRemoteID: "17", DisplayName: "收件箱", FolderType: "inbox"}
-	if err := store.UpsertFolders([]Folder{inbox}); err != nil {
-		t.Fatalf("写入收件箱失败：%v", err)
+	inbox := Folder{ID: "fld-inbox", AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	sent := Folder{ID: "fld-sent", AccountID: acc.ID, RemoteID: "sent", DisplayName: "已发送", FolderType: "sent"}
+	if err := store.UpsertFolders([]Folder{inbox, sent}); err != nil {
+		t.Fatalf("写入文件夹失败：%v", err)
+	}
+	// UpsertFolders 不写 eas_remote_id。检索映射读的是库里的 CollectionId 对应关系。
+	if _, err := store.db.Exec(`UPDATE folders SET eas_remote_id = ? WHERE id = ?`, inboxCollection, inbox.ID); err != nil {
+		t.Fatalf("写入收件箱 EAS 目录 id 失败：%v", err)
+	}
+	if _, err := store.db.Exec(`UPDATE folders SET eas_remote_id = ? WHERE id = ?`, sentCollection, sent.ID); err != nil {
+		t.Fatalf("写入已发送 EAS 目录 id 失败：%v", err)
 	}
 	received := parseRFC3339Millis(dateText)
 	existingRemote := "eas:already-stored-row"
@@ -1353,10 +1374,13 @@ func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("写入已有邮件失败：%v", err)
 	}
-	stableRemote := easStableRemoteKey(inbox.ID, "", "", received, "li@example.com", "新往来")
+	stableRemote := easStableRemoteKey(sent.ID, "", "", received, "li@example.com", "新往来")
 	stableID := messageLocalID(acc.ID, stableRemote)
 	existingDerived := messageLocalID(acc.ID, existingLongID)
 	newDerived := messageLocalID(acc.ID, newLongID)
+	orphanDerived := messageLocalID(acc.ID, orphanLongID)
+	orphanInboxRemote := easStableRemoteKey(inbox.ID, "", "", received, "li@example.com", "无目录往来")
+	orphanInboxID := messageLocalID(acc.ID, orphanInboxRemote)
 	if stableID == newDerived || existingID == existingDerived {
 		t.Fatal("测试前提失败：推导 id 不能等于实际 id")
 	}
@@ -1375,26 +1399,43 @@ func TestEWSFallbackSearchReturnsStoredID(t *testing.T) {
 	sawExisting := false
 	sawNew := false
 	for _, item := range combined {
-		if item.ID == existingDerived || item.ID == newDerived {
-			t.Fatalf("不应返回 EWS LongId 推导出的 id，实际 local=%+v remote=%+v", result.LocalMatches, result.RemoteMatches)
+		if item.ID == existingDerived || item.ID == newDerived || item.ID == orphanDerived || item.ID == orphanInboxID {
+			t.Fatalf("不应返回推导 id，实际 local=%+v remote=%+v", result.LocalMatches, result.RemoteMatches)
+		}
+		if item.Subject == "无目录往来" {
+			t.Fatalf("没有 CollectionId 的命中不应返回，实际 %+v", item)
 		}
 		if item.ID == existingID {
 			sawExisting = true
 		}
 		if item.ID == stableID {
 			sawNew = true
+			if item.FolderID != sent.ID {
+				t.Fatalf("已发送命中应落在 %s，实际 %s", sent.ID, item.FolderID)
+			}
 		}
 	}
 	if !sawExisting || !sawNew {
 		t.Fatalf("应返回已有行 %s 和稳定键 %s，实际 local=%+v remote=%+v", existingID, stableID, result.LocalMatches, result.RemoteMatches)
 	}
 	kept, err := store.GetMessageSummary(existingID)
-	if err != nil || kept.RemoteID != existingRemote {
-		t.Fatalf("已有行的 remote id 应保持稳定键，err=%v row=%+v", err, kept)
+	if err != nil || kept.RemoteID != existingRemote || kept.FolderID != inbox.ID {
+		t.Fatalf("已有行应留在收件箱并保持稳定键，err=%v row=%+v", err, kept)
 	}
 	created, err := store.GetMessageSummary(stableID)
-	if err != nil || created.RemoteID != stableRemote {
-		t.Fatalf("新邮件应按稳定键入库，err=%v row=%+v", err, created)
+	if err != nil || created.RemoteID != stableRemote || created.FolderID != sent.ID {
+		t.Fatalf("新邮件应按稳定键写入已发送，err=%v row=%+v", err, created)
+	}
+	if _, err := store.GetMessageSummary(orphanInboxID); err == nil {
+		t.Fatal("没有 CollectionId 的邮件不应写入收件箱")
+	}
+	var orphanCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id = ? AND subject = ?`, acc.ID, "无目录往来").Scan(&orphanCount); err != nil || orphanCount != 0 {
+		t.Fatalf("没有 CollectionId 的邮件不应入库，count=%d err=%v", orphanCount, err)
+	}
+	var sentInInbox int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id = ? AND folder_id = ? AND subject = ?`, acc.ID, inbox.ID, "新往来").Scan(&sentInInbox); err != nil || sentInInbox != 0 {
+		t.Fatalf("已发送命中不应写入收件箱，count=%d err=%v", sentInInbox, err)
 	}
 	if _, err := store.GetMessageSummary(newDerived); err == nil {
 		t.Fatalf("推导 id %s 不应入库", newDerived)
