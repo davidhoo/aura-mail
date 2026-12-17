@@ -153,6 +153,12 @@ type MessageDetail struct {
 	FetchedFromRemote bool             `json:"fetchedFromRemote"`
 }
 
+// MessageLocation 描述一封邮件及其所在文件夹，供点击新邮件通知后定位目标邮件。
+type MessageLocation struct {
+	Message MessageSummary `json:"message"`
+	Folder  Folder         `json:"folder"`
+}
+
 // SyncSettings 控制后台自动增量轮询与新邮件系统通知。
 type SyncSettings struct {
 	AutoSyncMinutes     int  `json:"autoSyncMinutes"` // 0 表示关闭，默认 3 分钟
