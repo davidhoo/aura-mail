@@ -1913,6 +1913,19 @@ func (s *MailService) CreateFolder(ctx context.Context, input CreateFolderInput)
 		}
 		parentRemoteID = parent.RemoteID
 		parentEASRemoteID = easFolderRemoteID(parent)
+		if syntheticEWSFolderRemoteID(parentRemoteID) || syntheticEWSFolderRemoteID(parentEASRemoteID) {
+			if acc.Provider != ProviderExchangeEWS || !syntheticEWSFolderRemoteID(parent.RemoteID) {
+				return Folder{}, errors.New("占位父文件夹不能作为父目录发送")
+			}
+			resolved, rErr := s.resolvePlaceholderParentRemoteID(ctx, acc, secret, parent)
+			if rErr != nil {
+				return Folder{}, rErr
+			}
+			parentRemoteID = resolved
+			if err := store.noteResolvedFolderRemoteID(parent.ID, acc.ID, resolved); err != nil {
+				return Folder{}, err
+			}
+		}
 	}
 
 	var created Folder
@@ -1928,6 +1941,9 @@ func (s *MailService) CreateFolder(ctx context.Context, input CreateFolderInput)
 				return cErr
 			},
 			func(c context.Context) error {
+				if err := rejectSyntheticFolderParent(parentEASRemoteID); err != nil {
+					return err
+				}
 				easSecret := s.ensureEASSecretReady(acc, secret)
 				var cErr error
 				created, cErr = s.getEASClient().CreateFolder(c, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, parentEASRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, easSecret))
@@ -1935,6 +1951,9 @@ func (s *MailService) CreateFolder(ctx context.Context, input CreateFolderInput)
 			},
 		)
 	case ProviderExchangeEAS:
+		if err := rejectSyntheticFolderParent(parentEASRemoteID); err != nil {
+			return Folder{}, err
+		}
 		created, err = s.getEASClient().CreateFolder(ctx, acc.ID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, parentEASRemoteID, input.DisplayName, s.makeEASPolicyUpdater(acc.ID, secret))
 	case ProviderIMAP:
 		var mailbox string
@@ -3584,6 +3603,70 @@ func localSearchFolderRemoteID(folderType string) string {
 	return "local-search:" + strings.TrimSpace(folderType)
 }
 
+func rejectSyntheticFolderParent(remoteID string) error {
+	if syntheticEWSFolderRemoteID(remoteID) {
+		return errors.New("拒绝把占位文件夹当作父目录发送")
+	}
+	return nil
+}
+
+func distinguishedIDForFolderType(folderType string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(folderType)) {
+	case "sent", "sentitems":
+		return "sentitems", true
+	case "archive":
+		return "archive", true
+	case "inbox":
+		return "inbox", true
+	case "drafts":
+		return "drafts", true
+	case "junk", "junkemail":
+		return "junkemail", true
+	case "deleted", "trash", "deleteditems":
+		return "deleteditems", true
+	default:
+		return "", false
+	}
+}
+
+// distinguishedIDForPlaceholder 把占位 remote id 映射成该文件夹类型的 DistinguishedFolderId。
+func distinguishedIDForPlaceholder(folder Folder) (string, bool) {
+	remote := strings.TrimSpace(folder.RemoteID)
+	lower := strings.ToLower(remote)
+	switch {
+	case strings.HasPrefix(lower, "distinguished:"):
+		id := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(lower, "distinguished:")))
+		if id == "" {
+			return "", false
+		}
+		return id, true
+	case strings.HasPrefix(lower, "local-search:"):
+		if id, ok := distinguishedIDForFolderType(folder.FolderType); ok {
+			return id, true
+		}
+		return distinguishedIDForFolderType(strings.TrimPrefix(lower, "local-search:"))
+	default:
+		return "", false
+	}
+}
+
+// resolvePlaceholderParentRemoteID 用 GetFolder 把占位父夹解析成真实 FolderId。解析不到时不创建文件夹。
+func (s *MailService) resolvePlaceholderParentRemoteID(ctx context.Context, acc Account, secret AccountSecret, parent Folder) (string, error) {
+	distinguishedID, ok := distinguishedIDForPlaceholder(parent)
+	if !ok || s.ewsClient == nil || strings.TrimSpace(acc.Endpoint) == "" {
+		return "", errors.New("占位父文件夹无法解析为真实目录，已拒绝创建")
+	}
+	username := strings.TrimSpace(secret.Username)
+	if username == "" {
+		username = strings.TrimSpace(acc.Username)
+	}
+	folder, err := s.ewsClient.GetDistinguishedFolder(ctx, acc.Endpoint, EWSAuthType(acc.AuthMode), username, secret.Password, distinguishedID)
+	if err != nil || !ewsRemoteFolderIDSendable(folder.RemoteID) {
+		return "", errors.New("占位父文件夹无法解析为真实目录，已拒绝创建")
+	}
+	return strings.TrimSpace(folder.RemoteID), nil
+}
+
 // ewsRemoteFolderIDSendable 判断 remote id 是否可以放进 ParentFolderIds 或 MoveItem 的 FolderId。
 func ewsRemoteFolderIDSendable(remoteID string) bool {
 	remoteID = strings.TrimSpace(remoteID)
@@ -3626,7 +3709,7 @@ func remoteOwnedByInbox(folders []Folder, remoteID, inboxFolderID string) bool {
 // ensureEWSSearchFolder 为没有本地 id 的已发送或归档命中找到自己的文件夹。
 // 优先用 GetFolder DistinguishedFolderId 的真实 FolderId 复用或建立目录。
 // 真实 id 拿不到时只建本地占位夹，remote id 不会被当成 EWS FolderId 发送，也不会写成收件箱。
-func ensureEWSSearchFolder(ctx context.Context, store *MailStore, client *EWSClient, acc Account, secret AccountSecret, folders *[]Folder, distinguishedID, inboxFolderID string) string {
+func ensureEWSSearchFolder(ctx context.Context, store *MailStore, client *EWSClient, acc Account, secret AccountSecret, folders *[]Folder, distinguishedID, inboxFolderID string, keepPlaceholderIDs map[string]struct{}) string {
 	folderType, displayName, ok := ewsSearchFolderSpec(distinguishedID)
 	if !ok || store == nil || folders == nil {
 		return ""
@@ -3682,7 +3765,7 @@ func ensureEWSSearchFolder(ctx context.Context, store *MailStore, client *EWSCli
 	if !ewsRemoteFolderIDSendable(created.RemoteID) && !syntheticEWSFolderRemoteID(created.RemoteID) {
 		return ""
 	}
-	if err := store.UpsertFolders([]Folder{created}); err != nil {
+	if err := store.UpsertFoldersKeepingPlaceholders([]Folder{created}, keepPlaceholderIDs); err != nil {
 		return ""
 	}
 	refresh()
@@ -3812,9 +3895,13 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		}
 
 		// 将历史检索命中的轻量元数据记入本地表，这样用户点击后可直接走 GetMessageDetail 按需拉取正文。
-		// 入库后再按库里的实际 id 返回：移动后的行会换 remote id 并保留旧 id，ON CONFLICT 也不会改 id。
+		// 同一个 DistinguishedFolderId 在这一批里只解析一次，避免后一封 GetFolder 成功时删掉前一封还没写入的占位夹。
+		// 入库后再按库里实际写下的 id 返回。EAS 回退会换成稳定键或已有行，不能再用原来的 EWS LongId 反查。
 		prepared := make([]MessageSummary, 0, len(remoteList))
 		var persistable []MessageSummary
+		persistableIdx := make([]int, 0, len(remoteList))
+		resolvedDistinguished := map[string]string{}
+		pendingFolderIDs := map[string]struct{}{}
 		for _, item := range remoteList {
 			item.Source = "remote-search"
 			// 非 EWS 的空文件夹仍回落到收件箱。EWS 已发送或归档没有本地 id 时解析自己的文件夹，禁止写成收件箱。
@@ -3822,8 +3909,17 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 				item.FolderID = inboxFolderID
 			}
 			if item.FolderID == "" && acc.Provider == ProviderExchangeEWS {
-				if resolved := ensureEWSSearchFolder(ctx, store, s.ewsClient, acc, secret, &folders, item.searchDistinguishedFolder, inboxFolderID); resolved != "" {
-					item.FolderID = resolved
+				key := strings.ToLower(strings.TrimSpace(item.searchDistinguishedFolder))
+				if folderID, seen := resolvedDistinguished[key]; seen {
+					if folderID != "" {
+						item.FolderID = folderID
+					}
+				} else {
+					resolved := ensureEWSSearchFolder(ctx, store, s.ewsClient, acc, secret, &folders, item.searchDistinguishedFolder, inboxFolderID, pendingFolderIDs)
+					resolvedDistinguished[key] = resolved
+					if resolved != "" {
+						item.FolderID = resolved
+					}
 				}
 			}
 			if viaEAS && hasEASFallback(acc) {
@@ -3836,29 +3932,28 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 				}
 			}
 			item.FolderID = preserveSearchFolderID(store, item, inboxFolderID)
+			if strings.TrimSpace(item.FolderID) != "" {
+				pendingFolderIDs[item.FolderID] = struct{}{}
+			}
 			prepared = append(prepared, item)
 			if item.FolderID != "" {
 				persistable = append(persistable, item)
+				persistableIdx = append(persistableIdx, len(prepared)-1)
 			}
 		}
+		var stored []MessageSummary
+		var upsertErr error
 		if len(persistable) > 0 {
 			if shouldUseDualMessageStore(acc, viaEAS) {
-				_ = store.UpsertMessageSummariesDual(persistable, viaEAS)
+				stored, upsertErr = store.UpsertMessageSummariesDualIdentities(persistable, viaEAS)
 			} else {
-				_ = store.UpsertMessageSummaries(persistable)
+				upsertErr = store.UpsertMessageSummaries(persistable)
 			}
 		}
 		returned := make(map[string]struct{}, len(prepared))
-		for i := range prepared {
-			if actualID, folderID, ok := store.messageIdentityByRemote(prepared[i].AccountID, prepared[i].RemoteID); ok {
-				prepared[i].ID = actualID
-				if strings.TrimSpace(folderID) != "" {
-					prepared[i].FolderID = folderID
-				}
-			}
-		}
-		for _, item := range prepared {
-			if item.ID == "" {
+		persisted := applyStoredSearchIdentities(store, prepared, persistableIdx, stored, upsertErr)
+		for i, item := range prepared {
+			if !persisted[i] || item.ID == "" {
 				continue
 			}
 			if _, exists := localSeen[item.ID]; exists {
@@ -3875,6 +3970,42 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		res.RemoteError = strings.Join(remoteErrs, "；")
 	}
 	return res, nil
+}
+
+// applyStoredSearchIdentities 用入库函数实际写下的 id 替换推导 id。
+// 入库失败或库里没有这封邮件时清空推导 id，调用方不得把它放进搜索结果。
+func applyStoredSearchIdentities(store *MailStore, prepared []MessageSummary, persistableIdx []int, stored []MessageSummary, upsertErr error) []bool {
+	persisted := make([]bool, len(prepared))
+	if upsertErr == nil {
+		for j, row := range stored {
+			if j >= len(persistableIdx) || strings.TrimSpace(row.ID) == "" {
+				continue
+			}
+			idx := persistableIdx[j]
+			prepared[idx].ID = row.ID
+			if strings.TrimSpace(row.FolderID) != "" {
+				prepared[idx].FolderID = row.FolderID
+			}
+			persisted[idx] = true
+		}
+	}
+	for i := range prepared {
+		if persisted[i] {
+			continue
+		}
+		if store != nil {
+			if actualID, folderID, ok := store.messageIdentityByRemote(prepared[i].AccountID, prepared[i].RemoteID); ok {
+				prepared[i].ID = actualID
+				if strings.TrimSpace(folderID) != "" {
+					prepared[i].FolderID = folderID
+				}
+				persisted[i] = true
+				continue
+			}
+		}
+		prepared[i].ID = ""
+	}
+	return persisted
 }
 
 // ---- 本地轻量状态整理与本地草稿（绝不修改或删除服务器邮件） ----

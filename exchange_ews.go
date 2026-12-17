@@ -2271,9 +2271,13 @@ func (c *EWSClient) CreateFolder(ctx context.Context, endpoint string, authType 
 	if displayName == "" {
 		return Folder{}, errors.New("文件夹名称不能为空")
 	}
+	parentRemoteID = strings.TrimSpace(parentRemoteID)
+	if syntheticEWSFolderRemoteID(parentRemoteID) {
+		return Folder{}, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
+	}
 	parentXML := `<t:DistinguishedFolderId Id="msgfolderroot"/>`
-	if strings.TrimSpace(parentRemoteID) != "" {
-		parentXML = fmt.Sprintf(`<t:FolderId Id="%s"/>`, xmlEscape(strings.TrimSpace(parentRemoteID)))
+	if parentRemoteID != "" {
+		parentXML = fmt.Sprintf(`<t:FolderId Id="%s"/>`, xmlEscape(parentRemoteID))
 	}
 	body := fmt.Sprintf(
 		`<m:CreateFolder><m:ParentFolderId>%s</m:ParentFolderId>`+
