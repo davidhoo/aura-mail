@@ -225,9 +225,8 @@ func (s *MailService) SummarizeMessageWithAI(ctx context.Context, messageID stri
 	if err != nil {
 		return MessageAIMeta{}, s.recordLLMCallFailure(cfg, err)
 	}
-	if s.aiLLMBreaker != nil {
-		s.recordLLMCallSuccess()
-	}
+	// 统一经持锁的 recordLLMCallSuccess 访问退避状态，不直接读 s.aiLLMBreaker
+	s.recordLLMCallSuccess()
 	if modelUsed == "" {
 		modelUsed = cfg.LLMModel
 	}
@@ -316,8 +315,7 @@ func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (stri
 	if err != nil {
 		return "", s.recordLLMCallFailure(cfg, err)
 	}
-	if s.aiLLMBreaker != nil {
-		s.recordLLMCallSuccess()
-	}
+	// 统一经持锁的 recordLLMCallSuccess 访问退避状态，不直接读 s.aiLLMBreaker
+	s.recordLLMCallSuccess()
 	return strings.TrimSpace(reply), nil
 }

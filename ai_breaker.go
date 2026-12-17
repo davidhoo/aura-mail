@@ -567,10 +567,10 @@ func (s *MailService) RetryAIDecision(ctx context.Context, accountID string) (ma
 	return out, nil
 }
 
-// recordLLMCallSuccess 大模型请求成功一次即清除退避状态（仅当之前确实退避过时广播恢复）。
+// recordLLMCallSuccess 大模型请求成功一次即清除退避状态（持锁取值；仅在状态翻转时广播恢复）。
 func (s *MailService) recordLLMCallSuccess() {
 	lb := s.llmBreakerCurrent()
-	if lb == nil || lb.Snapshot().State != breakerOpen {
+	if lb == nil {
 		return
 	}
 	lb.RecordSuccess()

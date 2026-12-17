@@ -134,6 +134,7 @@ type aiStubServer struct {
 	dumpBody atomic.Bool
 	dumped   atomic.Int64
 	failNth  atomic.Int64 // 非 0 时，每隔 failNth 个请求失败一次（用于构造「失败不连续」）
+	chatOK   atomic.Bool  // 为 true 时 /v1/chat/completions 返回合法 chat 响应（覆盖大模型成功路径）
 }
 
 // respondFailure 以「声明长度后立即断开」的方式返回连接层失败（客户端读到 EOF，不等待超时）。
@@ -171,6 +172,10 @@ func newAIStubServer(t *testing.T) *aiStubServer {
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if stub.chatOK.Load() && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			_, _ = w.Write([]byte(`{"model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"已确认排期，周五 18:00 可以上线。"}}]}`))
+			return
+		}
 		if !stub.valid.Load() {
 			_, _ = w.Write([]byte(`{"answers":{},"model":"decision-model"}`))
 			return
@@ -493,11 +498,11 @@ func TestBreakerAccessConcurrentSafe(t *testing.T) {
 	fx.stub.failing.Store(true)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 24; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			switch i % 4 {
+			switch i % 6 {
 			case 0:
 				_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, i%2 == 0)
 			case 1:
@@ -507,6 +512,13 @@ func TestBreakerAccessConcurrentSafe(t *testing.T) {
 				_ = fx.svc.llmBreakerSnapshot()
 			case 3:
 				_, _ = fx.svc.GetTodayBriefing(context.Background(), fx.acc.ID)
+			case 4:
+				// 大模型成功路径（ai_llm.go 不再外层无锁判空，统一走持锁的 recordLLMCallSuccess）
+				fx.svc.recordLLMCallSuccess()
+				_ = fx.svc.llmBreakerSnapshot()
+			case 5:
+				// 大模型真实调用失败路径：经 recordLLMCallFailure 持锁登记退避
+				_ = fx.svc.recordLLMCallFailure(fx.svc.currentAIConfig(), &aiTransportError{msg: "不可达", wrap: context.DeadlineExceeded})
 			}
 		}(i)
 	}
@@ -516,6 +528,53 @@ func TestBreakerAccessConcurrentSafe(t *testing.T) {
 		if st.Scope == "" || st.RetryAt == 0 {
 			t.Fatalf("并发下不可用状态字段不一致：%+v", st)
 		}
+	}
+}
+
+// TestLLMBreakerLazyInitConcurrentSafe 专门覆盖 aiLLMBreaker 尚未创建（nil）时，
+// 多路并发首次访问（allowLLMCall / 成功 / 失败 / 快照 / 状态汇总）触发的惰性赋值：
+// 修掉 ai_llm.go 外层无锁判空后，所有访问都经持锁访问器，-race 下不应报竞争。
+func TestLLMBreakerLazyInitConcurrentSafe(t *testing.T) {
+	fx := newAIFixture(t, 4)
+	fx.stub.failing.Store(false)
+	fx.stub.chatOK.Store(true)
+
+	// 还原「尚未发起过大模型请求」的初始状态
+	fx.svc.aiBreakerMu.Lock()
+	fx.svc.aiLLMBreaker = nil
+	fx.svc.aiLLMKey = ""
+	fx.svc.aiBreakerMu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			switch i % 5 {
+			case 0:
+				_, _ = fx.svc.DraftWithAI(context.Background(), AIDraftInput{Mode: "expand", Instruction: "确认排期", Subject: "排期", Tone: "concise"})
+			case 1:
+				_ = fx.svc.allowLLMCall(fx.svc.currentAIConfig())
+			case 2:
+				fx.svc.recordLLMCallSuccess()
+			case 3:
+				_ = fx.svc.llmBreakerSnapshot()
+				_, _ = fx.svc.GetAIUnavailableState()
+			case 4:
+				_ = fx.svc.recordLLMCallFailure(fx.svc.currentAIConfig(), &aiTransportError{msg: "读取失败", wrap: context.DeadlineExceeded})
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 全部请求都已结束：大模型退避器一定已创建且状态自洽
+	lb := fx.svc.llmBreaker(fx.svc.currentAIConfig())
+	snap := lb.Snapshot()
+	if snap.State != breakerClosed && snap.State != breakerOpen {
+		t.Fatalf("大模型退避器状态异常：%+v", snap)
+	}
+	if st, _ := fx.svc.GetAIUnavailableState(); st.Unavailable && st.Scope != AIScopeLLM && st.Scope != AIScopeDecision {
+		t.Fatalf("并发下不可用状态 scope 异常：%+v", st)
 	}
 }
 
