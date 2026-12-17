@@ -109,6 +109,12 @@ func hasEASFallback(acc Account) bool {
 	return acc.Provider == ProviderExchangeEWS && strings.TrimSpace(acc.EASFallbackEndpoint) != ""
 }
 
+// shouldUseDualMessageStore 判断本次同步是否应走稳定本地键 + 内容指纹/Message-ID 合并的邮件入库路径。
+// 纯 EAS 账号与走 EAS 通道的 EWS 账号均不得把易变的 ServerId 当作邮件本地主键。
+func shouldUseDualMessageStore(acc Account, viaEAS bool) bool {
+	return acc.Provider == ProviderExchangeEAS || viaEAS || hasEASFallback(acc)
+}
+
 // ensureEASSecretReady 确保双通道账号的钥匙串凭据中包含固定的 iPad DeviceId 与协议版本。
 func (s *MailService) ensureEASSecretReady(acc Account, secret AccountSecret) AccountSecret {
 	changed := false
@@ -168,6 +174,119 @@ func easMessageRemoteID(m MessageSummary) string {
 		return rid
 	}
 	return ""
+}
+
+// effectiveConversationGUID 返回邮件归一化后的 16 字节 ConversationGUID（优先已入库字段，其次从原始 ConversationId 提取）。
+func effectiveConversationGUID(convGUID, convID string) string {
+	if g := strings.ToLower(strings.TrimSpace(convGUID)); g != "" {
+		return g
+	}
+	return extractConversationGUID(convID)
+}
+
+// easOwnershipStatus 表示一次 EAS 正文响应与本地邮件摘要的归属校验结果。
+type easOwnershipStatus int
+
+const (
+	easOwnershipUnknown easOwnershipStatus = iota
+	easOwnershipMatched
+	easOwnershipMismatch
+)
+
+// fetchedBodyHasIdentityMetadata 判断正文响应是否携带可用于归属校验的邮件身份字段。
+func fetchedBodyHasIdentityMetadata(res RemoteBodyResult) bool {
+	return normalizeMessageID(res.InternetMessageID) != "" ||
+		strings.TrimSpace(res.Subject) != "" ||
+		strings.TrimSpace(res.SenderEmail) != "" ||
+		res.ReceivedAt > 0 ||
+		strings.TrimSpace(res.ConversationID) != ""
+}
+
+// checkFetchedBodyOwnership 校验按协议 ID 取回的正文/附件是否确实属于 summary 对应的邮件。
+// 不单独信任协议 ID（EAS ServerId / EWS ItemId / IMAP UID）：
+// 1) 双方都有 RFC 5322 Message-ID 时优先比对（规范化去尖括号与空白）；
+// 2) 缺失/不一致时再比对标题、发件人、时间与会话 GUID 内容指纹；
+// 3) 缺省身份字段时退化为摘要预览比对；仍无法判断返回 Unknown 交由调用方刷新映射或走 Search LongId 复核。
+func checkFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) easOwnershipStatus {
+	if !fetchedBodyHasIdentityMetadata(res) {
+		if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
+			return easOwnershipMatched
+		}
+		if trustedBySearch {
+			return easOwnershipMatched
+		}
+		return easOwnershipUnknown
+	}
+
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	resMID := normalizeMessageID(res.InternetMessageID)
+	if sumMID != "" && resMID != "" && sumMID != resMID {
+		return easOwnershipMismatch
+	}
+	sumSubject := strings.TrimSpace(summary.Subject)
+	resSubject := strings.TrimSpace(res.Subject)
+	if sumSubject != "" && resSubject != "" && !strings.EqualFold(sumSubject, resSubject) {
+		return easOwnershipMismatch
+	}
+	sumSender := strings.ToLower(strings.TrimSpace(summary.SenderEmail))
+	resSender := strings.ToLower(strings.TrimSpace(res.SenderEmail))
+	if sumSender != "" && resSender != "" && sumSender != resSender {
+		return easOwnershipMismatch
+	}
+	timeComparable := summary.ReceivedAt > 0 && res.ReceivedAt > 0
+	timeDiff := absInt64(summary.ReceivedAt - res.ReceivedAt)
+	if timeComparable && timeDiff > 5000 {
+		return easOwnershipMismatch
+	}
+	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
+	resGUID := extractConversationGUID(res.ConversationID)
+	if sumGUID != "" && resGUID != "" && sumGUID != resGUID {
+		return easOwnershipMismatch
+	}
+
+	if sumMID != "" && resMID != "" && sumMID == resMID {
+		return easOwnershipMatched
+	}
+	subjectEqual := sumSubject != "" && resSubject != "" && strings.EqualFold(sumSubject, resSubject)
+	senderEqual := sumSender != "" && resSender != "" && sumSender == resSender
+	if sumGUID != "" && resGUID != "" && sumGUID == resGUID {
+		if !timeComparable || timeDiff <= 5000 {
+			return easOwnershipMatched
+		}
+	}
+	if timeComparable && timeDiff <= 5000 && (senderEqual || subjectEqual) {
+		return easOwnershipMatched
+	}
+	if subjectEqual && senderEqual {
+		return easOwnershipMatched
+	}
+	if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
+		return easOwnershipMatched
+	}
+	if trustedBySearch {
+		return easOwnershipMatched
+	}
+	return easOwnershipUnknown
+}
+
+// easSummaryMatchesFingerprint 按与 UpsertMessageSummariesDual 一致的规则判断两条摘要是否同一封邮件：
+// 双方都有 RFC 5322 Message-ID 时优先按规范化 Message-ID 比对；缺失时退回内容指纹。
+func easSummaryMatchesFingerprint(candidate, summary MessageSummary) bool {
+	candMID := normalizeMessageID(candidate.InternetMessageID)
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	if candMID != "" && sumMID != "" {
+		return candMID == sumMID
+	}
+	candGUID := effectiveConversationGUID(candidate.ConversationGUID, candidate.ConversationID)
+	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
+	senderEqual := strings.EqualFold(strings.TrimSpace(candidate.SenderEmail), strings.TrimSpace(summary.SenderEmail))
+	if candGUID != "" && sumGUID != "" && candGUID == sumGUID &&
+		absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 5000 && senderEqual {
+		return true
+	}
+	return absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 3000 &&
+		senderEqual &&
+		strings.TrimSpace(candidate.Subject) == strings.TrimSpace(summary.Subject)
 }
 
 func absInt64(v int64) int64 {

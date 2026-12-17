@@ -843,14 +843,7 @@ func parseEASMessageSummary(accountID, folderID, serverID string, appData *wbNod
 
 	meeting := parseEASMeetingInfo(appData, senderName, senderEmail)
 
-	convID := ""
-	if cidNode := appData.child("ConversationId"); cidNode != nil {
-		if len(cidNode.Opaque) > 0 {
-			convID = hex.EncodeToString(cidNode.Opaque)
-		} else {
-			convID = strings.TrimSpace(cidNode.Text)
-		}
-	}
+	convID := parseEASConversationID(appData)
 
 	preview := ""
 	if bodyNode := appData.child("Body"); bodyNode != nil {
@@ -874,28 +867,57 @@ func parseEASMessageSummary(accountID, folderID, serverID string, appData *wbNod
 	}
 
 	return MessageSummary{
-		ID:             messageLocalID(accountID, serverID),
-		AccountID:      accountID,
-		FolderID:       folderID,
-		RemoteID:       serverID,
-		ConversationID: convID,
-		Subject:        subject,
-		SenderName:     senderName,
-		SenderEmail:    senderEmail,
-		To:             toList,
-		Cc:             ccList,
-		ReceivedAt:     receivedAt,
-		BodyPreview:    preview,
-		IsRead:         isRead,
-		HasAttachments: hasAttachments,
-		LocalStarred:   flagged,
-		FlagStatus:     flagStatus,
-		Importance:     importance,
-		LastVerb:       lastVerb,
-		Categories:     nonNilStrings(categories),
-		Meeting:        meeting,
-		Source:         source,
+		ID:                messageLocalID(accountID, serverID),
+		AccountID:         accountID,
+		FolderID:          folderID,
+		RemoteID:          serverID,
+		ConversationID:    convID,
+		InternetMessageID: parseEASInternetMessageID(appData),
+		Subject:           subject,
+		SenderName:        senderName,
+		SenderEmail:       senderEmail,
+		To:                toList,
+		Cc:                ccList,
+		ReceivedAt:        receivedAt,
+		BodyPreview:       preview,
+		IsRead:            isRead,
+		HasAttachments:    hasAttachments,
+		LocalStarred:      flagged,
+		FlagStatus:        flagStatus,
+		Importance:        importance,
+		LastVerb:          lastVerb,
+		Categories:        nonNilStrings(categories),
+		Meeting:           meeting,
+		Source:            source,
 	}
+}
+
+// parseEASConversationID 从 EAS 邮件属性节点中解析 ConversationId（兼容二进制 opaque 与文本两种编码）。
+func parseEASConversationID(node *wbNode) string {
+	if node == nil {
+		return ""
+	}
+	cidNode := node.child("ConversationId")
+	if cidNode == nil {
+		return ""
+	}
+	if len(cidNode.Opaque) > 0 {
+		return hex.EncodeToString(cidNode.Opaque)
+	}
+	return strings.TrimSpace(cidNode.Text)
+}
+
+// parseEASInternetMessageID 兼容部分网关在 EAS 邮件属性中回传的 RFC 5322 Message-ID（缺省时为空，由内容指纹兜底）。
+func parseEASInternetMessageID(node *wbNode) string {
+	if node == nil {
+		return ""
+	}
+	for _, tag := range []string{"InternetMessageId", "InternetMessageID", "MessageId"} {
+		if v := strings.TrimSpace(node.childText(tag)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func parseMeetingTimeMillis(raw string) int64 {
@@ -1019,10 +1041,15 @@ func (c *EASClient) FetchMessageBody(
 	}
 
 	res := RemoteBodyResult{
-		To:          parseEASAddressList(props.childText("To")),
-		Cc:          parseEASAddressList(props.childText("Cc")),
-		Attachments: []AttachmentMeta{},
+		To:                parseEASAddressList(props.childText("To")),
+		Cc:                parseEASAddressList(props.childText("Cc")),
+		Attachments:       []AttachmentMeta{},
+		InternetMessageID: parseEASInternetMessageID(props),
+		Subject:           strings.TrimSpace(props.childText("Subject")),
+		ReceivedAt:        parseRFC3339Millis(props.childText("DateReceived")),
+		ConversationID:    parseEASConversationID(props),
 	}
+	res.SenderName, res.SenderEmail = parseEASSingleAddress(props.childText("From"))
 	if bodyNode := props.child("Body"); bodyNode != nil {
 		bType := strings.TrimSpace(bodyNode.childText("Type"))
 		data := bodyNode.childText("Data")

@@ -398,29 +398,17 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	if err != nil {
 		return
 	}
+	// SyncKey 重置/重同步后旧 ServerId 已失效，先清空目录映射再由响应按 Message-ID/内容指纹重绑定
+	_ = store.InvalidateFolderEASRemoteIDs(acc.ID, inbox.ID)
 	var newlyArrived []MessageSummary
 	if len(page.Messages) > 0 {
-		if hasEASFallback(acc) {
-			// 按合并入库结果识别真正新到邮件，避免 ServerId 顺延或与 EWS 已合并记录冲突时误判为新邮件重复通知
-			if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
-				for _, m := range inserted {
-					if !m.IsRead {
-						newlyArrived = append(newlyArrived, m)
-					}
-				}
-			}
-		} else {
-			knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
-			for _, m := range page.Messages {
-				checkID := m.EASRemoteID
-				if checkID == "" {
-					checkID = m.RemoteID
-				}
-				if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
+		// 统一按稳定本地键 + 内容指纹合并入库，识别真正新到邮件，避免 ServerId 顺延/复用导致误判或重复通知
+		if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
+			for _, m := range inserted {
+				if !m.IsRead {
 					newlyArrived = append(newlyArrived, m)
 				}
 			}
-			_ = store.UpsertMessageSummaries(page.Messages)
 		}
 		store.RecalculateFolderUnreadCount(inbox.ID)
 	}
