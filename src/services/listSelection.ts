@@ -9,6 +9,37 @@ export interface ListScope {
   folderId: string | null;
 }
 
+export interface NotificationTargetScope {
+  accountId: string;
+  view: 'inbox' | 'archived' | 'snoozed' | 'folder';
+  folderId: string | null;
+}
+
+/**
+ * 点击新邮件通知后，解析目标邮件所在的列表范围：
+ * 已本地归档或稍后处理的邮件切到对应聚合视图，收件箱邮件切到所在账号收件箱，其余切到所在文件夹。
+ */
+export function notificationMessageScope(input: {
+  accountId: string;
+  folderId: string;
+  localArchived?: boolean;
+  localSnoozedUntil?: string;
+  folderType?: string | null;
+}): NotificationTargetScope {
+  const accountId = input.accountId.trim() || 'all';
+  const folderId = input.folderId.trim() || null;
+  if (input.localArchived) {
+    return { accountId, view: 'archived', folderId: null };
+  }
+  if ((input.localSnoozedUntil ?? '').trim()) {
+    return { accountId, view: 'snoozed', folderId: null };
+  }
+  if (input.folderType === 'inbox') {
+    return { accountId, view: 'inbox', folderId: null };
+  }
+  return { accountId, view: 'folder', folderId };
+}
+
 const SEP = '\u001f';
 
 /** 非文件夹视图不把 folderId 算进身份，避免从文件夹退回收件箱时串号。 */

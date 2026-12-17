@@ -32,6 +32,7 @@ import {
   LocalDraft,
   MailService,
   MeetingInfo,
+  MessageLocation,
   MessageAIMeta,
   MessageDetail,
   MessageListQuery,
@@ -88,6 +89,7 @@ export type {
   InlineAttachmentInput,
   LocalDraft,
   MeetingInfo,
+  MessageLocation,
   MessageAIMeta,
   MessageDetail,
   MessageListQuery,
@@ -312,6 +314,16 @@ export const mailClient = {
   async getMessageDetail(messageId: string): Promise<MessageDetail> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中查看邮件正文');
     return MailService.getMessageDetail(messageId);
+  },
+
+  async locateMessage(messageId: string): Promise<MessageLocation> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中定位邮件');
+    return MailService.locateMessage(messageId);
+  },
+
+  async notificationClickReady(): Promise<string> {
+    if (!isMyGo()) return '';
+    return MailService.notificationClickReady();
   },
 
   async openAttachment(attachmentId: string): Promise<AttachmentMeta> {
@@ -558,6 +570,11 @@ export const mailClient = {
   onMailUpdated(listener: (reason: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailUpdated.on(listener);
+  },
+
+  onNotificationClick(listener: (messageId: string) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailNotificationClick.on(listener);
   },
 };
 

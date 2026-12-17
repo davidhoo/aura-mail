@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -40,30 +41,31 @@ var MailUpdated = mygo.NewEvent[string]("mail:updated")
 
 // MailService 是暴露给前端的统一邮件核心引擎（四层按需缓存 + 钥匙串凭据隔离 + 软删除保护）。
 type MailService struct {
-	mu              sync.Mutex
-	store           *MailStore
-	creds           *CredentialStore
-	graphClient     *GraphClient
-	ewsClient       *EWSClient
-	easClient       *EASClient
-	imapClient      *IMAPClient
-	smtpClient      *SMTPClient
-	imapOnce        sync.Once
-	imapBG          sync.WaitGroup // 发信后的后台善后（已发送副本、原邮件标记）
-	imapBGCtx       context.Context
-	imapBGCancel    context.CancelFunc
-	imapSyncMu      sync.Mutex
-	imapAccountMu   map[string]*sync.Mutex // 按账号串行化 IMAP 收件箱同步，防 IDLE 与轮询并发重入
-	aiHTTPClient    *http.Client
-	aiGuardMu       sync.Mutex
-	aiGuardedClient *http.Client
-	transportMu     sync.RWMutex
-	transportState  map[string]*ewsFallbackState
-	pushMu          sync.RWMutex
-	pushWorkers     map[string]*pushWorkerHandle
-	bgStopCh        chan struct{}
-	bgStarted       bool
-	desktopReady    atomic.Bool
+	mu                 sync.Mutex
+	store              *MailStore
+	creds              *CredentialStore
+	graphClient        *GraphClient
+	ewsClient          *EWSClient
+	easClient          *EASClient
+	imapClient         *IMAPClient
+	smtpClient         *SMTPClient
+	imapOnce           sync.Once
+	imapBG             sync.WaitGroup // 发信后的后台善后（已发送副本、原邮件标记）
+	imapBGCtx          context.Context
+	imapBGCancel       context.CancelFunc
+	imapSyncMu         sync.Mutex
+	imapAccountMu      map[string]*sync.Mutex // 按账号串行化 IMAP 收件箱同步，防 IDLE 与轮询并发重入
+	aiHTTPClient       *http.Client
+	aiGuardMu          sync.Mutex
+	aiGuardedClient    *http.Client
+	transportMu        sync.RWMutex
+	transportState     map[string]*ewsFallbackState
+	pushMu             sync.RWMutex
+	pushWorkers        map[string]*pushWorkerHandle
+	bgStopCh           chan struct{}
+	bgStarted          bool
+	desktopReady       atomic.Bool
+	notificationClicks notificationClickBridge
 }
 
 func newMailService() *MailService {
@@ -83,6 +85,35 @@ func (s *MailService) EnableDesktopIntegration() {
 	// 启动时先对旧库中历史遗留的未读计数漂移做一次自愈，再刷新 Dock 红点
 	s.healStoredUnreadCountsOnStartup()
 	s.RefreshDockBadge()
+}
+
+// NotificationClickReady 由主窗口前端在挂载并订阅通知点击事件后调用，返回启动期间暂存的待打开邮件 ID。
+func (s *MailService) NotificationClickReady() string {
+	return s.notificationClicks.markReady()
+}
+
+// LocateMessage 按邮件 ID 查找本地摘要与所在文件夹，供点击新邮件通知后定位并打开目标邮件。
+func (s *MailService) LocateMessage(messageID string) (MessageLocation, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return MessageLocation{}, errors.New("该邮件可能已被删除或移出本地缓存")
+	}
+	store, err := s.ensureStore()
+	if err != nil {
+		return MessageLocation{}, err
+	}
+	summary, err := store.GetMessageSummary(messageID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MessageLocation{}, errors.New("该邮件可能已被删除或移出本地缓存")
+		}
+		return MessageLocation{}, err
+	}
+	folder, err := store.GetFolder(summary.FolderID)
+	if err != nil {
+		folder = Folder{ID: summary.FolderID, AccountID: summary.AccountID}
+	}
+	return MessageLocation{Message: summary, Folder: folder}, nil
 }
 
 func formatDockBadgeLabel(unread int) string {
