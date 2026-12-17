@@ -1037,6 +1037,95 @@ func TestCreateFolderUnderPlaceholderParentResolvesOrRejects(t *testing.T) {
 	})
 }
 
+func TestResolvedSentParentSyncsNonEmptyPageOntoStoredFolder(t *testing.T) {
+	const realSentID = "ews-sent-kept"
+	const childRemoteID = "ews-child-kept"
+	const messageRemoteID = "ews-sent-page-1"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		if strings.Contains(body, "local-search:") || strings.Contains(body, "distinguished:") {
+			t.Errorf("请求把占位 remote id 发给了 EWS：%s", body)
+		}
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		switch {
+		case strings.Contains(body, "<m:GetFolder>") && strings.Contains(body, `Id="sentitems"`):
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetFolderResponse><m:ResponseMessages><m:GetFolderResponseMessage ResponseClass="Success"><m:Folders><t:Folder><t:FolderId Id="` + realSentID + `"/><t:DisplayName>已发送</t:DisplayName></t:Folder></m:Folders></m:GetFolderResponseMessage></m:ResponseMessages></m:GetFolderResponse></s:Body></s:Envelope>`))
+		case strings.Contains(body, "<m:CreateFolder>"):
+			if !strings.Contains(body, `<t:FolderId Id="`+realSentID+`"/>`) {
+				t.Errorf("CreateFolder 父级不是真实 FolderId：%s", body)
+			}
+			_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><CreateFolderResponse><ResponseMessages><CreateFolderResponseMessage ResponseClass="Success"><Folders><Folder><FolderId Id="` + childRemoteID + `"/></Folder></Folders></CreateFolderResponseMessage></ResponseMessages></CreateFolderResponse></s:Body></s:Envelope>`))
+		case strings.Contains(body, "<m:FindFolder"):
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:FindFolderResponse><m:ResponseMessages><m:FindFolderResponseMessage ResponseClass="Success"><m:RootFolder IncludesLastItemInRange="true"><t:Folders><t:Folder><t:FolderId Id="ews-inbox-real"/><t:DisplayName>收件箱</t:DisplayName><t:FolderClass>IPF.Note</t:FolderClass><t:TotalCount>0</t:TotalCount><t:UnreadCount>0</t:UnreadCount></t:Folder><t:Folder><t:FolderId Id="` + realSentID + `"/><t:DisplayName>已发送</t:DisplayName><t:FolderClass>IPF.Note</t:FolderClass><t:TotalCount>1</t:TotalCount><t:UnreadCount>0</t:UnreadCount></t:Folder><t:Folder><t:FolderId Id="` + childRemoteID + `"/><t:ParentFolderId Id="` + realSentID + `"/><t:DisplayName>项目组</t:DisplayName><t:FolderClass>IPF.Note</t:FolderClass><t:TotalCount>0</t:TotalCount><t:UnreadCount>0</t:UnreadCount></t:Folder></t:Folders></m:RootFolder></m:FindFolderResponseMessage></m:ResponseMessages></m:FindFolderResponse></s:Body></s:Envelope>`))
+		case strings.Contains(body, "<m:FindItem") && strings.Contains(body, `<t:FolderId Id="`+realSentID+`"/>`) && !strings.Contains(body, "<m:QueryString>"):
+			_, _ = w.Write([]byte(ewsFindItemEnvelope(`<t:Message><t:ItemId Id="` + messageRemoteID + `"/><t:Subject>同步进来的已发送</t:Subject><t:DateTimeReceived>2026-12-16T00:00:00Z</t:DateTimeReceived><t:IsRead>true</t:IsRead><t:From><t:Mailbox><t:Name>我</t:Name><t:EmailAddress>me@example.com</t:EmailAddress></t:Mailbox></t:From></t:Message>`)))
+		case strings.Contains(body, "<m:FindItem"):
+			_, _ = w.Write([]byte(ewsFindItemEnvelope("")))
+		default:
+			http.Error(w, "unused", http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+	acc := Account{
+		ID: "acc-sync-stored-folder", Label: "公司 EWS", Email: "me@example.com",
+		Provider: ProviderExchangeEWS, Endpoint: server.URL, AuthMode: string(EWSAuthBasic),
+		Username: "me@example.com", ReadOnlyMode: false, SyncWindowDays: 30,
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		t.Fatalf("写入账号失败：%v", err)
+	}
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	if err := creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "basic", Username: "me@example.com", Password: "secret"}); err != nil {
+		t.Fatalf("写入凭据失败：%v", err)
+	}
+	inbox := Folder{ID: "fld-inbox-stored", AccountID: acc.ID, RemoteID: "ews-inbox-real", DisplayName: "收件箱", FolderType: "inbox"}
+	parent := Folder{ID: "fld-sent-kept", AccountID: acc.ID, RemoteID: "local-search:sent", DisplayName: "已发送", FolderType: "sent"}
+	if parent.ID == folderLocalID(acc.ID, realSentID) {
+		t.Fatal("测试前提失败：占位夹本地 id 不能等于按真实 FolderId 推导的 id")
+	}
+	if err := store.UpsertFolders([]Folder{inbox, parent}); err != nil {
+		t.Fatalf("写入文件夹失败：%v", err)
+	}
+	svc := &MailService{store: store, creds: creds, ewsClient: newEWSClient(server.Client().Transport)}
+	if _, err := svc.CreateFolder(context.Background(), CreateFolderInput{
+		AccountID: acc.ID, ParentFolderID: parent.ID, DisplayName: "项目组",
+	}); err != nil {
+		t.Fatalf("在已解析的已发送夹下创建子文件夹失败：%v", err)
+	}
+	if _, err := svc.SyncAccount(context.Background(), acc.ID); err != nil {
+		t.Fatalf("同步非空已发送页失败：%v", err)
+	}
+	folders, err := store.ListFolders(acc.ID)
+	if err != nil {
+		t.Fatalf("读取文件夹失败：%v", err)
+	}
+	var sent Folder
+	sentCount := 0
+	for _, folder := range folders {
+		if folder.FolderType == "sent" {
+			sentCount++
+			sent = folder
+		}
+	}
+	if sentCount != 1 || sent.ID != parent.ID || sent.RemoteID != realSentID {
+		t.Fatalf("同步后应沿用原本地 id %s 和真实 remote id %s，实际数量 %d，夹 %+v", parent.ID, realSentID, sentCount, sent)
+	}
+	messageID, folderID, ok := store.messageIdentityByRemote(acc.ID, messageRemoteID)
+	if !ok || messageID == "" || folderID != parent.ID {
+		t.Fatalf("非空已发送页应写入原本地文件夹 %s，实际 id=%s folder=%s ok=%v", parent.ID, messageID, folderID, ok)
+	}
+	if folderID == inbox.ID || folderID == folderLocalID(acc.ID, realSentID) {
+		t.Fatalf("邮件不应写入收件箱或重新推导的文件夹 id，实际 %s", folderID)
+	}
+}
+
 func TestSearchBatchResolvesDistinguishedFolderOnce(t *testing.T) {
 	getFolderCalls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

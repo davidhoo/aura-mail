@@ -2315,6 +2315,26 @@ func (s *MailService) BatchDeleteMessages(ctx context.Context, input BatchDelete
 	return nil
 }
 
+// alignFoldersToStoredIDs 把本次同步看到的目录改成数据库里同一 remote id 的实际 id。
+func alignFoldersToStoredIDs(stored, incoming []Folder) []Folder {
+	byRemote := make(map[string]string, len(stored))
+	for _, folder := range stored {
+		remoteID := strings.TrimSpace(folder.RemoteID)
+		if remoteID == "" || folder.ID == "" {
+			continue
+		}
+		byRemote[remoteID] = folder.ID
+	}
+	out := make([]Folder, len(incoming))
+	copy(out, incoming)
+	for i := range out {
+		if id := byRemote[strings.TrimSpace(out[i].RemoteID)]; id != "" {
+			out[i].ID = id
+		}
+	}
+	return out
+}
+
 // ---- L0 目录 & L1 滑动窗口元数据同步 ----
 
 // ListFolders 返回指定账号（或全部账号）的文件夹列表。
@@ -2393,6 +2413,13 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 			return SyncResult{}, err
 		}
 	}
+	// 占位夹解析成真实 remote id 后，本地 id 保持不变。冲突更新也不会改 id。
+	// 后续拉信必须用库里的 id，不能用 ListFolders 按 remote id 重新推导的 id，否则非空页会外键失败。
+	storedFolders, sErr := store.ListFolders(acc.ID)
+	if sErr != nil {
+		return SyncResult{}, sErr
+	}
+	folders = alignFoldersToStoredIDs(storedFolders, folders)
 
 	// 内网 EWS 通道顺带同步 Outlook/OWA 主分类颜色列表（CategoryList），失败静默忽略不阻断收信
 	if acc.Provider == ProviderExchangeEWS && !viaEAS {
