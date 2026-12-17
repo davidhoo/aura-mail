@@ -7,9 +7,12 @@ import {
   localDraftIdFromSelection,
   localDraftSelectionId,
   notificationMessageScope,
+  moveRemovesFromView,
+  nextRowAfterDeparture,
   openedMessageMemoryTarget,
   rememberedDraftAfterLocalCopy,
   sameAccountScope,
+  screenRowIds,
   serverDraftOpenStillCurrent,
   searchBodyState,
   searchOwnsNavigation,
@@ -296,5 +299,297 @@ describe('openedMessageMemoryTarget', () => {
       }),
       'none'
     );
+    assert.equal(
+      openedMessageMemoryTarget({
+        remember: true,
+        searchActive: true,
+        inCurrentResults: true,
+      }),
+      'search'
+    );
+  });
+});
+
+describe('screen rows', () => {
+  it('orders today by the rows on screen and skips group headers', () => {
+    assert.deepEqual(
+      screenRowIds({
+        searchActive: false,
+        view: 'today',
+        todayActionIds: ['a1', 'a2'],
+        todayWaitingIds: ['w1'],
+        todayNoiseMessageIds: [
+          ['n1', 'n2'],
+          ['n3'],
+        ],
+        messageIds: ['inbox-row'],
+      }),
+      ['a1', 'a2', 'w1', 'n1', 'n2', 'n3']
+    );
+  });
+
+  it('uses this search result while search is active', () => {
+    assert.deepEqual(
+      screenRowIds({
+        searchActive: true,
+        view: 'inbox',
+        searchIds: ['s1', 's2'],
+        messageIds: ['m1'],
+      }),
+      ['s1', 's2']
+    );
+  });
+});
+
+describe('moveRemovesFromView', () => {
+  it('keeps mail that is still in the current view', () => {
+    assert.equal(
+      moveRemovesFromView({
+        view: 'inbox',
+        folderId: null,
+        targetFolderId: 'inbox-1',
+        targetFolderType: 'inbox',
+      }),
+      false
+    );
+    assert.equal(
+      moveRemovesFromView({
+        view: 'starred',
+        folderId: null,
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      false
+    );
+    assert.equal(
+      moveRemovesFromView({
+        view: 'archived',
+        folderId: null,
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      false
+    );
+    assert.equal(
+      moveRemovesFromView({
+        view: 'folder',
+        folderId: 'custom-1',
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      false
+    );
+  });
+
+  it('leaves the inbox or folder list when the mail moves out', () => {
+    assert.equal(
+      moveRemovesFromView({
+        view: 'inbox',
+        folderId: null,
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      true
+    );
+    assert.equal(
+      moveRemovesFromView({
+        view: 'folder',
+        folderId: 'inbox-1',
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      true
+    );
+  });
+
+  it('waits for today to reload instead of guessing from the folder', () => {
+    assert.equal(
+      moveRemovesFromView({
+        view: 'today',
+        folderId: null,
+        targetFolderId: 'custom-1',
+        targetFolderType: 'custom',
+      }),
+      false
+    );
+  });
+});
+
+describe('same-list departure', () => {
+  const order = ['m1', 'm2', 'm3', 'm4', 'm5'];
+
+  it('selects the row below the open mail', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'm3',
+      rememberedId: 'm3',
+      visibleIds: new Set(['m1', 'm2', 'm4', 'm5']),
+      previousOrderedIds: order,
+      searchPinnedId: null,
+    });
+    assert.equal(decision.action, 'load');
+    assert.equal(decision.loadId, 'm4');
+    assert.equal(decision.advance, true);
+    assert.equal(decision.dropRemembered, false);
+  });
+
+  it('selects the row above when the open mail was last', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'm5',
+      rememberedId: 'm5',
+      visibleIds: new Set(['m1', 'm2', 'm3', 'm4']),
+      previousOrderedIds: order,
+      searchPinnedId: null,
+    });
+    assert.equal(decision.loadId, 'm4');
+    assert.equal(decision.advance, true);
+  });
+
+  it('clears the detail when that mail was the only row', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'only',
+      rememberedId: 'only',
+      visibleIds: new Set<string>(),
+      previousOrderedIds: ['only'],
+      searchPinnedId: null,
+    });
+    assert.equal(decision.action, 'clear');
+    assert.equal(decision.loadId, null);
+    assert.equal(decision.advance, false);
+    assert.equal(decision.dropRemembered, true);
+  });
+
+  it('skips a removed run and still looks down before up', () => {
+    const down = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'm2',
+      rememberedId: 'm2',
+      visibleIds: new Set(['m1', 'm5']),
+      previousOrderedIds: order,
+      searchPinnedId: null,
+    });
+    assert.equal(down.loadId, 'm5');
+    assert.equal(
+      nextRowAfterDeparture(order, 'm2', new Set(['m2', 'm3', 'm4'])),
+      'm5'
+    );
+
+    const up = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'm4',
+      rememberedId: 'm4',
+      visibleIds: new Set(['m1', 'm2']),
+      previousOrderedIds: order,
+      searchPinnedId: null,
+    });
+    assert.equal(up.loadId, 'm2');
+    assert.equal(nextRowAfterDeparture(['a', 'b', 'c', 'd'], 'c', new Set(['a', 'c'])), 'd');
+  });
+
+  it('keeps the open mail when only other rows leave', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: 'm3',
+      rememberedId: 'm3',
+      visibleIds: new Set(['m2', 'm3', 'm5']),
+      previousOrderedIds: order,
+      searchPinnedId: null,
+    });
+    assert.equal(decision.action, 'keep');
+    assert.equal(decision.advance, false);
+    assert.equal(decision.dropRemembered, false);
+    assert.equal(decision.loadId, null);
+  });
+
+  it('advances inside the current search without dropping the pre-search list', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: true,
+      scopeChanged: false,
+      selectedId: 's2',
+      rememberedId: 'inbox-before',
+      visibleIds: new Set(['s1', 's3']),
+      previousOrderedIds: ['s1', 's2', 's3'],
+      searchPinnedId: 's2',
+    });
+    assert.equal(decision.action, 'load');
+    assert.equal(decision.loadId, 's3');
+    assert.equal(decision.nextSearchPin, 's3');
+    assert.equal(decision.dropRemembered, false);
+    assert.equal(decision.advance, true);
+    assert.equal(
+      openedMessageMemoryTarget({
+        remember: true,
+        searchActive: true,
+        inCurrentResults: true,
+      }),
+      'search'
+    );
+  });
+
+  it('does not pick a neighbor when the search list itself changed', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: true,
+      scopeChanged: true,
+      selectedId: 's2',
+      rememberedId: 'inbox-before',
+      visibleIds: new Set(['s1', 's3']),
+      previousOrderedIds: ['s1', 's2', 's3'],
+      searchPinnedId: 's2',
+    });
+    assert.equal(decision.action, 'clear');
+    assert.equal(decision.loadId, null);
+    assert.equal(decision.nextSearchPin, null);
+    assert.equal(decision.dropRemembered, false);
+    assert.equal(decision.advance, false);
+  });
+
+  it('stays blank when a different list has lost its remembered mail', () => {
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: true,
+      selectedId: 'gone',
+      rememberedId: 'gone',
+      visibleIds: new Set(['m1', 'm2']),
+      previousOrderedIds: ['m1', 'gone', 'm2'],
+      searchPinnedId: null,
+    });
+    assert.equal(decision.action, 'clear');
+    assert.equal(decision.loadId, null);
+    assert.equal(decision.dropRemembered, true);
+    assert.equal(decision.advance, false);
+  });
+
+  it('keeps a server draft that was replaced by its visible local copy', () => {
+    const localId = localDraftSelectionId('local-a');
+    const decision = decideSelection({
+      ready: true,
+      searchActive: false,
+      scopeChanged: false,
+      selectedId: localId,
+      rememberedId: localId,
+      visibleIds: new Set([localId, 'server-2']),
+      previousOrderedIds: ['server-1', 'server-2'],
+      searchPinnedId: null,
+    });
+    assert.equal(decision.action, 'keep');
+    assert.equal(decision.advance, false);
+    assert.equal(decision.dropRemembered, false);
   });
 });

@@ -1,6 +1,8 @@
 /**
  * 每份邮件列表在本次运行期间记住上次打开的邮件。
  * 列表身份由账号、视图、文件夹共同决定；搜索是临时列表，不写入这份记忆。
+ * 当前打开的邮件从这份列表消失时，按消失前的屏幕行序改选下一封。
+ * 切到另一份列表时不就近另选：记忆还在就恢复，已经不在就留白。
  */
 
 export interface ListScope {
@@ -139,6 +141,82 @@ export function sameAccountScope(prevScopeKey: string, nextScopeKey: string): bo
 }
 
 /**
+ * 屏幕上的邮件行顺序。分组标题不是邻居。
+ * 搜索用本次结果（本地命中在前）；今日聚焦按待行动、等回复、各噪音组内邮件的先后。
+ */
+export function screenRowIds(input: {
+  searchActive: boolean;
+  view: string;
+  searchIds?: readonly string[];
+  messageIds?: readonly string[];
+  todayActionIds?: readonly string[];
+  todayWaitingIds?: readonly string[];
+  todayNoiseMessageIds?: readonly (readonly string[])[];
+  draftIds?: readonly string[];
+}): string[] {
+  if (input.searchActive) return [...(input.searchIds ?? [])];
+  if (input.view === 'today') {
+    const ids = [...(input.todayActionIds ?? []), ...(input.todayWaitingIds ?? [])];
+    for (const group of input.todayNoiseMessageIds ?? []) ids.push(...group);
+    return ids;
+  }
+  if (input.view === 'drafts') return [...(input.draftIds ?? [])];
+  return [...(input.messageIds ?? [])];
+}
+
+/**
+ * 移动到目标文件夹后，当前视图还会不会留下这些邮件。
+ * 未读、星标、归档、稍后处理不按文件夹过滤。今日聚焦要等列表刷新后再判断。
+ */
+export function moveRemovesFromView(input: {
+  view: string;
+  folderId: string | null;
+  targetFolderId: string;
+  targetFolderType: string;
+}): boolean {
+  switch (input.view) {
+    case 'folder':
+      return input.folderId !== input.targetFolderId;
+    case 'inbox':
+      return input.targetFolderType !== 'inbox';
+    default:
+      return false;
+  }
+}
+
+/** 锚点离开可见列表后，先取下面第一封还在的，没有再取上面最近的一封。 */
+function nextRemainingId(
+  orderedIds: readonly string[],
+  anchorId: string,
+  visibleIds: ReadonlySet<string>
+): string | null {
+  const index = orderedIds.indexOf(anchorId);
+  if (index < 0) return null;
+  for (let i = index + 1; i < orderedIds.length; i += 1) {
+    const id = orderedIds[i];
+    if (id !== anchorId && visibleIds.has(id)) return id;
+  }
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const id = orderedIds[i];
+    if (id !== anchorId && visibleIds.has(id)) return id;
+  }
+  return null;
+}
+
+/** 操作前的行序里跳过被移走的邮件，先向下再向上。 */
+export function nextRowAfterDeparture(
+  orderedIds: readonly string[],
+  anchorId: string,
+  removedIds: ReadonlySet<string>
+): string | null {
+  const visibleIds = new Set<string>();
+  for (const id of orderedIds) {
+    if (!removedIds.has(id)) visibleIds.add(id);
+  }
+  return nextRemainingId(orderedIds, anchorId, visibleIds);
+}
+
+/**
  * 打开服务器草稿的请求返回时，只有这次点击之后人没有离开过，才能弹出撰写窗口。
  * 切走再切回来、或进出搜索后选中被恢复成同一封，序号已经变了，旧请求必须作废。
  */
@@ -239,6 +317,11 @@ export interface SelectionDecisionInput {
   rememberedId: string | null;
   visibleIds: ReadonlySet<string>;
   searchPinnedId: string | null;
+  /**
+   * 同一列表刷新前的屏幕行序。当前打开的邮件从这份列表消失时，用它选下一封。
+   * 切到另一份列表时不使用这份顺序。
+   */
+  previousOrderedIds?: readonly string[];
 }
 
 export interface SelectionDecision {
@@ -250,6 +333,11 @@ export interface SelectionDecision {
   nextSearchPin?: string | null;
   /** 列表数据已经就绪并完成本次对齐。 */
   markApplied: boolean;
+  /**
+   * 同一列表里改选下一封。调用方按手动打开处理（写入当前列表或搜索钉选，并沿用已读规则）。
+   * 恢复另一份列表的记忆时为 false。
+   */
+  advance: boolean;
 }
 
 function decision(
@@ -261,12 +349,41 @@ function decision(
     loadId: null,
     dropRemembered: false,
     markApplied: false,
+    advance: false,
     ...extra,
   };
 }
 
+/** 同一列表里，当前打开的那封已经不在可见行中时，改选下一封。换列表不走这里。 */
+function advanceWithinSameList(
+  orderedIds: readonly string[] | undefined,
+  anchorId: string,
+  visibleIds: ReadonlySet<string>,
+  kind: 'list' | 'search'
+): SelectionDecision {
+  const nextId = nextRemainingId(orderedIds ?? [], anchorId, visibleIds);
+  if (!nextId) {
+    return decision('clear', {
+      dropRemembered: kind === 'list',
+      nextSearchPin: kind === 'search' ? null : undefined,
+      markApplied: true,
+    });
+  }
+  if (kind === 'search') {
+    return decision('load', {
+      loadId: nextId,
+      nextSearchPin: nextId,
+      markApplied: true,
+      advance: true,
+    });
+  }
+  return decision('load', { loadId: nextId, markApplied: true, advance: true });
+}
+
 /**
  * 决定切换列表或列表刷新后，右侧详情应保持、清空，还是加载某一封。
+ * 同一份列表里当前打开的邮件消失时，按刷新前的行序改选下一封。
+ * 切到另一份列表时，记忆已经不在就清空，不就近另选。
  * 同一份列表里用户另开了不在列表中的会话邮件时，不抢回列表记忆。
  */
 export function decideSelection(input: SelectionDecisionInput): SelectionDecision {
@@ -279,6 +396,10 @@ export function decideSelection(input: SelectionDecisionInput): SelectionDecisio
   if (input.searchActive) {
     const pin = input.searchPinnedId;
     if (pin && !input.visibleIds.has(pin)) {
+      // 换了关键词是另一份临时列表，记忆不在就留白。同一次结果里钉选消失才改选下一封。
+      if (!input.scopeChanged && input.selectedId === pin) {
+        return advanceWithinSameList(input.previousOrderedIds, pin, input.visibleIds, 'search');
+      }
       const clear = input.scopeChanged || input.selectedId === pin;
       return decision(clear && input.selectedId ? 'clear' : 'keep', {
         nextSearchPin: null,
@@ -298,6 +419,10 @@ export function decideSelection(input: SelectionDecisionInput): SelectionDecisio
 
   const remembered = input.rememberedId;
   if (remembered && !input.visibleIds.has(remembered)) {
+    // 切列表：那份记忆已经不在，留白。同一列表且当前正打开这封：改选下一封。
+    if (!input.scopeChanged && input.selectedId === remembered) {
+      return advanceWithinSameList(input.previousOrderedIds, remembered, input.visibleIds, 'list');
+    }
     const clear = input.scopeChanged ? Boolean(input.selectedId) : input.selectedId === remembered;
     return decision(clear ? 'clear' : 'keep', { dropRemembered: true, markApplied: true });
   }

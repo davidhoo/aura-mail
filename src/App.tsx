@@ -43,10 +43,13 @@ import {
   listSelectionKey,
   localDraftIdFromSelection,
   localDraftSelectionId,
+  moveRemovesFromView,
+  nextRowAfterDeparture,
   notificationMessageScope,
   openedMessageMemoryTarget,
   rememberedDraftAfterLocalCopy,
   sameAccountScope,
+  screenRowIds,
   serverDraftOpenStillCurrent,
   searchOwnsNavigation,
   searchResultsReady,
@@ -54,6 +57,60 @@ import {
   draftScrollIdentity,
 } from './services/listSelection';
 import { contactSearchRequest } from './services/contactSearch';
+
+/** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
+function orderedRowIds(input: {
+  searchActive: boolean;
+  query: string;
+  view: string;
+  accountId: string;
+  searchResult: SearchResult | null;
+  messages: readonly MessageSummary[];
+  today: TodayBriefingData | null;
+  listReady: boolean;
+  metadataReady: boolean;
+  localDrafts: readonly LocalDraft[];
+  serverDrafts: readonly MessageSummary[];
+}): string[] {
+  if (input.searchActive) {
+    const result = input.searchResult;
+    const ready = Boolean(result && result.query.trim() === input.query.trim());
+    const searchIds =
+      ready && result
+        ? [...result.localMatches, ...result.remoteMatches].map((message) => message.id)
+        : [];
+    return screenRowIds({ searchActive: true, view: input.view, searchIds });
+  }
+  if (input.view === 'drafts') {
+    if (!input.metadataReady) return [];
+    const rows = draftsForAccount(input.accountId, input.localDrafts, input.serverDrafts);
+    return screenRowIds({
+      searchActive: false,
+      view: 'drafts',
+      draftIds: [
+        ...rows.local.map((draft) => localDraftSelectionId(draft.id)),
+        ...rows.server.map((message) => message.id),
+      ],
+    });
+  }
+  if (!input.listReady || (input.view === 'today' && !input.today)) return [];
+  if (input.view === 'today' && input.today) {
+    return screenRowIds({
+      searchActive: false,
+      view: 'today',
+      todayActionIds: input.today.actionMessages.map((message) => message.id),
+      todayWaitingIds: input.today.waitingItems.map((item) => item.message.id),
+      todayNoiseMessageIds: input.today.noiseGroups.map((group) =>
+        group.messages.map((message) => message.id)
+      ),
+    });
+  }
+  return screenRowIds({
+    searchActive: false,
+    view: input.view,
+    messageIds: input.messages.map((message) => message.id),
+  });
+}
 
 const INITIAL_STATS: CacheStats = {
   accountCount: 0,
@@ -139,6 +196,9 @@ export function App() {
   const pendingNotificationTargetRef = useRef<{ id: string; scopeKey: string } | null>(null);
   const notificationOpenSeqRef = useRef(0);
   const appliedScopeRef = useRef('');
+  // 当前这份列表上一次已经对齐过的屏幕行序，供刷新后选下一封。
+  const screenOrderRef = useRef<{ key: string; ids: string[] } | null>(null);
+  const openRowLikeClickRef = useRef<(id: string) => void>(() => {});
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
   const messageDetailRef = useRef<MessageDetail | null>(null);
@@ -147,6 +207,7 @@ export function App() {
   const listLoadedKeyRef = useRef(listLoadedKey);
   const searchResultRef = useRef(searchResult);
   const searchActiveRef = useRef(false);
+  const committedSearchQueryRef = useRef('');
   const draftsRef = useRef(drafts);
   const serverDraftsRef = useRef(serverDrafts);
   const metadataReadyRef = useRef(metadataReady);
@@ -158,6 +219,7 @@ export function App() {
   listLoadedKeyRef.current = listLoadedKey;
   searchResultRef.current = searchResult;
   searchActiveRef.current = committedSearchQuery.trim().length > 0;
+  committedSearchQueryRef.current = committedSearchQuery;
   draftsRef.current = drafts;
   serverDraftsRef.current = serverDrafts;
   metadataReadyRef.current = metadataReady;
@@ -457,17 +519,68 @@ export function App() {
   }, []);
 
   // current：只忘掉当前列表的记录。everywhere：删除/移走后，任何列表都不要再恢复这封。
+  // 当前打开的邮件离开屏幕上的行时，按操作前的顺序改选下一封，而不是直接清空。
+  // 搜索只改搜索钉选，不覆盖进入搜索前那份列表记住的邮件。
   const dismissSelection = useCallback(
     (messageIds: string[], mode: 'current' | 'everywhere') => {
       if (messageIds.length === 0) return;
+      const removed = new Set(messageIds);
+      const searching = searchActiveRef.current;
+      const scope = activeQueryRef.current;
+      const anchorId = selectedIdRef.current;
+      const orderedIds = orderedRowIds({
+        searchActive: searching,
+        query: committedSearchQueryRef.current,
+        view: scope.view,
+        accountId: scope.accountId,
+        searchResult: searchResultRef.current,
+        messages: messagesRef.current,
+        today: todayBriefingRef.current,
+        listReady: listLoadedKeyRef.current === listSelectionKey(scope),
+        metadataReady: metadataReadyRef.current,
+        localDrafts: draftsRef.current,
+        serverDrafts: serverDraftsRef.current,
+      });
+      const anchorOnScreen = Boolean(anchorId && orderedIds.includes(anchorId));
+      const anchorLeaves = Boolean(anchorId && removed.has(anchorId) && anchorOnScreen);
+
       if (mode === 'everywhere') forgetMessageEverywhere(listMemoryRef.current, messageIds);
-      else forgetSelectionIfMatch(listMemoryRef.current, activeQueryRef.current, messageIds);
-      if (searchPinnedRef.current && messageIds.includes(searchPinnedRef.current)) {
-        searchPinnedRef.current = null;
+      else if (!searching) forgetSelectionIfMatch(listMemoryRef.current, scope, messageIds);
+
+      const hideRemovedSearchRows = () => {
+        if (!searching) return;
+        setSearchResult((prev) => {
+          if (!prev) return prev;
+          const localMatches = prev.localMatches.filter((message) => !removed.has(message.id));
+          const remoteMatches = prev.remoteMatches.filter((message) => !removed.has(message.id));
+          if (
+            localMatches.length === prev.localMatches.length &&
+            remoteMatches.length === prev.remoteMatches.length
+          ) {
+            return prev;
+          }
+          return { ...prev, localMatches, remoteMatches };
+        });
+      };
+
+      if (!anchorLeaves) {
+        if (searching && searchPinnedRef.current && removed.has(searchPinnedRef.current)) {
+          searchPinnedRef.current = null;
+        }
+        if (anchorId && removed.has(anchorId)) clearVisibleSelection();
+        hideRemovedSearchRows();
+        return;
       }
-      if (selectedIdRef.current && messageIds.includes(selectedIdRef.current)) {
-        clearVisibleSelection();
+
+      const nextId = nextRowAfterDeparture(orderedIds, anchorId!, removed);
+      if (searching) {
+        searchPinnedRef.current = nextId;
+      } else if (nextId) {
+        listMemoryRef.current.set(listSelectionKey(scope), nextId);
       }
+      if (nextId) openRowLikeClickRef.current(nextId);
+      else clearVisibleSelection();
+      hideRemovedSearchRows();
     },
     [clearVisibleSelection]
   );
@@ -588,6 +701,43 @@ export function App() {
     setDetailLoading(false);
   }, []);
 
+  // 改选下一封时与手动点开一致：普通邮件标已读，草稿箱里的服务器草稿不标已读。
+  openRowLikeClickRef.current = (id: string) => {
+    const localId = localDraftIdFromSelection(id);
+    if (localId) {
+      const draft = draftsRef.current.find((item) => item.id === localId);
+      if (!draft) {
+        clearVisibleSelection();
+        return;
+      }
+      selectLocalDraft(draft);
+      return;
+    }
+    const searching = searchActiveRef.current;
+    const result = searchResultRef.current;
+    const briefing = todayBriefingRef.current;
+    const message =
+      (searching && result
+        ? [...result.localMatches, ...result.remoteMatches].find((item) => item.id === id)
+        : undefined) ??
+      messagesRef.current.find((item) => item.id === id) ??
+      (briefing
+        ? [
+            ...briefing.actionMessages,
+            ...briefing.waitingItems.map((item) => item.message),
+            ...briefing.noiseGroups.flatMap((group) => group.messages),
+          ].find((item) => item.id === id)
+        : undefined) ??
+      serverDraftsRef.current.find((item) => item.id === id) ??
+      null;
+    if (!message) {
+      clearVisibleSelection();
+      return;
+    }
+    const markRead = searching || activeQueryRef.current.view !== 'drafts';
+    void loadMessageDetail(message, markRead ? undefined : { markRead: false });
+  };
+
   // 列表数据到达后，按该列表自己的记忆恢复或清空右侧详情
   useEffect(() => {
     const scope = {
@@ -601,33 +751,62 @@ export function App() {
     const listKey = listSelectionKey(scope);
     let visibleMessages: MessageSummary[] | null = null;
     let visibleIds: Set<string> | null = null;
+    let orderedIds: string[] = [];
     if (searchActive) {
       if (searchResult && searchResult.query.trim() === query) {
         visibleMessages = [...searchResult.localMatches, ...searchResult.remoteMatches];
-        visibleIds = new Set(visibleMessages.map((message) => message.id));
+        orderedIds = screenRowIds({
+          searchActive: true,
+          view: activeView,
+          searchIds: visibleMessages.map((message) => message.id),
+        });
+        visibleIds = new Set(orderedIds);
       }
     } else if (activeView === 'drafts') {
       if (metadataReady && listLoadedKey === listKey) {
         const rows = draftsForAccount(activeAccountId, drafts, serverDrafts);
         visibleMessages = rows.server;
-        visibleIds = new Set([
-          ...rows.local.map((draft) => localDraftSelectionId(draft.id)),
-          ...rows.server.map((message) => message.id),
-        ]);
+        orderedIds = screenRowIds({
+          searchActive: false,
+          view: 'drafts',
+          draftIds: [
+            ...rows.local.map((draft) => localDraftSelectionId(draft.id)),
+            ...rows.server.map((message) => message.id),
+          ],
+        });
+        visibleIds = new Set(orderedIds);
       }
     } else if (activeView === 'today') {
       if (listLoadedKey === listKey && todayBriefing) {
+        orderedIds = screenRowIds({
+          searchActive: false,
+          view: 'today',
+          todayActionIds: todayBriefing.actionMessages.map((message) => message.id),
+          todayWaitingIds: todayBriefing.waitingItems.map((item) => item.message.id),
+          todayNoiseMessageIds: todayBriefing.noiseGroups.map((group) =>
+            group.messages.map((message) => message.id)
+          ),
+        });
         visibleMessages = [
           ...todayBriefing.actionMessages,
           ...todayBriefing.waitingItems.map((item) => item.message),
           ...todayBriefing.noiseGroups.flatMap((group) => group.messages),
         ];
-        visibleIds = new Set(visibleMessages.map((message) => message.id));
+        visibleIds = new Set(orderedIds);
       }
     } else if (listLoadedKey === listKey) {
       visibleMessages = messages;
-      visibleIds = new Set(messages.map((message) => message.id));
+      orderedIds = screenRowIds({
+        searchActive: false,
+        view: activeView,
+        messageIds: messages.map((message) => message.id),
+      });
+      visibleIds = new Set(orderedIds);
     }
+
+    const previousOrderedIds =
+      screenOrderRef.current?.key === modeKey ? screenOrderRef.current.ids : [];
+    if (visibleIds) screenOrderRef.current = { key: modeKey, ids: orderedIds };
 
     const pendingTarget = pendingNotificationTargetRef.current;
     if (pendingTarget) {
@@ -671,12 +850,17 @@ export function App() {
       rememberedId,
       visibleIds: visibleIds ?? new Set<string>(),
       searchPinnedId: searchPinnedRef.current,
+      previousOrderedIds,
     });
     if (decision.dropRemembered) listMemoryRef.current.delete(listKey);
     if (decision.nextSearchPin !== undefined) searchPinnedRef.current = decision.nextSearchPin;
     if (decision.markApplied) appliedScopeRef.current = modeKey;
     if (decision.action === 'clear') {
       if (selectedIdRef.current) clearVisibleSelection();
+    } else if (decision.action === 'load' && decision.loadId && decision.advance) {
+      // 同一列表里改选下一封：记入这份列表，并按手动打开处理（含已读）。搜索只改钉选。
+      if (!searchActive) listMemoryRef.current.set(listKey, decision.loadId);
+      openRowLikeClickRef.current(decision.loadId);
     } else if (decision.action === 'load' && decision.loadId) {
       const localDraftId = localDraftIdFromSelection(decision.loadId);
       if (localDraftId) {
@@ -1405,7 +1589,17 @@ export function App() {
           messageIds,
           targetFolderId: targetFolder.id,
         });
-        dismissSelection(messageIds, 'current');
+        const scope = activeQueryRef.current;
+        // 邮件还留在当前视图时不改选中。搜索里则在本次结果中改选，不跳进目标文件夹。
+        const leaves =
+          searchActiveRef.current ||
+          moveRemovesFromView({
+            view: scope.view,
+            folderId: scope.folderId,
+            targetFolderId: targetFolder.id,
+            targetFolderType: targetFolder.folderType,
+          });
+        if (leaves) dismissSelection(messageIds, 'current');
         setCheckedMessageIds((prev) => prev.filter((id) => !messageIds.includes(id)));
         setMovingMsgs([]);
         setMoveFilter('');
