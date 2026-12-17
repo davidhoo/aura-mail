@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -71,15 +72,19 @@ type AIUnavailableState struct {
 // BreakerSnapshot 返回熔断器的只读状态副本（供测试与内部判断使用）。
 type BreakerSnapshot struct {
 	State         string
-	FailureStreak int
+	FailureStreak int // 按请求发出顺序统计的「末尾连续失败次数」
 	RetryAt       time.Time
 }
 
-// aiBreaker 是决策服务的熔断器（只在调试日志中使用熔断状态与失败次数，绝不记录地址、凭据或响应体）。
+// aiBreaker 是决策服务的熔断器（只在日志中使用熔断状态与失败次数，绝不记录地址、凭据或响应体）。
+//
+// 批量分流是并发执行的，因此把「失败登记 + 成功恢复 + 重置」全部放进同一把互斥锁串行处理：
+// 结果一到就立即更新连续失败计数，任一成功立即清空失败记忆。
+// 这样并发下不会出现「成功与失败互相覆盖」，更不会把已经整批成功的服务误判为仍不可用。
 type aiBreaker struct {
 	mu        sync.Mutex
 	now       func() time.Time
-	streak    int       // 连续失败次数
+	streak    int       // 连续失败次数（任一成功立即清零）
 	open      bool      // 是否处于退避期
 	retryAt   time.Time // 允许下一次自动尝试（或探测）的时间点
 	lastLogAt time.Time // 最近一次输出打开/延长熔断日志的时间，防止刷屏
@@ -90,38 +95,40 @@ func newAIBreaker() *aiBreaker {
 	return &aiBreaker{now: time.Now, logf: log.Printf}
 }
 
-// AllowAuto 判断当前是否允许自动触发（同步/推送/轮询）发起决策请求。
-func (b *aiBreaker) AllowAuto() bool {
-	if b == nil {
-		return true
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.open {
-		return true
-	}
-	return !b.now().Before(b.retryAt)
-}
-
-// RecordSuccess 在一次成功请求后重置熔断状态，成功一次即恢复正常。
-func (b *aiBreaker) RecordSuccess() {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
+// closeLocked 关闭熔断并清空失败记忆（调用方持有 b.mu），返回之前是否处于退避期。
+func (b *aiBreaker) closeLocked() bool {
 	wasOpen := b.open
 	b.open = false
 	b.streak = 0
 	b.retryAt = time.Time{}
 	b.lastLogAt = time.Time{}
+	return wasOpen
+}
+
+// openLocked 按当前连续失败次数打开熔断并设置退避（调用方持有 b.mu），返回本次退避时长。
+func (b *aiBreaker) openLocked(threshold int) time.Duration {
+	// 第 threshold 次连续失败 = 第 1 档退避（30s），之后每多一次失败延长一档
+	backoff := nextBreakerBackoff(max(b.streak-threshold+1, 1))
+	b.open = true
+	b.retryAt = b.now().Add(backoff)
+	return backoff
+}
+
+// RecordSuccess 记录一次成功：成功一次即清除熔断状态并清空失败记忆。
+func (b *aiBreaker) RecordSuccess() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	wasOpen := b.closeLocked()
 	b.mu.Unlock()
 	if wasOpen && b.logf != nil {
-		b.logf("ai decision breaker: 连接已恢复，自动分流熔断已解除")
+		b.logf("ai breaker: 连接已恢复，熔断已解除")
 	}
 }
 
 // RecordFailure 记录一次失败：达到阈值后进入熔断，并按连续失败次数指数退避。
-// 返回 true 表示本次失败触发了新的熔断（首次进入熔断或退避时间被延长），用于去重日志。
+// 返回 true 表示本次失败触发了新的熔断（首次进入或退避被延长），用于去重日志。
 func (b *aiBreaker) RecordFailure(threshold int) bool {
 	if b == nil {
 		return false
@@ -135,20 +142,76 @@ func (b *aiBreaker) RecordFailure(threshold int) bool {
 		b.mu.Unlock()
 		return false
 	}
-	backoff := nextBreakerBackoff(b.streak - threshold + 1)
-	b.open = true
-	b.retryAt = b.now().Add(backoff)
-	// 熔断期间同一退避窗口内只打一条日志；退避时间延长时再打一条，避免同步/推送频繁触发时刷屏
+	backoff := b.openLocked(threshold)
+	shouldLog, streak := b.markLogLocked()
+	b.mu.Unlock()
+	if shouldLog && b.logf != nil {
+		b.logf("ai breaker: 连续失败 %d 次，已暂停自动重试 %s 后再次尝试", streak, backoff)
+	}
+	return true
+}
+
+// markLogLocked 判断是否需要输出熔断日志（同一窗口内最多 10 分钟一条，避免同步/推送频繁触发时刷屏）。
+func (b *aiBreaker) markLogLocked() (bool, int) {
 	shouldLog := b.lastLogAt.IsZero() || b.now().Sub(b.lastLogAt) >= 10*time.Minute
 	if shouldLog {
 		b.lastLogAt = b.now()
 	}
-	streak := b.streak
+	return shouldLog, b.streak
+}
+
+// RequestFailed 并发批次中一次请求失败（调用方在请求返回时立即调用，线程安全）。
+// 连续失败次数达到阈值即进入 / 延长熔断；同一退避窗口内的日志限频。
+func (b *aiBreaker) RequestFailed() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.streak++
+	if b.streak < autoDecisionBreakerThreshold {
+		b.mu.Unlock()
+		return
+	}
+	backoff := b.openLocked(autoDecisionBreakerThreshold)
+	shouldLog, streak := b.markLogLocked()
 	b.mu.Unlock()
 	if shouldLog && b.logf != nil {
-		b.logf("ai decision breaker: 连续失败 %d 次，已暂停自动分流 %s 后重试", streak, backoff)
+		b.logf("ai breaker: 连续失败 %d 次，已暂停自动重试 %s 后再次尝试", streak, backoff)
 	}
-	return true
+}
+
+// BatchFailed 整轮批量没有任何成功时记一次失败（含熔断后仍放开的手动批次）：
+// 连续失败直接推进到阈值，保证「刚刚整批都连不上」时立即退避，而不是继续自动重试。
+func (b *aiBreaker) BatchFailed() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.streak++
+	if b.streak < autoDecisionBreakerThreshold {
+		b.streak = autoDecisionBreakerThreshold
+		b.mu.Unlock()
+		return
+	}
+	backoff := b.openLocked(autoDecisionBreakerThreshold)
+	shouldLog, streak := b.markLogLocked()
+	b.mu.Unlock()
+	if shouldLog && b.logf != nil {
+		b.logf("ai breaker: 连续失败 %d 次，已暂停自动重试 %s 后再次尝试", streak, backoff)
+	}
+}
+
+// AllowAuto 判断当前是否允许发起请求：未熔断时放行；熔断期内只有退避到期后的首次尝试作为探测放行。
+func (b *aiBreaker) AllowAuto() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.open {
+		return true
+	}
+	return !b.now().Before(b.retryAt)
 }
 
 // Reset 手动重试：清空失败记忆与熔断状态，立即允许下一次请求。
@@ -181,10 +244,8 @@ func (b *aiBreaker) Snapshot() BreakerSnapshot {
 
 // ---- 进程内关联：故障状态与当前 AI 配置对应 ----
 
+// breakerNow 返回对外展示用的当前时间（熔断器内部的时间判定使用各自注入的 now，便于测试）。
 func (s *MailService) breakerNow() time.Time {
-	if s.aiBreaker != nil && s.aiBreaker.now != nil {
-		return s.aiBreaker.now()
-	}
 	return time.Now()
 }
 
@@ -241,8 +302,8 @@ func isTransientNetworkErr(err error) bool {
 }
 
 // isDecisionServiceUnavailable 判断一次决策模型调用失败是否应计入熔断：
-// 连接超时/拒绝/不可达、网关 5xx/429 等瞬时故障计入；本地配置或鉴权错误（如 401/403）不熔断，
-// 以便用户改完配置后下一次同步即可生效。
+// 连接超时/拒绝/不可达、网关 5xx、429（限流）与 408（请求超时）等瞬时故障计入；
+// 本地配置或鉴权错误（如 400/401/403/404）不熔断，以便用户改完配置后下一次同步即可生效。
 func isDecisionServiceUnavailable(callErr, innerErr error) bool {
 	if callErr == nil {
 		return false
@@ -254,7 +315,7 @@ func isDecisionServiceUnavailable(callErr, innerErr error) bool {
 	}
 	var se *aiServiceError
 	if errors.As(callErr, &se) {
-		return se.status >= 500 || se.status == 429
+		return se.status >= 500 || se.status == http.StatusTooManyRequests || se.status == http.StatusRequestTimeout
 	}
 	if innerErr != nil {
 		return isTransientNetworkErr(innerErr)
@@ -373,31 +434,42 @@ func stateFromBreaker(scope AIUnavailableScope, snap BreakerSnapshot, now time.T
 	return st
 }
 
-// currentUnavailableState 按当前配置读取 AI 服务可用性状态。
-func (s *MailService) currentUnavailableState() *AIUnavailableState {
+// currentAIConfig 读取当前 AI 配置；读不到时返回默认配置（仅用于熔断状态判定，不影响真实请求）。
+func (s *MailService) currentAIConfig() AIConfig {
 	store, err := s.ensureStore()
 	if err != nil {
-		return nil
+		return defaultAIConfig()
 	}
-	return s.unavailableState(store.GetAIConfig())
+	return store.GetAIConfig()
+}
+
+// currentUnavailableState 按当前配置读取 AI 服务可用性状态。
+func (s *MailService) currentUnavailableState() *AIUnavailableState {
+	return s.unavailableState(s.currentAIConfig())
 }
 
 // ---- System 2（大模型）的轻量连接退避 ----
 
+// llmBreakerCurrent 在持锁状态下返回大模型退避器（可能为 nil，表示尚未发起过请求）。
+func (s *MailService) llmBreakerCurrent() *aiBreaker {
+	s.aiBreakerMu.Lock()
+	defer s.aiBreakerMu.Unlock()
+	return s.aiLLMBreaker
+}
+
 // llmBreakerSnapshot 返回大模型退避状态。
 func (s *MailService) llmBreakerSnapshot() BreakerSnapshot {
-	if s.aiLLMBreaker == nil {
+	b := s.llmBreakerCurrent()
+	if b == nil {
 		return BreakerSnapshot{State: breakerClosed}
 	}
-	return s.aiLLMBreaker.Snapshot()
+	return b.Snapshot()
 }
 
 // allowLLMCall 判断是否允许发起大模型请求：连续连接失败后进入短退避，退避期内直接返回中性提示，
 // 避免每次打开邮件都白等 45 秒超时。手动「测试连接」不经过此判断，成功一次即恢复。
 func (s *MailService) allowLLMCall(cfg AIConfig) error {
-	if s.aiLLMBreaker == nil {
-		return nil
-	}
+	// 统一经 llmBreaker() 取值：它内部持锁并负责惰性创建与地址变更后的失效
 	if s.llmBreaker(cfg).AllowAuto() {
 		return nil
 	}
@@ -471,30 +543,33 @@ func (s *MailService) GetAIUnavailableState() (AIUnavailableState, error) {
 	return AIUnavailableState{}, nil
 }
 
-// RetryAIDecision 手动重试：重置熔断与失败记忆，并对最近 80 封未分类收件箱邮件重新分流。
-func (s *MailService) RetryAIDecision(ctx context.Context, accountID string) (map[string]MessageAIMeta, error) {
+// RetryAIDecision 手动重试：先重置熔断与失败记忆，再以手动模式（穿透熔断）对最近 80 封未分类收件箱邮件重新分流。
+func (s *MailService) RetryAIDecision(ctx context.Context, accountID string) (map[string]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res, err := s.AnalyzeMessagesSystemOne(ctx, accountID, nil, false)
+	s.decisionBreaker(s.currentAIConfig()).Reset()
+	res, err := s.AnalyzeMessagesSystemOne(ctx, accountID, nil, true)
 	s.emitAIUnavailableState()
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return res, errors.New("重试已被取消，请稍后再试")
+			return nil, errors.New("重试已被取消，请稍后再试")
 		}
-		return res, fmt.Errorf("重新连接「邮件智能分类」服务失败：%s", aiUnavailableMessage(AIModelDecision))
+		return nil, fmt.Errorf("重新连接「邮件智能分类」服务失败：%s", aiUnavailableMessage(AIModelDecision))
+	}
+	out := make(map[string]string, len(res))
+	for id, meta := range res {
+		out[id] = meta.IntentLabel
 	}
 	if len(res) > 0 {
 		_ = MailUpdated.Broadcast("ai-decision")
 	}
-	return res, nil
+	return out, nil
 }
 
 // recordLLMCallSuccess 大模型请求成功一次即清除退避状态（仅当之前确实退避过时广播恢复）。
 func (s *MailService) recordLLMCallSuccess() {
-	s.aiBreakerMu.Lock()
-	lb := s.aiLLMBreaker
-	s.aiBreakerMu.Unlock()
+	lb := s.llmBreakerCurrent()
 	if lb == nil || lb.Snapshot().State != breakerOpen {
 		return
 	}

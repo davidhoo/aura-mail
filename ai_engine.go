@@ -602,6 +602,9 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 		if callErr != nil {
 			return AITestResult{OK: false, Target: "decision", Model: cfg.DecisionModel, LatencyMs: latency, Message: callErr.Error()}, nil
 		}
+		// 手动「测试连接」成功即证明服务已恢复：立即清除决策熔断状态并通知前端收起提示
+		s.decisionBreaker(cfg).RecordSuccess()
+		s.emitAIUnavailableState()
 		return AITestResult{
 			OK:        true,
 			Target:    "decision",
@@ -622,6 +625,9 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 		if callErr != nil {
 			return AITestResult{OK: false, Target: "llm", Model: cfg.LLMModel, LatencyMs: latency, Message: callErr.Error()}, nil
 		}
+		// 大模型测试成功同样立即清除退避状态
+		s.llmBreaker(cfg).RecordSuccess()
+		s.emitAIUnavailableState()
 		if model == "" {
 			model = cfg.LLMModel
 		}

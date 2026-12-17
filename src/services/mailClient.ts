@@ -448,7 +448,7 @@ export const mailClient = {
   },
 
   /** 手动重试：清空熔断与失败记忆，立即重新分流最近未分类邮件。 */
-  async retryAIDecision(accountId: string): Promise<Record<string, MessageAIMeta>> {
+  async retryAIDecision(accountId: string): Promise<Record<string, string>> {
     if (!isMyGo()) return {};
     return MailService.retryAIDecision(accountId);
   },

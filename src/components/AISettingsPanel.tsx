@@ -79,6 +79,8 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   const [retryingAI, setRetryingAI] = useState(false);
 
   useEffect(() => {
+    // 打开设置页时拉一次最新配置与熔断状态（每次打开都重新同步，避免使用过期状态）
+    setTestResults({});
     void mailClient
       .getAIConfig()
       .then((c) => setCfg(c))
@@ -157,6 +159,8 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   };
 
   const handleTest = async (target: 'decision' | 'llm') => {
+    // 已有测试在跑（含从不可用提示里点「立即重试」）：忽略重复点击，避免状态错乱
+    if (testing !== null) return;
     setTesting(target);
     setErrorMsg(null);
     try {
@@ -371,7 +375,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         {renderTestBadge('llm')}
         {unavailable?.unavailable && unavailable.scope === 'llm' && (
           <div className="mt-2.5">
-            <AIUnavailableHint state={unavailable} retrying={false} onRetry={() => void handleTest('llm')} />
+            {/* 重试即「测试连接」：按钮跟随 testing 状态显示进行中并禁用，避免重复点击 */}
+            <AIUnavailableHint
+              state={unavailable}
+              retrying={testing !== null}
+              onRetry={() => void handleTest('llm')}
+            />
           </div>
         )}
       </div>

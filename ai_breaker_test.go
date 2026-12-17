@@ -133,6 +133,14 @@ type aiStubServer struct {
 	valid    atomic.Bool
 	dumpBody atomic.Bool
 	dumped   atomic.Int64
+	failNth  atomic.Int64 // 非 0 时，每隔 failNth 个请求失败一次（用于构造「失败不连续」）
+}
+
+// respondFailure 以「声明长度后立即断开」的方式返回连接层失败（客户端读到 EOF，不等待超时）。
+func (stub *aiStubServer) respondFailure(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", "1024")
+	_, _ = w.Write([]byte(`{"answers":{`))
 }
 
 func newAIStubServer(t *testing.T) *aiStubServer {
@@ -140,13 +148,14 @@ func newAIStubServer(t *testing.T) *aiStubServer {
 	stub := &aiStubServer{}
 	stub.valid.Store(true)
 	stub.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stub.requests.Add(1)
+		n := stub.requests.Add(1)
 		// 先筛选再读正文：客户端断开时读正文会拿到 EOF，导致请求根本不在桩里计数
 		if stub.failing.Load() {
-			// 声明长度后立即断开：客户端读到 EOF / unexpected EOF（不等待超时，测试快速且必然失败）
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Content-Length", "1024")
-			_, _ = w.Write([]byte(`{"answers":{`))
+			stub.respondFailure(w)
+			return
+		}
+		if step := stub.failNth.Load(); step > 0 && n%step == 0 {
+			stub.respondFailure(w)
 			return
 		}
 		if status := stub.status.Load(); status > 0 {
@@ -194,13 +203,20 @@ type aiFixture struct {
 
 func newAIFixture(t *testing.T, messageCount int) *aiFixture {
 	t.Helper()
+	stub := newAIStubServer(t)
+	fx := newAIFixtureWithStub(t, messageCount, stub)
+	return fx
+}
+
+// newAIFixtureWithStub 使用给定桩服务搭建测试夹具（便于在测试中途切换决策端点）。
+func newAIFixtureWithStub(t *testing.T, messageCount int, stub *aiStubServer) *aiFixture {
+	t.Helper()
 	store, err := openMailStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("打开测试数据库失败：%v", err)
 	}
 	t.Cleanup(func() { store.Close() })
 
-	stub := newAIStubServer(t)
 	acc := Account{ID: "acc-breaker", Label: "公司", Email: "me@example.com", DisplayName: "我", Provider: ProviderExchangeEWS, Endpoint: "https://mail.example.com/EWS/Exchange.asmx", AuthMode: "basic"}
 	if err := store.UpsertAccount(acc); err != nil {
 		t.Fatalf("写入账号失败：%v", err)
@@ -260,6 +276,16 @@ func newAIFixture(t *testing.T, messageCount int) *aiFixture {
 	return &aiFixture{svc: svc, store: store, acc: acc, stub: stub}
 }
 
+// clearAIMeta 清空夹具中全部邮件的本地 AI 分类结果，用于验证「重新分类」路径。
+func (fx *aiFixture) clearAIMeta(t *testing.T) {
+	t.Helper()
+	fx.store.mu.Lock()
+	defer fx.store.mu.Unlock()
+	if _, err := fx.store.db.Exec(`DELETE FROM message_ai_meta`); err != nil {
+		t.Fatalf("清空 AI 分类结果失败：%v", err)
+	}
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -271,8 +297,6 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) bool {
 	}
 	return cond()
 }
-
-var debugOnce sync.Once
 
 // ---- 批量早停 ----
 
@@ -322,10 +346,10 @@ func TestAnalyzeMessagesEarlyStopOnConsecutiveNetworkFailures(t *testing.T) {
 		t.Fatalf("服务不可达后应记录熔断失败次数")
 	}
 
-	// 恢复后一旦允许请求，分类即可补齐（成功一次即清除熔断）
+	// 服务恢复后（手动重试 = 穿透熔断的显式探测）分类补齐，成功一次即清除熔断
 	fx.stub.failing.Store(false)
 	fx.stub.requests.Store(0)
-	ok, err := fx.svc.analyzeMessagesSystemOneBounded(context.Background(), fx.acc.ID, nil, false, 3)
+	ok, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, true)
 	if err != nil {
 		t.Fatalf("服务恢复后应能补分类：%v", err)
 	}
@@ -362,19 +386,16 @@ func TestAutoDecisionSkippedWhileBreakerOpen(t *testing.T) {
 		t.Fatalf("熔断期内应对外暴露中性的不可用状态：%+v", st)
 	}
 
-	// 手动重试不受熔断限制：清空熔断后立即再请求；仍然失败则按新的失败轮次重新退避
+	// 手动重试（RetryAIDecision）不受熔断限制：清空熔断后立即再请求；仍然失败则立即重新退避
 	fx.stub.requests.Store(0)
-	_, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, true)
-	if err == nil {
+	if _, err := fx.svc.RetryAIDecision(context.Background(), fx.acc.ID); err == nil {
 		t.Fatalf("手动重试在服务仍不可达时应返回失败")
 	}
 	if fx.stub.requests.Load() == 0 {
 		t.Fatalf("手动重试应显式再请求决策服务")
 	}
-	// 手动重试失败后重新累计失败轮次：下一轮自动分流仍会再试一次，再失败即重新熔断
-	_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false)
 	if snap := fx.svc.decisionBreaker(fx.store.GetAIConfig()).Snapshot(); snap.State != breakerOpen {
-		t.Fatalf("手动重试后连续失败应重新进入熔断：%+v", snap)
+		t.Fatalf("手动重试失败后应重新进入熔断：%+v", snap)
 	}
 
 	// 服务恢复 + 退避到期：自动触发放行并恢复正常分流
@@ -400,6 +421,233 @@ func TestAutoDecisionSkippedWhileBreakerOpen(t *testing.T) {
 	}
 	if st, _ := fx.svc.GetAIUnavailableState(); st.Unavailable {
 		t.Fatalf("恢复后应清除不可用状态：%+v", st)
+	}
+}
+
+// ---- 手动重试穿透熔断（复审意见 1） ----
+
+func TestRetryAIDecisionBypassesOpenBreaker(t *testing.T) {
+	fx := newAIFixture(t, 4)
+	breaker := fx.svc.decisionBreaker(fx.store.GetAIConfig())
+
+	// 先制造熔断：服务不可达，一轮内连续失败达到阈值
+	fx.stub.failing.Store(true)
+	_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false)
+	if snap := breaker.Snapshot(); snap.State != breakerOpen {
+		t.Fatalf("服务不可达一轮后应进入熔断：%+v", snap)
+	}
+
+	// 熔断期内自动触发被拦截（不发起请求）
+	fx.stub.requests.Store(0)
+	if _, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false); err == nil {
+		t.Fatalf("熔断期内自动路径应直接返回不可用提示")
+	}
+	if fx.stub.requests.Load() != 0 {
+		t.Fatalf("熔断期内自动路径不应请求决策服务，实际 %d 次", fx.stub.requests.Load())
+	}
+
+	// 手动重试（RetryAIDecision）必须穿透熔断：清空熔断后立即再次请求，服务已恢复则成功并补齐
+	fx.stub.failing.Store(false)
+	fx.stub.requests.Store(0)
+	res, err := fx.svc.RetryAIDecision(context.Background(), fx.acc.ID)
+	if err != nil {
+		t.Fatalf("手动重试应穿透熔断并成功：%v", err)
+	}
+	if fx.stub.requests.Load() == 0 {
+		t.Fatalf("手动重试应显式请求决策服务")
+	}
+	if len(res) != 4 {
+		t.Fatalf("手动重试应补齐 4 封未分类邮件，实际 %d 封", len(res))
+	}
+	if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 0 {
+		t.Fatalf("手动重试成功后应恢复正常：%+v", snap)
+	}
+
+	// 熔断期内手动重试仍连不上：清空本地分类结果再验证（保证确实有未分类邮件可重试）
+	fx.clearAIMeta(t)
+	fx.stub.failing.Store(true)
+	fx.stub.requests.Store(0)
+	if _, err := fx.svc.RetryAIDecision(context.Background(), fx.acc.ID); err == nil {
+		t.Fatalf("服务仍不可达时手动重试应返回失败")
+	}
+	if fx.stub.requests.Load() == 0 {
+		t.Fatalf("熔断期内的手动重试也必须显式请求决策服务")
+	}
+	if snap := breaker.Snapshot(); snap.State != breakerOpen {
+		t.Fatalf("手动重试失败后应保持退避：%+v", snap)
+	}
+	// 退避期内自动路径再次被拦截（不会因为刚做过手动重试而放开）
+	before := fx.stub.requests.Load()
+	if _, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false); err == nil {
+		t.Fatalf("手动重试失败后的自动路径仍应被熔断拦截")
+	}
+	if fx.stub.requests.Load() != before {
+		t.Fatalf("手动重试失败后自动路径不应再请求决策服务")
+	}
+}
+
+// ---- 并发下无数据竞争（复审意见 2，配合 go test -race 验证） ----
+
+func TestBreakerAccessConcurrentSafe(t *testing.T) {
+	fx := newAIFixture(t, 12)
+	fx.stub.failing.Store(true)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			switch i % 4 {
+			case 0:
+				_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, i%2 == 0)
+			case 1:
+				_, _ = fx.svc.GetAIUnavailableState()
+			case 2:
+				_ = fx.svc.allowLLMCall(fx.svc.currentAIConfig())
+				_ = fx.svc.llmBreakerSnapshot()
+			case 3:
+				_, _ = fx.svc.GetTodayBriefing(context.Background(), fx.acc.ID)
+			}
+		}(i)
+	}
+	wg.Wait()
+	// 并发读写的最终状态必须自洽：不可用时 scope/retryAt 都不为空
+	if st, _ := fx.svc.GetAIUnavailableState(); st.Unavailable {
+		if st.Scope == "" || st.RetryAt == 0 {
+			t.Fatalf("并发下不可用状态字段不一致：%+v", st)
+		}
+	}
+}
+
+// ---- 连续失败语义：成功打断计数、部分成功不熔断（复审意见 3） ----
+
+func TestEarlyStopCountsConsecutiveFailuresOnly(t *testing.T) {
+	fx := newAIFixture(t, 12)
+	breaker := fx.svc.decisionBreaker(fx.store.GetAIConfig())
+
+	// 每隔 2 个请求失败 1 次（失败不连续）：不应触发早停，全部邮件完成分类
+	fx.stub.failNth.Store(2)
+	res, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false)
+	if err != nil {
+		t.Fatalf("失败不连续时不应早停：%v", err)
+	}
+	// 结果 Map 只包含本轮新分类的邮件（其余失败邮件保持未分类）
+	if len(res) != 6 {
+		t.Fatalf("失败不连续时应完成 6 封新分类，实际 %d 封", len(res))
+	}
+	if got := fx.stub.requests.Load(); got != 12 {
+		t.Fatalf("失败不连续时不应早停，应请求满 12 封，实际 %d 次", got)
+	}
+	if snap := breaker.Snapshot(); snap.State != breakerClosed {
+		t.Fatalf("偶发失败不应熔断：%+v", snap)
+	}
+	// 部分成功即视为服务可达：成功会打断连续失败，末尾最多只剩零星失败（远未达到熔断阈值）
+	if snap := breaker.Snapshot(); snap.FailureStreak >= autoDecisionBreakerThreshold {
+		t.Fatalf("部分成功应打断连续失败计数：%+v", snap)
+	}
+
+	// 连续失败达到阈值后早停，且熔断计数与熔断状态一致
+	fx.stub.failNth.Store(0)
+	fx.stub.failing.Store(true)
+	_, err = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, true)
+	if err == nil {
+		t.Fatalf("连续网络失败应早停并返回错误")
+	}
+	if snap := breaker.Snapshot(); snap.State != breakerOpen || snap.FailureStreak < autoDecisionBreakerThreshold {
+		t.Fatalf("连续失败应熔断：%+v", snap)
+	}
+}
+
+// 单次成功立即清零连续失败计数（含批量中途恢复的场景）
+func TestBreakerSuccessResetsStreakMidBatch(t *testing.T) {
+	fx := newAIFixture(t, 6)
+	breaker := fx.svc.decisionBreaker(fx.store.GetAIConfig())
+	// 先累计 1 次失败（未到阈值 autoDecisionBreakerThreshold=2，不会熔断）
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	if snap := breaker.Snapshot(); snap.FailureStreak != 1 || snap.State != breakerClosed {
+		t.Fatalf("累计 1 次失败不应熔断：%+v", snap)
+	}
+	// 一次成功即清零
+	breaker.RecordSuccess()
+	if snap := breaker.Snapshot(); snap.FailureStreak != 0 || snap.State != breakerClosed {
+		t.Fatalf("单次成功应立即清零连续失败：%+v", snap)
+	}
+
+	// 反例：成功之后的部分失败不会累加历史失败（不会因为「累计」而非「连续」触发熔断）
+	fx.stub.failing.Store(true)
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	if snap := breaker.Snapshot(); snap.State != breakerOpen {
+		t.Fatalf("前置条件：连续达到阈值应熔断：%+v", snap)
+	}
+	breaker.RecordSuccess()
+	// 复位后只再失败 1 次（阈值 autoDecisionBreakerThreshold=2），不应熔断——若按累计（3 次）则会被误熔断
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	// 复位后新的连续失败未达阈值，不应熔断，说明统计的是「连续」而不是「累计」
+	if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 1 {
+		t.Fatalf("成功重置后新的连续失败未达阈值不应熔断：%+v", snap)
+	}
+}
+
+// ---- 测试连接成功后清除熔断（复审意见 4） ----
+
+func TestTestAIConnectionClearsBreaker(t *testing.T) {
+	fx := newAIFixture(t, 2)
+	breaker := fx.svc.decisionBreaker(fx.store.GetAIConfig())
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	breaker.RecordFailure(autoDecisionBreakerThreshold)
+	if snap := breaker.Snapshot(); snap.State != breakerOpen {
+		t.Fatalf("前置条件：应已熔断：%+v", snap)
+	}
+
+	// 决策模型「测试连接」成功 → 立即解除熔断
+	fx.stub.failing.Store(false)
+	res, err := fx.svc.TestAIConnection(context.Background(), "decision")
+	if err != nil || !res.OK {
+		t.Fatalf("测试连接应成功：%+v err=%v", res, err)
+	}
+	if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 0 {
+		t.Fatalf("决策模型测试连接成功后应清除熔断：%+v", snap)
+	}
+	if st, _ := fx.svc.GetAIUnavailableState(); st.Unavailable {
+		t.Fatalf("测试成功后不应再提示不可用：%+v", st)
+	}
+
+	// 大模型「测试连接」走真实链路：换一个会返回 chat 结果的桩，验证成功即清除退避
+	fx.svc.aiBreakerMu.Lock()
+	fx.svc.aiHTTPClient = nil // 走桩服务默认客户端前先清掉注入的受保护客户端
+	fx.svc.aiGuardedClient = nil
+	fx.svc.aiBreakerMu.Unlock()
+	chatStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"连接成功"}}]}`))
+	}))
+	defer chatStub.Close()
+	cfg := fx.svc.currentAIConfig()
+	if _, err := fx.svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           cfg.Enabled,
+		DecisionEndpoint:  cfg.DecisionEndpoint,
+		DecisionModel:     cfg.DecisionModel,
+		LLMEndpoint:       chatStub.URL + "/v1/chat/completions",
+		LLMModel:          "deepseek-chat",
+		IntranetOnly:      true,
+		ReplyTone:         cfg.ReplyTone,
+		FollowUpHours:     cfg.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	}); err != nil {
+		t.Fatalf("保存配置失败：%v", err)
+	}
+	lb := fx.svc.llmBreaker(fx.svc.currentAIConfig())
+	lb.RecordFailure(1)
+	if snap := lb.Snapshot(); snap.State != breakerOpen {
+		t.Fatalf("前置条件：大模型应处于退避：%+v", snap)
+	}
+	llmRes, err := fx.svc.TestAIConnection(context.Background(), "llm")
+	if err != nil || !llmRes.OK {
+		t.Fatalf("大模型测试连接应成功：%+v err=%v", llmRes, err)
+	}
+	if snap := lb.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 0 {
+		t.Fatalf("大模型测试连接成功后应清除退避：%+v", snap)
 	}
 }
 
@@ -491,12 +739,15 @@ func TestDecisionBreakerIgnoresAuthAndConfigErrors(t *testing.T) {
 		t.Fatalf("鉴权错误不属于「服务暂不可用」，不应提示熔断：%+v", st)
 	}
 
-	// 5xx（服务端瞬时故障）：计入熔断（连续两轮失败后进入退避）
+	// 5xx（服务端瞬时故障）：计入熔断（一轮内 3 封连续失败即达到连续失败阈值）。
+	// 前一轮已把全部邮件分流完，这里手动重算，确保确实再次请求服务。
 	fx.stub.status.Store(http.StatusBadGateway)
-	for i := 0; i < 2; i++ {
-		_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false)
-	}
+	fx.stub.requests.Store(0)
+	_, _ = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, true)
 	snap := fx.svc.decisionBreaker(fx.store.GetAIConfig()).Snapshot()
+	if fx.stub.requests.Load() == 0 {
+		t.Fatalf("手动重算应再次请求决策服务")
+	}
 	if snap.State != breakerOpen {
 		t.Fatalf("网关 5xx 连续失败应计入熔断：%+v", snap)
 	}

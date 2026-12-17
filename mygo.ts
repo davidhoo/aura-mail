@@ -904,8 +904,8 @@ export const MailService = {
   resolveContactProfiles: bind<[string, string[]], Record<string, ContactProfile>>("MailService.ResolveContactProfiles", (accountID: string, emails: string[]) => [accountID, emails]),
   /** RespondToMeeting 对会议邀请邮件执行接受、暂定或谢绝（同步至 Exchange 日历并发送回执）。 */
   respondToMeeting: bind<[RespondMeetingInput], MeetingInfo>("MailService.RespondToMeeting", (input: RespondMeetingInput) => [input]),
-  /** RetryAIDecision 手动重试：重置熔断与失败记忆，并对最近 80 封未分类收件箱邮件重新分流。 */
-  retryAIDecision: bind<[string], Record<string, MessageAIMeta>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
+  /** RetryAIDecision 手动重试：先重置熔断与失败记忆，再以手动模式（穿透熔断）对最近 80 封未分类收件箱邮件重新分流。 */
+  retryAIDecision: bind<[string], Record<string, string>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
   /** RevealAttachment 在访达中定位已下载的本地附件缓存文件。 */
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
   /** SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。 */

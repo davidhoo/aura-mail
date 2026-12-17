@@ -586,10 +586,7 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	}
 
 	breaker := s.decisionBreaker(cfg)
-	if force {
-		// 手动重试：用户明确要求再试一次，清空失败记忆，成功则保持正常，失败则按新的失败次数重新退避
-		breaker.Reset()
-	} else if hasPending && !breaker.AllowAuto() {
+	if !force && hasPending && !breaker.AllowAuto() {
 		return map[string]MessageAIMeta{}, fmt.Errorf("%s", aiUnavailableMessage(AIModelDecision))
 	}
 
@@ -612,6 +609,7 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	var camMu sync.Mutex
 	consecutiveNetworkFails := 0
 	callTimeoutFails := 0
+	hadHealthyResult := false // 本轮是否至少有一次真正成功
 	stopped := false
 	batchErr := error(nil)
 	if consecutiveLimit < 1 {
@@ -630,6 +628,14 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 		camMu.Lock()
 		defer camMu.Unlock()
 		return stopped
+	}
+	// 一次成功即打断「连续失败」：部分成功说明服务仍可达，后续网络类失败重新从 1 开始计数
+	recordSuccess := func() {
+		camMu.Lock()
+		consecutiveNetworkFails = 0
+		callTimeoutFails = 0
+		hadHealthyResult = true
+		camMu.Unlock()
 	}
 	recordFailure := func(fail aiCallFailure) {
 		camMu.Lock()
@@ -703,9 +709,15 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 			resp, _, callErr := s.callSystemOne(qCtx, cfg, state, questions)
 			cancel()
 			if callErr != nil {
-				recordFailure(newAICallFailure(AIModelDecision, callErr, nil, nil))
+				fail := newAICallFailure(AIModelDecision, callErr, nil, nil)
+				if fail.unavailable {
+					breaker.RequestFailed()
+				}
+				recordFailure(fail)
 				return
 			}
+			breaker.RecordSuccess()
+			recordSuccess()
 			modelUsed := resp.Model
 			if modelUsed == "" {
 				modelUsed = cfg.DecisionModel
@@ -734,18 +746,15 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	batchFailed := stopped
 	camMu.Unlock()
 
-	// batchFailed 表示本轮因早停而中止，最终 batchErr 必然是该早停原因（连接超时/拒绝/不可达/网关 5xx）。
-	// 鉴权/配置类错误不计入早停，因此也不会据此熔断——改好配置后下一次同步即可恢复。
-	if batchFailed {
-		// 熔断计数按「每轮一次」推进：一轮批量只算一次失败，连续 autoDecisionBreakerThreshold 轮失败后进入退避；
-		// 失败邮件保持未分类，恢复后自动补分。
-		breaker.RecordFailure(autoDecisionBreakerThreshold)
-		s.emitAIUnavailableState()
-	} else if consecutiveNetworkFails == 0 && callTimeoutFails == 0 {
-		// 有成功结果、或整轮只有鉴权/配置类错误时都视为服务可达，恢复熔断
-		breaker.RecordSuccess()
-		s.emitAIUnavailableState()
+	// 熔断状态在每次请求返回时即已实时登记（失败计数 / 成功清零）。以下两种「整批没有任何成功」的情况
+	// 再补记一次本轮失败，保证连续失败语义不打折：
+	//   - 手动重试（force，穿透熔断，可重复重算同一批邮件）整批仍连不上 → 立即重新退避；
+	//   - 自动批次首个请求就断开、来不及轮内触发熔断 → 立即进入退避。
+	// 自动批次的常规早停已由逐请求登记覆盖，这里不再重复计数（避免退避档位被加速）。
+	if batchFailed && !hadHealthyResult && (force || breaker.Snapshot().FailureStreak == 0) {
+		breaker.BatchFailed()
 	}
+	s.emitAIUnavailableState()
 	return results, batchErr
 }
 
