@@ -1429,14 +1429,8 @@ func (c *IMAPClient) SearchFolder(ctx context.Context, auth IMAPAuth, folderID, 
 			if imapClientClosed(cl) {
 				return err
 			}
-			// 部分服务器不支持或限制 TEXT 全文检索，退化为只匹配主题与发件人
-			data, err = cl.UIDSearch(&imap.SearchCriteria{
-				NotFlag: notDeleted,
-				Or: [][2]imap.SearchCriteria{{
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: query}}},
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: query}}},
-				}},
-			}, nil).Wait()
+			// 部分服务器不支持或限制 TEXT 全文检索，改为在主题、发件人、收件人和抄送之间取并集
+			data, err = cl.UIDSearch(imapTextFallbackCriteria(query, notDeleted), nil).Wait()
 			if err != nil {
 				return err
 			}
@@ -1450,6 +1444,21 @@ func (c *IMAPClient) SearchFolder(ctx context.Context, auth IMAPAuth, folderID, 
 		return err
 	})
 	return out, err
+}
+
+// imapTextFallbackCriteria 在服务器拒绝 TEXT 时，用主题、发件人、收件人、抄送的并集继续检索。
+// IMAP 的 OR 只能连接两个条件，所以分成（主题 OR 发件人）OR（收件人 OR 抄送），避免四项被 AND 在一起。
+func imapTextFallbackCriteria(query string, notDeleted []imap.Flag) *imap.SearchCriteria {
+	header := func(key string) imap.SearchCriteria {
+		return imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: key, Value: query}}}
+	}
+	return &imap.SearchCriteria{
+		NotFlag: notDeleted,
+		Or: [][2]imap.SearchCriteria{{
+			{Or: [][2]imap.SearchCriteria{{header("Subject"), header("From")}}},
+			{Or: [][2]imap.SearchCriteria{{header("To"), header("Cc")}}},
+		}},
+	}
 }
 
 // CreateFolder 新建邮件夹，返回完整邮件夹名。parentMailbox 为空表示建在个人命名空间顶层。

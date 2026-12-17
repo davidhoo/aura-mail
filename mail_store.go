@@ -3036,7 +3036,73 @@ func (s *MailStore) SaveAttachmentFile(accountID, messageID, attachmentID, fileN
 	return target, err
 }
 
-// ---- 本地 FTS5 搜索 ----
+// ---- 本地搜索 ----
+
+// emailLikeSearchQuery 判断查询词是不是邮箱或邮箱前缀。这类词按地址边界匹配，避免 li@ 命中 ali@。
+func emailLikeSearchQuery(q string) bool {
+	if strings.ContainsAny(q, " \t\r\n") {
+		return false
+	}
+	return strings.IndexByte(q, '@') > 0
+}
+
+func escapeLikePattern(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\\' || r == '%' || r == '_' {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// localSearchPredicate 构造主题、参与人与正文的匹配条件。
+// 普通关键词仍做子串匹配，并覆盖收件人、抄送和已缓存的密送。
+// 邮箱查询改为地址边界：字段开头，或引号、尖括号、空白和分隔符之后，避免短前缀误命中。
+func localSearchPredicate(query string) (string, []any) {
+	cols := []string{
+		"m.subject",
+		"m.sender_name",
+		"m.sender_email",
+		"m.to_json",
+		"m.cc_json",
+		"COALESCE(b.bcc_json, '')",
+		"m.body_preview",
+		"COALESCE(b.body_text, '')",
+	}
+	var parts []string
+	var args []any
+	if emailLikeSearchQuery(query) {
+		escaped := escapeLikePattern(query)
+		patterns := []string{
+			escaped + "%",
+			"%\"" + escaped + "%",
+			"%<" + escaped + "%",
+			"% " + escaped + "%",
+			"%," + escaped + "%",
+			"%;" + escaped + "%",
+			"%(" + escaped + "%",
+			"%:" + escaped + "%",
+			"%\n" + escaped + "%",
+			"%\t" + escaped + "%",
+		}
+		for _, col := range cols {
+			for _, pattern := range patterns {
+				parts = append(parts, col+" LIKE ? ESCAPE '\\'")
+				args = append(args, pattern)
+			}
+		}
+		return strings.Join(parts, " OR "), args
+	}
+	like := "%" + query + "%"
+	for _, col := range cols {
+		parts = append(parts, col+" LIKE ?")
+		args = append(args, like)
+	}
+	return strings.Join(parts, " OR "), args
+}
 
 func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSummary, error) {
 	q := strings.TrimSpace(query)
@@ -3050,44 +3116,41 @@ func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	likePattern := "%" + q + "%"
+	predicate, matchArgs := localSearchPredicate(q)
 	var (
 		rows *sql.Rows
 		err  error
 	)
 
-	// 同时使用 FTS5 和 LIKE 回退，确保中文短词（如两字姓名/术语）也能稳定命中
-	if accountID != "" && accountID != "all" {
-		rows, err = s.db.Query(`
+	// LIKE 覆盖主题、发件人、收件人、抄送、密送、预览和正文，保证中文短词与只出现在参与人里的邮件都能命中
+	const searchColumns = `
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
 	m.local_snoozed_until, m.body_cached
-FROM messages m
+FROM messages m`
+	if accountID != "" && accountID != "all" {
+		args := make([]any, 0, 2+len(matchArgs))
+		args = append(args, accountID)
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE m.account_id = ?
-	AND (
-		m.subject LIKE ? OR m.sender_name LIKE ? OR m.sender_email LIKE ?
-		OR m.body_preview LIKE ? OR COALESCE(b.body_text, '') LIKE ?
-	)
+	AND (`+predicate+`)
 ORDER BY m.received_at DESC
-LIMIT ?`, accountID, likePattern, likePattern, likePattern, likePattern, likePattern, limit)
+LIMIT ?`, args...)
 	} else {
-		rows, err = s.db.Query(`
-SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
-	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
-	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached
-FROM messages m
+		args := make([]any, 0, 1+len(matchArgs))
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
 JOIN accounts a ON a.id = m.account_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE a.paused = 0
-	AND (
-		m.subject LIKE ? OR m.sender_name LIKE ? OR m.sender_email LIKE ?
-		OR m.body_preview LIKE ? OR COALESCE(b.body_text, '') LIKE ?
-	)
+	AND (`+predicate+`)
 ORDER BY m.received_at DESC
-LIMIT ?`, likePattern, likePattern, likePattern, likePattern, likePattern, limit)
+LIMIT ?`, args...)
 	}
 	if err != nil {
 		return nil, err

@@ -3526,6 +3526,36 @@ func (s *MailService) SaveAttachmentAs(ctx context.Context, attachmentID string)
 
 // ---- 双轨搜索（本地 SQLite + Exchange 服务端历史全量检索） ----
 
+// ewsContactSearchFolders 让 EWS 远端检索覆盖收件箱、已发送，以及已经同步到本地的归档夹。
+// FindItem 使用 Shallow。没有本地 id 的夹保持空 id，不借用收件箱。
+func ewsContactSearchFolders(folders []Folder, inboxFolderID string) []EWSSearchFolder {
+	folderID := func(kind string) string {
+		for _, folder := range folders {
+			if folder.FolderType == kind && folder.ID != "" {
+				return folder.ID
+			}
+		}
+		return ""
+	}
+	inboxID := folderID("inbox")
+	if inboxID == "" {
+		inboxID = inboxFolderID
+	}
+	scopes := []EWSSearchFolder{
+		{DistinguishedID: "inbox", FolderID: inboxID, Traversal: "Shallow"},
+		{DistinguishedID: "sentitems", FolderID: folderID("sent"), Traversal: "Shallow"},
+	}
+	if archiveID := folderID("archive"); archiveID != "" {
+		scopes = append(scopes, EWSSearchFolder{
+			DistinguishedID: "archive",
+			FolderID:        archiveID,
+			Traversal:       "Shallow",
+			Optional:        true,
+		})
+	}
+	return scopes
+}
+
 // SearchMessages 先在本地 SQLite 中秒级匹配，可选并发调用 Exchange 服务端全文检索覆盖多年历史邮件。
 func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (SearchResult, error) {
 	store, err := s.ensureStore()
@@ -3598,7 +3628,7 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 			viaEAS, rErr = s.runEWSDual(ctx, acc,
 				func(c context.Context) error {
 					var eErr error
-					remoteList, eErr = s.ewsClient.SearchMessages(c, acc.ID, inboxFolderID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, q, limit)
+					remoteList, eErr = s.ewsClient.SearchMessages(c, acc.ID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, q, limit, ewsContactSearchFolders(folders, inboxFolderID))
 					return eErr
 				},
 				func(c context.Context) error {
@@ -3624,7 +3654,8 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		var persistable []MessageSummary
 		for _, item := range remoteList {
 			item.Source = "remote-search"
-			if item.FolderID == "" {
+			// EWS 命中只保留各自邮件夹的本地 id。已发送或归档没有本地 id 时留空，避免写进收件箱。
+			if item.FolderID == "" && acc.Provider != ProviderExchangeEWS {
 				item.FolderID = inboxFolderID
 			}
 			if viaEAS && hasEASFallback(acc) {

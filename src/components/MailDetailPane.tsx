@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { contactSearchLabel } from '../services/contactSearch';
 import {
   Archive,
   Briefcase,
@@ -137,6 +138,7 @@ const AddressPopoverChip: React.FC<{
   onCopy: (text: string, label: string) => void;
   onComposeTo?: (name: string, email: string) => void;
   emptyAddressHint?: string;
+  onSearchContact?: (email: string) => void;
 }> = ({
   name,
   email,
@@ -149,6 +151,7 @@ const AddressPopoverChip: React.FC<{
   onCopy,
   onComposeTo,
   emptyAddressHint = '未提供邮箱地址',
+  onSearchContact,
 }) => {
   const isOpen = openKey === chipKey;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -169,6 +172,7 @@ const AddressPopoverChip: React.FC<{
     .join(' · ');
   const phoneVal = profile?.mobilePhone || profile?.phone || '';
   const initial = (displayName || addr || '?').slice(0, 1).toUpperCase();
+  const searchLabel = contactSearchLabel(displayName, addr);
 
   return (
     <span className="relative inline-flex items-center">
@@ -202,7 +206,7 @@ const AddressPopoverChip: React.FC<{
           <div
             onClick={(e) => e.stopPropagation()}
             style={popoverStyle}
-            className="overflow-y-auto rounded-2xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl"
+            className="overflow-x-hidden overflow-y-auto rounded-2xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl"
           >
           <div className="rounded-xl bg-zinc-50/95 p-2.5 select-text">
             <div className="flex items-start gap-2.5">
@@ -302,6 +306,24 @@ const AddressPopoverChip: React.FC<{
               >
                 <PenLine className="h-3.5 w-3.5 shrink-0" />
                 <span>新建邮件发给此人</span>
+              </button>
+            )}
+            {searchLabel && onSearchContact && (
+              <button
+                type="button"
+                title={searchLabel.title}
+                onClick={() => {
+                  onSearchContact(searchLabel.query);
+                  onToggle(null);
+                }}
+                className="flex w-full min-w-0 items-center gap-2 overflow-hidden rounded-lg px-2.5 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-blue-500 hover:text-white"
+              >
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                <span className="flex min-w-0 flex-1 items-center">
+                  <span className="shrink-0">{searchLabel.prefix}</span>
+                  <span className="min-w-0 truncate">{searchLabel.name}</span>
+                  <span className="shrink-0">{searchLabel.suffix}</span>
+                </span>
               </button>
             )}
           </div>
@@ -1395,6 +1417,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   emphasize
                   onCopy={handleCopyAddress}
                   onComposeTo={onComposeTo}
+                  onSearchContact={onSearchSender}
                 />
                 {current.senderEmail &&
                   current.senderName &&
@@ -1432,6 +1455,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                           onCopy={handleCopyAddress}
                           onComposeTo={onComposeTo}
                           emptyAddressHint={emptyAddressHint}
+                          onSearchContact={onSearchSender}
                         />
                       ))}
                       {hiddenCount > 0 && (
