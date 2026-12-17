@@ -941,7 +941,10 @@ export const MailService = {
   syncFolder: bind<[string, string], SyncResult>("MailService.SyncFolder", (accountID: string, folderID: string) => [accountID, folderID]),
   /** TestAIConnection 分别测试 System 1 决策模型或 System 2 大模型的实时连通性与延迟。 */
   testAIConnection: bind<[string], AITestResult>("MailService.TestAIConnection", (target: string) => [target]),
-  /** ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。 */
+  /**
+   * ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
+   * 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。
+   */
   toggleLocalStar: bind<[string], boolean>("MailService.ToggleLocalStar", (messageID: string) => [messageID]),
   /** UpdateAccountCredential 在不删号的情况下更新账号存储在 macOS 钥匙串中的 Token 或密码并验证连通性。 */
   updateAccountCredential: bind<[UpdateAccountCredentialInput], Account>("MailService.UpdateAccountCredential", (input: UpdateAccountCredentialInput) => [input]),
