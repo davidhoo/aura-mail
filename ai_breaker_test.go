@@ -133,7 +133,7 @@ type aiStubServer struct {
 	valid    atomic.Bool
 	dumpBody atomic.Bool
 	dumped   atomic.Int64
-	failNth  atomic.Int64 // 非 0 时，每隔 failNth 个请求失败一次（用于构造「失败不连续」）
+	failAt   atomic.Int64 // 非 0 时，仅第 failAt 个请求失败一次（用于构造确定性偶发失败）
 	chatOK   atomic.Bool  // 为 true 时 /v1/chat/completions 返回合法 chat 响应（覆盖大模型成功路径）
 }
 
@@ -155,7 +155,7 @@ func newAIStubServer(t *testing.T) *aiStubServer {
 			stub.respondFailure(w)
 			return
 		}
-		if step := stub.failNth.Load(); step > 0 && n%step == 0 {
+		if at := stub.failAt.Load(); at > 0 && n == at {
 			stub.respondFailure(w)
 			return
 		}
@@ -584,33 +584,48 @@ func TestEarlyStopCountsConsecutiveFailuresOnly(t *testing.T) {
 	fx := newAIFixture(t, 12)
 	breaker := fx.svc.decisionBreaker(fx.store.GetAIConfig())
 
-	// 每隔 2 个请求失败 1 次（失败不连续）：不应触发早停，全部邮件完成分类
-	fx.stub.failNth.Store(2)
+	// 并发批次下请求完成顺序不确定，不能靠请求编号交替来假设「失败不连续」；
+	// 先直接验证熔断器语义：偶发失败之间只要有成功打断就清零，不会按累计次数熔断。
+	for i := 0; i < 5; i++ {
+		breaker.RequestFailed()
+		if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 1 {
+			t.Fatalf("第 %d 次偶发失败不应熔断：%+v", i+1, snap)
+		}
+		breaker.RecordSuccess()
+		if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak != 0 {
+			t.Fatalf("成功后应清零连续失败计数：%+v", snap)
+		}
+	}
+
+	// 批量里只有 1 次偶发失败、其余全部成功：无论并发完成顺序如何，连续失败都不可能达到
+	// 熔断阈值（2）或早停阈值（3），全部 12 封都应发起请求，成功分类 11 封。
+	fx.stub.failAt.Store(2)
 	res, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, false)
 	if err != nil {
-		t.Fatalf("失败不连续时不应早停：%v", err)
+		t.Fatalf("偶发失败不应早停：%v", err)
 	}
 	// 结果 Map 只包含本轮新分类的邮件（其余失败邮件保持未分类）
-	if len(res) != 6 {
-		t.Fatalf("失败不连续时应完成 6 封新分类，实际 %d 封", len(res))
+	if len(res) != 11 {
+		t.Fatalf("偶发失败时应完成 11 封新分类，实际 %d 封", len(res))
 	}
 	if got := fx.stub.requests.Load(); got != 12 {
-		t.Fatalf("失败不连续时不应早停，应请求满 12 封，实际 %d 次", got)
+		t.Fatalf("偶发失败不应早停，应请求满 12 封，实际 %d 次", got)
 	}
-	if snap := breaker.Snapshot(); snap.State != breakerClosed {
-		t.Fatalf("偶发失败不应熔断：%+v", snap)
-	}
-	// 部分成功即视为服务可达：成功会打断连续失败，末尾最多只剩零星失败（远未达到熔断阈值）
-	if snap := breaker.Snapshot(); snap.FailureStreak >= autoDecisionBreakerThreshold {
-		t.Fatalf("部分成功应打断连续失败计数：%+v", snap)
+	// 部分成功即视为服务可达：单次偶发失败最多让连续失败计数为 1，不会达到熔断阈值
+	if snap := breaker.Snapshot(); snap.State != breakerClosed || snap.FailureStreak >= autoDecisionBreakerThreshold {
+		t.Fatalf("偶发失败不应熔断且连续失败应低于阈值：%+v", snap)
 	}
 
 	// 连续失败达到阈值后早停，且熔断计数与熔断状态一致
-	fx.stub.failNth.Store(0)
+	fx.stub.failAt.Store(0)
 	fx.stub.failing.Store(true)
+	fx.stub.requests.Store(0)
 	_, err = fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, nil, true)
 	if err == nil {
 		t.Fatalf("连续网络失败应早停并返回错误")
+	}
+	if got := fx.stub.requests.Load(); got == 0 || got >= 12 {
+		t.Fatalf("连续网络失败应早停剩余请求（并发 6 上限），不应请求满 12 封，实际请求 %d 次", got)
 	}
 	if snap := breaker.Snapshot(); snap.State != breakerOpen || snap.FailureStreak < autoDecisionBreakerThreshold {
 		t.Fatalf("连续失败应熔断：%+v", snap)

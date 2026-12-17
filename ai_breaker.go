@@ -72,7 +72,7 @@ type AIUnavailableState struct {
 // BreakerSnapshot 返回熔断器的只读状态副本（供测试与内部判断使用）。
 type BreakerSnapshot struct {
 	State         string
-	FailureStreak int // 按请求发出顺序统计的「末尾连续失败次数」
+	FailureStreak int // 按请求结果登记顺序（并发批次下即完成顺序）统计的「末尾连续失败次数」
 	RetryAt       time.Time
 }
 
