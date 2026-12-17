@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Archive,
   Calendar,
@@ -39,6 +39,8 @@ import {
   SearchResult,
 } from '../services/mailClient';
 import { useContactProfiles } from '../services/contactProfiles';
+import { searchBodyState, draftsForAccount, localDraftSelectionId } from '../services/listSelection';
+import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 import { SidebarView } from './MailSidebar';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { closeAllFloatingLayers } from './FloatingLayer';
@@ -46,6 +48,7 @@ import { copyTextToClipboard } from '../utils/clipboard';
 
 interface MailListPaneProps {
   activeView: SidebarView;
+  activeAccountId: string;
   activeFolder: Folder | null;
   accounts: Account[];
   messages: MessageSummary[];
@@ -56,9 +59,14 @@ interface MailListPaneProps {
   checkedMessageIds: string[];
   searchQuery: string;
   searchResult: SearchResult | null;
+  searchError?: string | null;
   searching: boolean;
   loadingOlder: boolean;
   syncHint: string | null;
+  scrollToken?: string;
+  listLoading?: boolean;
+  listLoadError?: string | null;
+  onRetryList?: () => void;
   onRunSearch: (includeRemote: boolean) => void;
   onClearSearch: () => void;
   onSelectMessage: (msg: MessageSummary) => void;
@@ -98,6 +106,7 @@ const VIEW_LABELS: Record<SidebarView, string> = {
 
 export const MailListPane: React.FC<MailListPaneProps> = ({
   activeView,
+  activeAccountId,
   activeFolder,
   accounts,
   messages,
@@ -108,9 +117,14 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   checkedMessageIds,
   searchQuery,
   searchResult,
+  searchError = null,
   searching,
   loadingOlder,
   syncHint,
+  scrollToken = '',
+  listLoading = false,
+  listLoadError = null,
+  onRetryList,
   onRunSearch,
   onClearSearch,
   onSelectMessage,
@@ -144,12 +158,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     primary: MessageSummary;
   } | null>(null);
 
-  // 键盘上下切换邮件时，让选中行自动滚入列表可视区
-  useEffect(() => {
-    if (!selectedMessageId) return;
-    const el = document.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(selectedMessageId)}"]`);
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [selectedMessageId]);
+  useScrollSelectedMessage(selectedMessageId, scrollToken);
 
   const getAccount = (accountId: string) => accounts.find((a) => a.id === accountId);
   const title =
@@ -161,10 +170,23 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     activeView === 'folder' &&
     (activeFolder?.folderType === 'sent' || activeFolder?.folderType === 'drafts');
 
-  const isSearchMode = searchQuery.trim().length > 0 && searchResult !== null;
+  const matchedSearch =
+    searchResult && searchResult.query.trim() === searchQuery.trim() ? searchResult : null;
+  const searchState = searchBodyState({
+    query: searchQuery,
+    resultQuery: searchResult?.query,
+    hasResult: matchedSearch !== null,
+    searching,
+    error: searchError,
+  });
+  const isSearchMode = searchState === 'results' && matchedSearch !== null;
+  // 搜索进行中或失败时不能把隐藏的文件夹邮件当成当前列表，否则旧勾选会挂到这些邮件上
   const visibleMessages: MessageSummary[] = isSearchMode
-    ? [...searchResult.localMatches, ...searchResult.remoteMatches]
-    : messages;
+    ? [...matchedSearch.localMatches, ...matchedSearch.remoteMatches]
+    : searchState === 'idle'
+      ? messages
+      : [];
+  const scopedDrafts = draftsForAccount(activeAccountId, drafts, serverDrafts);
 
   const profileAccountId =
     activeFolder?.accountId ||
@@ -695,11 +717,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               {visibleMessages.length}
             </span>
           ) : (
-            activeView !== 'drafts' && (
-              <span className="rounded-full bg-black/[0.05] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-500">
-                {messages.length}
-              </span>
-            )
+            <span className="rounded-full bg-black/[0.05] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-500">
+              {activeView === 'drafts'
+                ? scopedDrafts.local.length + scopedDrafts.server.length
+                : messages.length}
+            </span>
           )}
         </div>
         <div className="app-no-drag flex items-center gap-1.5">
@@ -726,16 +748,20 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       </div>
 
       {/* 搜索激活态轻状态条（统一由左侧全局搜索框输入，此处仅展示双轨检索状态与快捷操作） */}
-      {searchQuery.trim().length > 0 && (
+      {searchState !== 'idle' && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-blue-500/12 bg-blue-50/50 px-3.5 py-1.5 text-[11.5px]">
           <div className="flex min-w-0 items-center gap-1.5 text-zinc-600">
-            {searching ? (
+            {searchState === 'pending' ? (
               <Loader2 className="h-3 w-3 shrink-0 animate-spin text-blue-600" />
             ) : (
-              <Search className="h-3 w-3 shrink-0 text-blue-500" />
+              <Search className={`h-3 w-3 shrink-0 ${searchState === 'error' ? 'text-rose-500' : 'text-blue-500'}`} />
             )}
             <span className="truncate">
-              {searching ? '正在检索…' : `关键词「${searchQuery.trim()}」`}
+              {searchState === 'pending'
+                ? '正在检索…'
+                : searchState === 'error'
+                  ? '检索失败'
+                  : `关键词「${searchQuery.trim()}」`}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -833,15 +859,27 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               <span>支持 Outlook (Graph)、自建 Exchange (EWS / ActiveSync) 与通用 IMAP 邮箱</span>
             </div>
           </div>
+        ) : searchState === 'pending' ? (
+          <div className="mt-12 flex items-center justify-center gap-2 text-[12.5px] text-zinc-400">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>正在检索…</span>
+          </div>
+        ) : searchState === 'error' ? (
+          <div className="mx-auto mt-12 max-w-[280px] text-center">
+            <p className="text-[13px] font-medium text-zinc-700">检索失败</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">{searchError || '请稍后重试'}</p>
+            <button
+              type="button"
+              onClick={() => onRunSearch(false)}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+            >
+              重试
+            </button>
+          </div>
         ) : activeView === 'drafts' && !isSearchMode ? (
           (() => {
-            const localRemoteSet = new Set(
-              drafts.map((d) => (d.remoteId || '').trim()).filter(Boolean)
-            );
-            const remoteOnlyDrafts = serverDrafts.filter(
-              (m) => !localRemoteSet.has((m.remoteId || '').trim())
-            );
-            if (drafts.length === 0 && remoteOnlyDrafts.length === 0) {
+            const remoteOnlyDrafts = scopedDrafts.server;
+            if (scopedDrafts.local.length === 0 && remoteOnlyDrafts.length === 0) {
               return (
                 <div className="mt-12 text-center text-[12.5px] text-zinc-400">
                   暂无草稿，按 <kbd className="rounded bg-black/[0.05] px-1.5 py-0.5">C</kbd> 新建。
@@ -850,13 +888,20 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             }
             return (
               <div className="space-y-2.5">
-                {drafts.length > 0 && (
+                {scopedDrafts.local.length > 0 && (
                   <div className="space-y-1.5">
-                    {drafts.map((d) => (
+                    {scopedDrafts.local.map((d) => {
+                      const selected = selectedMessageId === localDraftSelectionId(d.id);
+                      return (
                       <div
                         key={d.id}
+                        data-msg-id={localDraftSelectionId(d.id)}
                         onClick={() => onOpenDraft(d)}
-                        className="group flex cursor-pointer items-start justify-between gap-2 rounded-2xl border border-black/[0.05] bg-white/85 px-3 py-2.5 transition hover:border-blue-500/30 hover:bg-white"
+                        className={`group flex cursor-pointer items-start justify-between gap-2 rounded-2xl border px-3 py-2.5 transition ${
+                          selected
+                            ? 'border-blue-500/35 bg-blue-50/65 shadow-xs'
+                            : 'border-black/[0.05] bg-white/85 hover:border-blue-500/30 hover:bg-white'
+                        }`}
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-900">
@@ -893,7 +938,8 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -904,11 +950,18 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                       <span>服务器草稿箱（点击继续编辑 · {remoteOnlyDrafts.length}）</span>
                     </div>
                     <div className="space-y-1.5">
-                      {remoteOnlyDrafts.map((m) => (
+                      {remoteOnlyDrafts.map((m) => {
+                        const selected = selectedMessageId === m.id;
+                        return (
                         <div
                           key={m.id}
+                          data-msg-id={m.id}
                           onClick={() => onOpenServerDraft?.(m.id)}
-                          className="group flex cursor-pointer items-start justify-between gap-2 rounded-2xl border border-blue-500/12 bg-blue-50/35 px-3 py-2.5 transition hover:border-blue-500/30 hover:bg-white"
+                          className={`group flex cursor-pointer items-start justify-between gap-2 rounded-2xl border px-3 py-2.5 transition ${
+                            selected
+                              ? 'border-blue-500/35 bg-blue-50/70 shadow-xs'
+                              : 'border-blue-500/12 bg-blue-50/35 hover:border-blue-500/30 hover:bg-white'
+                          }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-900">
@@ -934,57 +987,77 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                             </div>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
               </div>
             );
           })()
-        ) : isSearchMode ? (
+        ) : isSearchMode && matchedSearch ? (
           <div className="space-y-4">
             <div>
               <div className="mb-1.5 px-1 text-[11px] font-medium text-zinc-400">
-                本地窗口命中 ({searchResult.localMatches.length})
+                本地窗口命中 ({matchedSearch.localMatches.length})
               </div>
-              {searchResult.localMatches.length === 0 ? (
+              {matchedSearch.localMatches.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-zinc-200 py-5 text-center text-[12px] text-zinc-400">
                   本地近期窗口无匹配结果
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {searchResult.localMatches.map(renderMessageRow)}
+                  {matchedSearch.localMatches.map(renderMessageRow)}
                 </div>
               )}
             </div>
 
-            {searchResult.remoteSearched && (
+            {matchedSearch.remoteSearched && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium text-zinc-400">
-                  <span>服务器历史邮件命中 ({searchResult.remoteMatches.length})</span>
+                  <span>服务器历史邮件命中 ({matchedSearch.remoteMatches.length})</span>
                   <span className="text-[10.5px] text-blue-600">点击即按需拉取正文</span>
                 </div>
-                {searchResult.remoteError && (
+                {matchedSearch.remoteError && (
                   <div className="mb-2 rounded-xl bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
-                    {searchResult.remoteError}
+                    {matchedSearch.remoteError}
                   </div>
                 )}
-                {searchResult.remoteMatches.length === 0 ? (
+                {matchedSearch.remoteMatches.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-zinc-200 py-5 text-center text-[12px] text-zinc-400">
                     服务器未发现额外的历史匹配邮件
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {searchResult.remoteMatches.map(renderMessageRow)}
+                    {matchedSearch.remoteMatches.map(renderMessageRow)}
                   </div>
                 )}
               </div>
             )}
           </div>
         ) : messages.length === 0 ? (
-          <div className="mt-12 text-center text-[12.5px] text-zinc-400">
-            当前视图暂无邮件
-          </div>
+          listLoading ? (
+            <div className="mt-12 flex items-center justify-center gap-2 text-[12.5px] text-zinc-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>正在加载…</span>
+            </div>
+          ) : listLoadError ? (
+            <div className="mx-auto mt-12 max-w-[280px] text-center">
+              <p className="text-[13px] font-medium text-zinc-700">列表加载失败</p>
+              <p className="mt-1 text-[12px] leading-relaxed text-zinc-500">{listLoadError}</p>
+              <button
+                type="button"
+                onClick={onRetryList}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+              >
+                重试
+              </button>
+            </div>
+          ) : (
+            <div className="mt-12 text-center text-[12.5px] text-zinc-400">
+              当前视图暂无邮件
+            </div>
+          )
         ) : (
           <div className="space-y-1.5">
             {messages.map(renderMessageRow)}
