@@ -144,6 +144,7 @@ type AttachmentMeta struct {
 // MessageDetail 是 L2 按需拉取后的完整邮件视图。
 type MessageDetail struct {
 	MessageSummary
+	RecipientWarning  string           `json:"recipientWarning,omitempty"`
 	BodyType          string           `json:"bodyType"` // html | text
 	BodyHTML          string           `json:"bodyHtml,omitempty"`
 	BodyText          string           `json:"bodyText,omitempty"`

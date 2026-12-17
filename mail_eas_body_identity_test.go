@@ -27,6 +27,7 @@ type syntheticEASMessage struct {
 	longID      string
 	subject     string
 	from        string
+	to          string
 	date        string
 	convID      string
 	html        string
@@ -90,6 +91,7 @@ func newSyntheticEASBodyServer(t *testing.T, cfg *syntheticEASBodyServer) *httpt
 			children := []*wbNode{
 				wbText(cpEmail, "Subject", m.subject),
 				wbText(cpEmail, "From", m.from),
+				wbText(cpEmail, "To", m.to),
 				wbText(cpEmail, "DateReceived", m.date),
 				wbText(cpEmail2, "ConversationId", m.convID),
 				wbElem(cpAirSyncBase, "Body",

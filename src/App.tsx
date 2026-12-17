@@ -490,6 +490,38 @@ export function App() {
         if (reqId !== detailReqIdRef.current) return;
         setMessageDetail(detail);
         setSelectedSummary(detail);
+        // 详情里的收件人/抄送可能刚从 GetItem 回填。写回各列表，避免摘要继续拿 DisplayTo 的空邮箱。
+        const patchRecipients = (m: MessageSummary): MessageSummary =>
+          m.id === detail.id
+            ? { ...m, to: detail.to ?? m.to, cc: detail.cc ?? m.cc, bodyCached: true }
+            : m;
+        setMessages((prev) => prev.map(patchRecipients));
+        setSearchResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                localMatches: prev.localMatches.map(patchRecipients),
+                remoteMatches: prev.remoteMatches.map(patchRecipients),
+              }
+            : prev
+        );
+        setTodayBriefing((prev) =>
+          prev
+            ? {
+                ...prev,
+                actionMessages: prev.actionMessages.map(patchRecipients),
+                waitingItems: prev.waitingItems.map((item) =>
+                  item.message.id === detail.id
+                    ? { ...item, message: patchRecipients(item.message) }
+                    : item
+                ),
+                noiseGroups: prev.noiseGroups.map((group) => ({
+                  ...group,
+                  messages: group.messages.map(patchRecipients),
+                })),
+              }
+            : prev
+        );
         // 显式打开未读邮件时才标为已读（未开启只读锁时会同步至服务器）
         if (markRead && !detail.isRead) {
           void mailClient.setMessageRead(detail.id, true).catch((err) => {
@@ -2217,7 +2249,12 @@ export function App() {
             disableShortcuts={hasBlockingModal}
             showShortcutHints={showShortcutHints}
             onRetryFetch={() => {
-              if (selectedSummary) void loadMessageDetail(selectedSummary);
+              if (!selectedSummary) return;
+              // 单独重试地址补拉时，保持当前未读标记和列表选择记忆。
+              void loadMessageDetail(
+                selectedSummary,
+                messageDetail?.recipientWarning ? { markRead: false, remember: false } : undefined
+              );
             }}
             onToggleStar={(id) => void handleToggleStar(id)}
             onUpdateCategories={handleUpdateCategories}
