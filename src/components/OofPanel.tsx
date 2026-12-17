@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Loader2, Plane } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, Plane } from 'lucide-react';
 import { Account, mailClient, OofSettings } from '../services/mailClient';
 
 function toLocalInput(ms: number): string {
@@ -65,21 +65,33 @@ export const OofPanel: React.FC<{ acc: Account; onToast: (msg: string) => void }
   const now = Date.now();
 
   return (
-    <div className="mt-3 rounded-xl border border-black/[0.06] bg-white/60 p-3">
+    <div className="rounded-xl border border-black/[0.06] bg-white/70">
       <button
         type="button"
         onClick={toggleOpen}
-        className="flex w-full items-center justify-between text-left text-[12px] font-medium text-zinc-800"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-zinc-800 transition hover:bg-zinc-50/70"
       >
         <span className="inline-flex items-center gap-1.5">
           <Plane className="h-3.5 w-3.5 text-blue-600" />
           外出自动回复（与 Outlook / OWA 同步）
         </span>
-        <span className="text-[11px] font-normal text-zinc-400">{open ? '收起' : '展开'}</span>
+        <span className="flex items-center gap-1 text-[11px] font-normal text-zinc-400">
+          {open ? (
+            <>
+              <span>收起</span>
+              <ChevronDown className="h-3.5 w-3.5" />
+            </>
+          ) : (
+            <>
+              <span>展开</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </>
+          )}
+        </span>
       </button>
 
       {open && (
-        <div className="mt-2.5 space-y-2.5">
+        <div className="space-y-2.5 border-t border-black/[0.05] px-3 py-3">
           {loading && (
             <div className="flex items-center gap-1.5 text-[11.5px] text-zinc-500">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在从服务器读取…
