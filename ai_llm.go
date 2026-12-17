@@ -215,11 +215,18 @@ func (s *MailService) SummarizeMessageWithAI(ctx context.Context, messageID stri
 		threadCtx.String(),
 	)
 
+	// 大模型连续无法连接时进入短退避，退避期内直接给出中性提示，不再白等 45 秒超时
+	if err := s.allowLLMCall(cfg); err != nil {
+		return MessageAIMeta{}, err
+	}
 	llmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	content, modelUsed, _, err := s.callChatCompletionsWithImages(llmCtx, cfg, systemPrompt, userPrompt, summaryImages, true, 1200)
 	if err != nil {
-		return MessageAIMeta{}, err
+		return MessageAIMeta{}, s.recordLLMCallFailure(cfg, err)
+	}
+	if s.aiLLMBreaker != nil {
+		s.recordLLMCallSuccess()
 	}
 	if modelUsed == "" {
 		modelUsed = cfg.LLMModel
@@ -300,11 +307,17 @@ func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (stri
 		userPrompt = fmt.Sprintf("邮件主题：%s\n用户意图：%s\n现有草稿：%s\n原邮件上下文：%s", input.Subject, input.Instruction, input.CurrentBody, quoted)
 	}
 
+	if err := s.allowLLMCall(cfg); err != nil {
+		return "", err
+	}
 	llmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	reply, _, _, err := s.callChatCompletions(llmCtx, cfg, sysPrompt, userPrompt, false, 1000)
 	if err != nil {
-		return "", err
+		return "", s.recordLLMCallFailure(cfg, err)
+	}
+	if s.aiLLMBreaker != nil {
+		s.recordLLMCallSuccess()
 	}
 	return strings.TrimSpace(reply), nil
 }

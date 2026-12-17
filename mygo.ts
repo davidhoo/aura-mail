@@ -73,6 +73,20 @@ export interface AITestResult {
   message: string;
 }
 
+/** AIUnavailableScope 表示熔断/退避作用于哪一类服务。 */
+export type AIUnavailableScope = "decision" | "llm";
+
+/** AIUnavailableState 是暴露给前端的「AI 服务暂不可用」中性状态（不含任何地址、凭据或原始错误）。 */
+export interface AIUnavailableState {
+  unavailable: boolean;
+  scope?: AIUnavailableScope;
+  failureStreak?: number;
+  /** 毫秒时间戳；0 表示可立即重试 */
+  retryAt?: number;
+  /** 距下次自动重试的剩余秒数（向上取整） */
+  retryInSec?: number;
+}
+
 /** Account 是前端可见的邮箱账号配置，严禁包含任何密码、Token 或密钥。 */
 export interface Account {
   id: string;
@@ -683,6 +697,11 @@ export interface TodayBriefingData {
   noiseGroups: AINoiseGroup[];
   unanalyzedCount: number;
   followUpHours: number;
+  /**
+   * AIUnavailable 表示决策服务（邮件智能分类）当前熔断中：此时 unanalyzedCount 保留但从属于服务不可用提示，
+   * 前端渲染一条中性提示 + 手动重试，而不是让每封邮件各自报错。
+   */
+  aiUnavailable?: AIUnavailableState;
 }
 
 /** UpdateAccountCredentialInput 用于更新账号在 macOS 钥匙串中的 Token 或密码（无需删号重加）。 */
@@ -775,7 +794,11 @@ export const ExchangeService = {
 
 /** MailService 是暴露给前端的统一邮件核心引擎（四层按需缓存 + 钥匙串凭据隔离 + 软删除保护）。 */
 export const MailService = {
-  /** AnalyzeMessagesSystemOne 对指定邮件列表批量执行 System 1 毫秒级分类分流并持久化。 */
+  /**
+   * AnalyzeMessagesSystemOne 对指定邮件列表批量执行 System 1 毫秒级分类分流并持久化。
+   * force=false 用于自动路径（同步/推送/轮询）：决策服务熔断期间直接跳过，不向不可达的网关发起请求；
+   * force=true 为手动触发（今日聚焦「智能分类」/邮件列表快捷分类）：不受熔断限制，并重置熔断状态后立即重试。
+   */
   analyzeMessagesSystemOne: bind<[string, string[], boolean], Record<string, MessageAIMeta>>("MailService.AnalyzeMessagesSystemOne", (accountID: string, messageIDs: string[], force: boolean) => [accountID, messageIDs, force]),
   /** BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。 */
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
@@ -820,6 +843,8 @@ export const MailService = {
   generateNoiseDigest: bind<[string[]], string>("MailService.GenerateNoiseDigest", (messageIDs: string[]) => [messageIDs]),
   /** GetAIConfig 返回当前的双层 AI 模型配置与隐私护栏状态（不含明文 Key）。 */
   getAIConfig: bind<[], AIConfig>("MailService.GetAIConfig", () => []),
+  /** GetAIUnavailableState 返回当前 AI 服务可用性（供设置页 / 今日聚焦渲染中性提示与手动重试入口）。 */
+  getAIUnavailableState: bind<[], AIUnavailableState>("MailService.GetAIUnavailableState", () => []),
   getCacheStats: bind<[], CacheStats>("MailService.GetCacheStats", () => []),
   /** GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。 */
   getMessageDetail: bind<[string], MessageDetail>("MailService.GetMessageDetail", (messageID: string) => [messageID]),
@@ -879,6 +904,8 @@ export const MailService = {
   resolveContactProfiles: bind<[string, string[]], Record<string, ContactProfile>>("MailService.ResolveContactProfiles", (accountID: string, emails: string[]) => [accountID, emails]),
   /** RespondToMeeting 对会议邀请邮件执行接受、暂定或谢绝（同步至 Exchange 日历并发送回执）。 */
   respondToMeeting: bind<[RespondMeetingInput], MeetingInfo>("MailService.RespondToMeeting", (input: RespondMeetingInput) => [input]),
+  /** RetryAIDecision 手动重试：重置熔断与失败记忆，并对最近 80 封未分类收件箱邮件重新分流。 */
+  retryAIDecision: bind<[string], Record<string, MessageAIMeta>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
   /** RevealAttachment 在访达中定位已下载的本地附件缓存文件。 */
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
   /** SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。 */
@@ -950,6 +977,8 @@ export const UpdaterService = {
 
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
 export const events = {
+  /** AIUnavailableChanged 在「AI 服务暂不可用 / 已恢复」状态翻转时通知前端刷新中性提示（设置页与今日聚焦共用）。 */
+  aiUnavailable: event<AIUnavailableState | null>("ai:unavailable"),
   /** SyncProgress 向前端广播同步进度事件。 */
   mailSyncProgress: event<SyncProgressEvent>("mail:sync-progress"),
   /** MailUpdated 在后台静默轮询发现新邮件时通知前端无感刷新。 */

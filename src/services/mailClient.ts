@@ -7,6 +7,7 @@ import {
   AIIntentReply,
   AINoiseGroup,
   AITestResult,
+  AIUnavailableState,
   AttachmentMeta,
   BatchDeleteInput,
   BatchReadInput,
@@ -66,6 +67,7 @@ export type {
   AIIntentReply,
   AINoiseGroup,
   AITestResult,
+  AIUnavailableState,
   AttachmentMeta,
   BatchDeleteInput,
   BatchReadInput,
@@ -439,6 +441,18 @@ export const mailClient = {
     return MailService.getTodayBriefing(accountId);
   },
 
+  /** 读取决策服务/大模型当前是否处于熔断退避（不含地址与凭据，仅用于渲染中性提示）。 */
+  async getAIUnavailableState(): Promise<AIUnavailableState> {
+    if (!isMyGo()) return { unavailable: false };
+    return MailService.getAIUnavailableState();
+  },
+
+  /** 手动重试：清空熔断与失败记忆，立即重新分流最近未分类邮件。 */
+  async retryAIDecision(accountId: string): Promise<Record<string, MessageAIMeta>> {
+    if (!isMyGo()) return {};
+    return MailService.retryAIDecision(accountId);
+  },
+
   async generateNoiseDigest(messageIds: string[]): Promise<string> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中生成噪音折叠简报');
     return MailService.generateNoiseDigest(messageIds);
@@ -575,6 +589,12 @@ export const mailClient = {
   onNotificationClick(listener: (messageId: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailNotificationClick.on(listener);
+  },
+
+  /** 订阅 AI 服务「暂不可用 / 已恢复」状态翻转（只在状态变化时触发，不会每次同步刷 UI）。 */
+  onAIUnavailable(listener: (state: AIUnavailableState | null) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.aiUnavailable.on(listener);
   },
 };
 

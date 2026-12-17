@@ -12,7 +12,8 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { AIConfig, AITestResult, mailClient } from '../services/mailClient';
+import { AIConfig, AITestResult, AIUnavailableState, mailClient } from '../services/mailClient';
+import { AIUnavailableHint } from './AIUnavailableHint';
 
 interface AISettingsPanelProps {
   onToast: (msg: string) => void;
@@ -73,13 +74,45 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   const [presetHint, setPresetHint] = useState<string | null>(null);
   const [classifierExpanded, setClassifierExpanded] = useState(false);
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
+  // AI 服务熔断状态：设置页给出中性提示 + 手动重试，而不是把连接失败渲染成配置错误
+  const [unavailable, setUnavailable] = useState<AIUnavailableState | null>(null);
+  const [retryingAI, setRetryingAI] = useState(false);
 
   useEffect(() => {
     void mailClient
       .getAIConfig()
       .then((c) => setCfg(c))
       .catch((err) => setErrorMsg(err instanceof Error ? err.message : '加载 AI 助手配置失败'));
+    void mailClient
+      .getAIUnavailableState()
+      .then((st) => setUnavailable(st?.unavailable ? st : null))
+      .catch(() => setUnavailable(null));
+    const off = mailClient.onAIUnavailable((st) => setUnavailable(st ?? null));
+    return () => off();
   }, []);
+
+  const handleRetryAI = async () => {
+    if (retryingAI) return;
+    setRetryingAI(true);
+    setErrorMsg(null);
+    try {
+      const res = await mailClient.retryAIDecision('all');
+      const count = Object.keys(res || {}).length;
+      const st = await mailClient.getAIUnavailableState();
+      setUnavailable(st?.unavailable ? st : null);
+      if (st?.unavailable) {
+        onToast('暂时仍连不上邮件智能分类服务，已安排稍后自动重试');
+      } else {
+        onToast(count > 0 ? `已重新连接并完成 ${count} 封邮件智能分类` : '已恢复连接邮件智能分类服务');
+      }
+    } catch (err) {
+      const st = await mailClient.getAIUnavailableState().catch(() => null);
+      setUnavailable(st?.unavailable ? st : null);
+      onToast(err instanceof Error ? err.message : '重试邮件智能分类服务失败');
+    } finally {
+      setRetryingAI(false);
+    }
+  };
 
   if (!cfg) {
     return (
@@ -336,6 +369,11 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
           </label>
         </div>
         {renderTestBadge('llm')}
+        {unavailable?.unavailable && unavailable.scope === 'llm' && (
+          <div className="mt-2.5">
+            <AIUnavailableHint state={unavailable} retrying={false} onRetry={() => void handleTest('llm')} />
+          </div>
+        )}
       </div>
 
       {/* 3. 邮件智能分类（可选，折叠默认收起以减少首次上手门槛） */}
@@ -417,6 +455,13 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
               />
             </label>
             <div className="col-span-2">{renderTestBadge('decision')}</div>
+          </div>
+        )}
+
+        {/* 决策服务熔断中：一条中性提示 + 手动重试，而不是把连接失败渲染成配置错误 */}
+        {unavailable?.unavailable && (unavailable.scope ?? 'decision') === 'decision' && (
+          <div className="mt-3">
+            <AIUnavailableHint state={unavailable} retrying={retryingAI} onRetry={() => void handleRetryAI()} />
           </div>
         )}
       </div>

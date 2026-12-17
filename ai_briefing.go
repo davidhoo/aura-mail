@@ -33,6 +33,9 @@ type TodayBriefingData struct {
 	NoiseGroups     []AINoiseGroup        `json:"noiseGroups"`
 	UnanalyzedCount int                   `json:"unanalyzedCount"`
 	FollowUpHours   int                   `json:"followUpHours"`
+	// AIUnavailable 表示决策服务（邮件智能分类）当前熔断中：此时 unanalyzedCount 保留但从属于服务不可用提示，
+	// 前端渲染一条中性提示 + 手动重试，而不是让每封邮件各自报错。
+	AIUnavailable *AIUnavailableState `json:"aiUnavailable,omitempty"`
 }
 
 // GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。
@@ -197,6 +200,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 		NoiseGroups:     noiseGroups,
 		UnanalyzedCount: unanalyzed,
 		FollowUpHours:   cfg.FollowUpHours,
+		AIUnavailable:   s.unavailableState(cfg),
 	}, nil
 }
 

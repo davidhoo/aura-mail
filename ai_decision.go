@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -508,8 +510,24 @@ func (s *MailService) attachAIMetaToSummaries(store *MailStore, msgs []MessageSu
 	return msgs
 }
 
+const (
+	// autoDecisionConsecutiveFailureLimit 自动分流中连续多少次网络类失败即判定服务不可用并早停剩余请求。
+	autoDecisionConsecutiveFailureLimit = 3
+	// autoDecisionBreakerThreshold 自动分流连续多少轮失败后进入熔断（每轮已经早停，不会打满整批）。
+	autoDecisionBreakerThreshold = 2
+	// aiUnavailableLogInterval 服务不可用期间的最长日志间隔，避免每次同步/推送都刷日志。
+	aiUnavailableLogInterval = 10 * time.Minute
+)
+
 // AnalyzeMessagesSystemOne 对指定邮件列表批量执行 System 1 毫秒级分类分流并持久化。
+// force=false 用于自动路径（同步/推送/轮询）：决策服务熔断期间直接跳过，不向不可达的网关发起请求；
+// force=true 为手动触发（今日聚焦「智能分类」/邮件列表快捷分类）：不受熔断限制，并重置熔断状态后立即重试。
 func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID string, messageIDs []string, force bool) (map[string]MessageAIMeta, error) {
+	return s.analyzeMessagesSystemOneBounded(ctx, accountID, messageIDs, force, autoDecisionConsecutiveFailureLimit)
+}
+
+// analyzeMessagesSystemOneBounded 是 AnalyzeMessagesSystemOne 的实现核心，consecutiveLimit 为连续网络类失败的早停阈值。
+func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accountID string, messageIDs []string, force bool, consecutiveLimit int) (map[string]MessageAIMeta, error) {
 	store, err := s.ensureStore()
 	if err != nil {
 		return nil, err
@@ -554,6 +572,27 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 	}
 	existingMap, _ := store.GetMessageAIMetaMap(ids)
 
+	// 只对确实需要请求模型的邮件判断熔断：没有待分类邮件时即使熔断中也应正常返回空结果
+	hasPending := false
+	for _, m := range targets {
+		if force {
+			hasPending = true
+			break
+		}
+		if ex, ok := existingMap[m.ID]; !ok || ex.DecidedAt == 0 {
+			hasPending = true
+			break
+		}
+	}
+
+	breaker := s.decisionBreaker(cfg)
+	if force {
+		// 手动重试：用户明确要求再试一次，清空失败记忆，成功则保持正常，失败则按新的失败次数重新退避
+		breaker.Reset()
+	} else if hasPending && !breaker.AllowAuto() {
+		return map[string]MessageAIMeta{}, fmt.Errorf("%s", aiUnavailableMessage(AIModelDecision))
+	}
+
 	accountMap := make(map[string]Account)
 	if accs, aErr := store.ListAccounts(); aErr == nil {
 		for _, a := range accs {
@@ -567,6 +606,51 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 	var wg sync.WaitGroup
 	// System 1 单次耗时约 40ms，并发度 6 可在 1 秒内完成 80 封收件箱全量分流
 	sem := make(chan struct{}, 6)
+
+	// 批量早停：连续 N 次网络类失败即视为服务不可用，取消剩余请求（已分派的请求随后会被跳过），
+	// 失败邮件保持未分类，等退避到期或手动重试后再补。
+	var camMu sync.Mutex
+	consecutiveNetworkFails := 0
+	callTimeoutFails := 0
+	stopped := false
+	batchErr := error(nil)
+	if consecutiveLimit < 1 {
+		consecutiveLimit = 1
+	}
+	stopBatch := func(reason error) {
+		camMu.Lock()
+		defer camMu.Unlock()
+		if stopped {
+			return
+		}
+		stopped = true
+		batchErr = reason
+	}
+	batchStopped := func() bool {
+		camMu.Lock()
+		defer camMu.Unlock()
+		return stopped
+	}
+	recordFailure := func(fail aiCallFailure) {
+		camMu.Lock()
+		if fail.unavailable {
+			consecutiveNetworkFails++
+			shouldStop := consecutiveNetworkFails >= consecutiveLimit
+			camMu.Unlock()
+			if shouldStop {
+				stopBatch(fail.err)
+			}
+			return
+		}
+		// 非网络类失败（配置/鉴权/取消）单独计数：大量超时取消通常说明用户已离开或上层超时，也应停下
+		callTimeoutFails++
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		shouldStop := consecutiveNetworkFails == 0 && callTimeoutFails >= consecutiveLimit && timedOut
+		camMu.Unlock()
+		if shouldStop {
+			stopBatch(fail.err)
+		}
+	}
 
 	for _, msg := range targets {
 		if !force {
@@ -583,6 +667,9 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if batchStopped() {
+				return
+			}
 
 			snippet := strings.TrimSpace(m.BodyPreview)
 			if _, _, bodyText, ok, bErr := store.GetCachedBody(m.ID); bErr == nil && ok && strings.TrimSpace(bodyText) != "" {
@@ -616,6 +703,7 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 			resp, _, callErr := s.callSystemOne(qCtx, cfg, state, questions)
 			cancel()
 			if callErr != nil {
+				recordFailure(newAICallFailure(AIModelDecision, callErr, nil, nil))
 				return
 			}
 			modelUsed := resp.Model
@@ -641,10 +729,29 @@ func (s *MailService) AnalyzeMessagesSystemOne(ctx context.Context, accountID st
 		}(msg)
 	}
 	wg.Wait()
-	return results, nil
+
+	camMu.Lock()
+	batchFailed := stopped
+	camMu.Unlock()
+
+	// batchFailed 表示本轮因早停而中止，最终 batchErr 必然是该早停原因（连接超时/拒绝/不可达/网关 5xx）。
+	// 鉴权/配置类错误不计入早停，因此也不会据此熔断——改好配置后下一次同步即可恢复。
+	if batchFailed {
+		// 熔断计数按「每轮一次」推进：一轮批量只算一次失败，连续 autoDecisionBreakerThreshold 轮失败后进入退避；
+		// 失败邮件保持未分类，恢复后自动补分。
+		breaker.RecordFailure(autoDecisionBreakerThreshold)
+		s.emitAIUnavailableState()
+	} else if consecutiveNetworkFails == 0 && callTimeoutFails == 0 {
+		// 有成功结果、或整轮只有鉴权/配置类错误时都视为服务可达，恢复熔断
+		breaker.RecordSuccess()
+		s.emitAIUnavailableState()
+	}
+	return results, batchErr
 }
 
 // triggerAutoDecisionAsync 在同步新邮件完成后后台静默执行 System 1 毫秒级分流，绝不阻塞同步响应。
+// 单飞：同一时间只允许一个自动分流任务（同步/后台轮询/EAS push/IMAP 同步会频繁重复触发）。
+// 熔断：决策服务连续失败进入退避期后直接跳过，不再向不可达的网关发起任何请求。
 func (s *MailService) triggerAutoDecisionAsync(accountID string) {
 	store, err := s.ensureStore()
 	if err != nil {
@@ -654,11 +761,38 @@ func (s *MailService) triggerAutoDecisionAsync(accountID string) {
 	if !cfg.Enabled || !cfg.AutoAnalyzeOnSync {
 		return
 	}
+	if allow, blocker := s.autoDecisionGate(cfg); !allow {
+		s.noteAIDecisionSkipped(blocker)
+		return
+	}
+	// 已有自动分流任务在执行（可能跨账号）：本次触发直接合并跳过，不同步叠加请求
+	if !s.autoDecisionMu.TryLock() {
+		return
+	}
 	go func() {
+		defer s.autoDecisionMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if res, err := s.AnalyzeMessagesSystemOne(ctx, accountID, nil, false); err == nil && len(res) > 0 {
+		if res, err := s.analyzeMessagesSystemOneBounded(ctx, accountID, nil, false, autoDecisionConsecutiveFailureLimit); err == nil && len(res) > 0 {
 			_ = MailUpdated.Broadcast("ai-decision")
 		}
 	}()
+}
+
+// noteAIDecisionSkipped 记录一次因熔断被跳过的自动分流：
+// 只在最近一次记录距今超过 10 分钟时打一条日志（同步/推送再频繁也不刷屏），并向前端广播可用性状态。
+func (s *MailService) noteAIDecisionSkipped(blocker *AIUnavailableState) {
+	if blocker == nil {
+		return
+	}
+	s.aiBreakerMu.Lock()
+	shouldLog := s.aiDecisionSkipLogAt.IsZero() || s.breakerNow().Sub(s.aiDecisionSkipLogAt) >= aiUnavailableLogInterval
+	if shouldLog {
+		s.aiDecisionSkipLogAt = s.breakerNow()
+	}
+	s.aiBreakerMu.Unlock()
+	if shouldLog {
+		log.Printf("ai decision breaker: 决策服务暂不可用（连续失败 %d 次），已跳过本次自动分流，约 %d 秒后重试", blocker.FailureStreak, blocker.RetryInSec)
+	}
+	s.emitAIUnavailableState()
 }
