@@ -43,6 +43,210 @@ func normalizeEWSEndpoint(raw string) (string, error) {
 	return parsed.String(), nil
 }
 
+// ewsRequestError 以结构化方式保留一次 EWS 请求失败的诊断信息。
+// 仅包含操作名、HTTP 状态码、SOAP Fault/Exchange ResponseCode 与截断清洗后的简短原因，
+// 绝不包含邮件正文、附件内容或凭据，便于双通道读回退失败时排查而不泄漏敏感数据。
+type ewsRequestError struct {
+	Operation     string
+	Action        string
+	HTTPStatus    int
+	SOAPFaultCode string
+	ResponseCode  string
+	Reason        string
+	retryable     bool
+}
+
+func (e *ewsRequestError) Error() string {
+	if e == nil {
+		return ""
+	}
+	var base string
+	switch {
+	case e.HTTPStatus >= 400:
+		base = fmt.Sprintf("Exchange EWS 返回 HTTP %d", e.HTTPStatus)
+	case e.SOAPFaultCode != "":
+		base = "Exchange EWS SOAP Fault"
+	case e.Action != "":
+		base = "EWS " + e.Action + " 失败"
+	default:
+		base = "EWS 请求失败"
+	}
+	var details []string
+	if e.HTTPStatus >= 400 && e.SOAPFaultCode != "" {
+		details = append(details, "SOAP Fault "+e.SOAPFaultCode)
+	}
+	if e.Operation != "" {
+		details = append(details, e.Operation)
+	}
+	if e.ResponseCode != "" && !strings.EqualFold(e.ResponseCode, e.SOAPFaultCode) {
+		details = append(details, e.ResponseCode)
+	}
+	if e.Reason != "" {
+		details = append(details, e.Reason)
+	}
+	if len(details) == 0 {
+		return base
+	}
+	return base + "（" + strings.Join(details, "；") + "）"
+}
+
+// canFallbackToEAS 判断该错误是否属于只读、幂等双通道读操作可安全回退 EAS 的服务端错误。
+func (e *ewsRequestError) canFallbackToEAS() bool {
+	return e != nil && e.retryable
+}
+
+func asEWSRequestError(err error) *ewsRequestError {
+	var target *ewsRequestError
+	if errors.As(err, &target) {
+		return target
+	}
+	return nil
+}
+
+// cleanEWSErrorReason 清洗并截断 EWS 错误原因，避免把长篇响应或控制字符带进错误与诊断日志。
+func cleanEWSErrorReason(raw string) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if s == "" {
+		return ""
+	}
+	const maxRunes = 160
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes]) + "…"
+	}
+	return s
+}
+
+// isEWSClientSideErrorCode 判断 Exchange ResponseCode / SOAP FaultCode 是否属于认证、权限或参数类客户端错误。
+// 这类错误应按原样报错，不触发 EAS 回退。
+func isEWSClientSideErrorCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "erroraccessdenied",
+		"errorinvalidcredentials",
+		"errorinvalidid",
+		"errorinvalididmalformed",
+		"errorinvalidrequest",
+		"errorinvalidparameter",
+		"errormissingemailaddress",
+		"errornonexistentmailbox",
+		"errorinvaliduser",
+		"errorinvalidusersid",
+		"errorimpersonationdenied",
+		"errorimpersonateuserdenied",
+		"erroraccountdisabled",
+		"erroraccountislocked",
+		"errorunauthorized",
+		"soap:client",
+		"s:client",
+		"client":
+		return true
+	}
+	return false
+}
+
+func isEWSAuthOrParamMessage(message string) bool {
+	lower := strings.ToLower(message)
+	for _, kw := range []string{
+		"access is denied",
+		"access denied",
+		"unauthorized",
+		"invalid credentials",
+		"authentication failed",
+		"认证失败",
+		"密码错误",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// newEWSResponseError 将 EWS 操作级 ResponseClass=Error 转为结构化错误：
+// 服务端/内部错误标记为可回退，认证、权限与参数类错误保持原样报错。
+func newEWSResponseError(op, action, responseClass, responseCode, messageText string) *ewsRequestError {
+	code := strings.TrimSpace(responseCode)
+	reason := cleanEWSErrorReason(messageText)
+	retryable := responseClass == "Error" &&
+		!isEWSClientSideErrorCode(code) &&
+		!(code == "" && isEWSAuthOrParamMessage(reason))
+	return &ewsRequestError{
+		Operation:    op,
+		Action:       action,
+		ResponseCode: code,
+		Reason:       reason,
+		retryable:    retryable,
+	}
+}
+
+// ewsOperationName 从 SOAP Body 中提取首个 m: 操作名（如 GetItem / GetAttachment），仅用于错误诊断。
+func ewsOperationName(soapBody string) string {
+	i := strings.Index(soapBody, "<m:")
+	if i < 0 {
+		return ""
+	}
+	rest := soapBody[i+3:]
+	end := strings.IndexAny(rest, " >/")
+	if end <= 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+type ewsSOAPFaultInfo struct {
+	Found        bool
+	FaultCode    string
+	FaultString  string
+	ResponseCode string
+}
+
+// parseEWSSOAPFault 仅提取 SOAP Fault 的故障码、简述与可选 ResponseCode，不保留原始响应体。
+func parseEWSSOAPFault(data []byte) ewsSOAPFaultInfo {
+	if len(data) == 0 || (!bytes.Contains(data, []byte(":Fault")) && !bytes.Contains(data, []byte("<Fault"))) {
+		return ewsSOAPFaultInfo{}
+	}
+	var parsed struct {
+		Body struct {
+			Fault struct {
+				Code   string `xml:"faultcode"`
+				String string `xml:"faultstring"`
+				Detail struct {
+					ResponseCode string `xml:"ResponseCode"`
+					Message      string `xml:"Message"`
+				} `xml:"detail"`
+			} `xml:"Fault"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return ewsSOAPFaultInfo{}
+	}
+	f := parsed.Body.Fault
+	if strings.TrimSpace(f.Code) == "" && strings.TrimSpace(f.String) == "" {
+		return ewsSOAPFaultInfo{}
+	}
+	reason := f.String
+	if strings.TrimSpace(reason) == "" {
+		reason = f.Detail.Message
+	}
+	return ewsSOAPFaultInfo{
+		Found:        true,
+		FaultCode:    cleanEWSErrorReason(f.Code),
+		FaultString:  cleanEWSErrorReason(reason),
+		ResponseCode: strings.TrimSpace(f.Detail.ResponseCode),
+	}
+}
+
+// isEWSClientSideSOAPFault 判断 SOAP Fault 是否属于客户端认证/权限/参数错误；服务端故障才可回退 EAS。
+func isEWSClientSideSOAPFault(f ewsSOAPFaultInfo) bool {
+	if isEWSClientSideErrorCode(f.FaultCode) || isEWSClientSideErrorCode(f.ResponseCode) {
+		return true
+	}
+	if isEWSAuthOrParamMessage(f.FaultString) || isEWSAuthOrParamMessage(f.FaultCode) {
+		return true
+	}
+	return false
+}
+
 func (c *EWSClient) buildHTTPClient(authType EWSAuthType) *http.Client {
 	baseTransport := c.transport
 	if baseTransport == nil {
@@ -69,6 +273,7 @@ func (c *EWSClient) doSOAP(ctx context.Context, endpoint string, authType EWSAut
 	if err != nil {
 		return nil, err
 	}
+	op := ewsOperationName(soapBody)
 	envelope := `<?xml version="1.0" encoding="utf-8"?>` +
 		`<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ` +
 		`xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" ` +
@@ -114,7 +319,25 @@ func (c *EWSClient) doSOAP(ctx context.Context, endpoint string, authType EWSAut
 		return nil, errors.New("Exchange EWS 认证失败（HTTP 401），请检查域账号（如 DOMAIN\\user 或完整邮箱）、密码及认证方式（NTLM / Basic）")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Exchange EWS 返回 HTTP %d", resp.StatusCode)
+		fault := parseEWSSOAPFault(data)
+		return nil, &ewsRequestError{
+			Operation:     op,
+			HTTPStatus:    resp.StatusCode,
+			SOAPFaultCode: fault.FaultCode,
+			ResponseCode:  fault.ResponseCode,
+			Reason:        fault.FaultString,
+			// HTTP 5xx 属于服务端错误，只读操作可安全回退 EAS；4xx 认证/参数错误保持原样报错
+			retryable: resp.StatusCode >= 500,
+		}
+	}
+	if fault := parseEWSSOAPFault(data); fault.Found {
+		return nil, &ewsRequestError{
+			Operation:     op,
+			SOAPFaultCode: fault.FaultCode,
+			ResponseCode:  fault.ResponseCode,
+			Reason:        fault.FaultString,
+			retryable:     !isEWSClientSideSOAPFault(fault),
+		}
 	}
 	return data, nil
 }
@@ -192,6 +415,7 @@ func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string,
 					Messages struct {
 						Item struct {
 							ResponseClass string `xml:"ResponseClass,attr"`
+							ResponseCode  string `xml:"ResponseCode"`
 							MessageText   string `xml:"MessageText"`
 							RootFolder    struct {
 								IncludesLastItemInRange bool `xml:"IncludesLastItemInRange,attr"`
@@ -222,7 +446,7 @@ func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string,
 		}
 		msg := parsed.Body.Response.Messages.Item
 		if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
-			return nil, fmt.Errorf("EWS 拉取文件夹失败：%s", msg.MessageText)
+			return nil, newEWSResponseError("FindFolder", "拉取文件夹", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 		}
 
 		batch := msg.RootFolder.Folders.Folder
@@ -450,6 +674,7 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 				Messages struct {
 					Item struct {
 						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
 						MessageText   string `xml:"MessageText"`
 						Items         struct {
 							Message             []ewsBodyItem `xml:"Message"`
@@ -467,7 +692,7 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 	}
 	msg := parsed.Body.Response.Messages.Item
 	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
-		return RemoteBodyResult{}, fmt.Errorf("EWS 拉取正文失败：%s", msg.MessageText)
+		return RemoteBodyResult{}, newEWSResponseError("GetItem", "拉取正文", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 	}
 	var m ewsBodyItem
 	switch {
@@ -560,6 +785,7 @@ func (c *EWSClient) DownloadAttachment(ctx context.Context, endpoint string, aut
 				Messages struct {
 					Item struct {
 						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
 						MessageText   string `xml:"MessageText"`
 						Attachments   struct {
 							FileAttachment []struct {
@@ -576,7 +802,7 @@ func (c *EWSClient) DownloadAttachment(ctx context.Context, endpoint string, aut
 	}
 	msg := parsed.Body.Response.Messages.Item
 	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
-		return nil, fmt.Errorf("EWS 下载附件失败：%s", msg.MessageText)
+		return nil, newEWSResponseError("GetAttachment", "下载附件", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 	}
 	if len(msg.Attachments.FileAttachment) == 0 || msg.Attachments.FileAttachment[0].Content == "" {
 		return nil, errors.New("未返回附件文件内容")
@@ -689,6 +915,7 @@ func parseEWSFindItemResponse(data []byte, accountID, folderID string, currentOf
 				Messages struct {
 					Item struct {
 						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
 						MessageText   string `xml:"MessageText"`
 						RootFolder    struct {
 							IncludesLastItemInRange bool `xml:"IncludesLastItemInRange,attr"`
@@ -710,7 +937,7 @@ func parseEWSFindItemResponse(data []byte, accountID, folderID string, currentOf
 	}
 	msg := parsed.Body.Response.Messages.Item
 	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
-		return RemoteMessagePage{}, fmt.Errorf("EWS 拉取邮件列表失败：%s", msg.MessageText)
+		return RemoteMessagePage{}, newEWSResponseError("FindItem", "拉取邮件列表", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 	}
 
 	type taggedItem struct {
@@ -1592,6 +1819,7 @@ func (c *EWSClient) ResolveNames(ctx context.Context, endpoint string, authType 
 					Item struct {
 						ResponseClass string `xml:"ResponseClass,attr"`
 						ResponseCode  string `xml:"ResponseCode"`
+						MessageText   string `xml:"MessageText"`
 						ResolutionSet struct {
 							Resolution []struct {
 								Mailbox struct {
@@ -1611,7 +1839,7 @@ func (c *EWSClient) ResolveNames(ctx context.Context, endpoint string, authType 
 	msg := parsed.Body.Response.Messages.Item
 	// 注意：EWS ResolveNames 命中多条候选时会返回 Warning + ErrorNameResolutionMultipleResults，属于正常候选集
 	if msg.ResponseClass == "Error" && msg.ResponseCode != "ErrorNameResolutionNoResults" {
-		return nil, fmt.Errorf("EWS 通讯录检索失败：%s", msg.ResponseCode)
+		return nil, newEWSResponseError("ResolveNames", "通讯录检索", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 	}
 	res := make([]ContactSuggestion, 0, len(msg.ResolutionSet.Resolution))
 	for _, r := range msg.ResolutionSet.Resolution {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -62,6 +64,10 @@ func (s *MailService) clearTransportState(accountID string) {
 // isNetworkUnreachableError 判断错误是否属于内网不可达 / DNS 失败 / 连接超时，严格排除 401/403 鉴权与协议业务错误。
 func isNetworkUnreachableError(err error) bool {
 	if err == nil {
+		return false
+	}
+	// 已收到 EWS HTTP/SOAP 明确响应，不属于网络不可达（由服务端错误回退逻辑单独处理）
+	if asEWSRequestError(err) != nil {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -400,6 +406,10 @@ func isDefiniteNetUnreachableError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// 已收到 EWS HTTP/SOAP 明确响应，写操作直接报错，绝不重试另一通道
+	if asEWSRequestError(err) != nil {
+		return false
+	}
 	// 超时属于结果未知，绝不视为可安全重试
 	if errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -427,7 +437,60 @@ func isDefiniteNetUnreachableError(err error) bool {
 	return false
 }
 
-// runEWSDual 为双通道 EWS 账号执行「内网优先 EWS -> 不可达快速熔断切 EAS」调度。
+// dualReadFallbackError 保留原始 EWS 错误（含 HTTP 状态码/SOAP Fault/ResponseCode）并附加 EAS 备用通道失败原因，
+// 两者均可通过 errors.Is/As 追溯，便于排查同时不记录任何邮件正文或敏感数据。
+type dualReadFallbackError struct {
+	ewsErr error
+	easErr error
+}
+
+func (e *dualReadFallbackError) Error() string {
+	return fmt.Sprintf("%s；回退 EAS 备用通道也失败：%s", e.ewsErr.Error(), e.easErr.Error())
+}
+
+func (e *dualReadFallbackError) Unwrap() []error {
+	return []error{e.ewsErr, e.easErr}
+}
+
+func newDualReadFallbackError(ewsErr, easErr error) error {
+	if ewsErr == nil {
+		return easErr
+	}
+	if easErr == nil {
+		return ewsErr
+	}
+	return &dualReadFallbackError{ewsErr: ewsErr, easErr: easErr}
+}
+
+// writeEWSReadFallbackDiagLog 记录双通道读操作 EWS 服务端错误回退 EAS 的安全诊断信息。
+// 仅写入操作名、HTTP/SOAP/Exchange 状态码与清洗截断后的简短原因，绝不写入正文、附件或凭据。
+func writeEWSReadFallbackDiagLog(accountID string, ewsErr error, easOK bool) {
+	info := asEWSRequestError(ewsErr)
+	if info == nil {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	logPath := filepath.Join(home, "Library", "Application Support", "Aura Mail", "ews_diag.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	outcome := "eas_ok"
+	if !easOK {
+		outcome = "eas_failed"
+	}
+	_, _ = fmt.Fprintf(f, "[%s] kind=ews_read_fallback account=%s op=%s action=%s http=%d soap_fault=%q response_code=%q reason=%q outcome=%s\n",
+		time.Now().Format(time.RFC3339), accountID, info.Operation, info.Action, info.HTTPStatus,
+		info.SOAPFaultCode, info.ResponseCode, cleanEWSErrorReason(info.Reason), outcome)
+}
+
+// runEWSDual 为双通道 EWS 账号执行「内网优先 EWS -> 不可达快速熔断切 EAS / 服务端错误只读回退 EAS」调度。
+// 读操作天然幂等：EWS 返回 HTTP 5xx / SOAP Fault 等可回退服务端错误时仅对本次操作尝试一次 EAS，
+// 不改写网络熔断窗口（避免单封异常邮件把所有内网同步流量切到 EAS）；网络不可达时仍按原逻辑熔断切换。
 // 返回 viaEAS 表示最终实际完成本次操作的通道。
 func (s *MailService) runEWSDual(
 	ctx context.Context,
@@ -471,6 +534,15 @@ func (s *MailService) runEWSDual(
 		s.markTransportActive(acc.ID, "ews", 0)
 		return false, nil
 	}
+	if ewsInfo := asEWSRequestError(ewsErr); ewsInfo != nil && ewsInfo.canFallbackToEAS() {
+		// EWS 可达但该读请求返回服务端错误（如单封异常邮件 GetItem 500）：只读操作回退 EAS 一次
+		easErr := easFn(ctx)
+		writeEWSReadFallbackDiagLog(acc.ID, ewsErr, easErr == nil)
+		if easErr != nil {
+			return true, newDualReadFallbackError(ewsErr, easErr)
+		}
+		return true, nil
+	}
 	if !isNetworkUnreachableError(ewsErr) {
 		return false, ewsErr
 	}
@@ -478,7 +550,7 @@ func (s *MailService) runEWSDual(
 	// 命中内网不可达：立即熔断并透明切换至免 VPN EAS 备用通道
 	s.markTransportActive(acc.ID, "eas", easFallbackTTL)
 	if easErr := easFn(ctx); easErr != nil {
-		return true, easErr
+		return true, newDualReadFallbackError(ewsErr, easErr)
 	}
 	return true, nil
 }
