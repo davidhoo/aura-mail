@@ -881,7 +881,7 @@ func (s *MailStore) ListUnarchivedSystemTodos(accountID string, limit int) ([]Me
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id
@@ -2166,6 +2166,101 @@ func (s *MailStore) ClearMessageEASRemoteID(messageID, expectedEASID string) err
 	return err
 }
 
+// BindMessageEASRemoteID 为本地原本没有 EAS 身份的行补写重定位后的 ServerId；
+// 只在该行尚未绑定映射时写入，绝不覆盖其他流程刚确认的更权威映射。
+func (s *MailStore) BindMessageEASRemoteID(messageID, newEASID string) error {
+	messageID = strings.TrimSpace(messageID)
+	newEASID = strings.TrimSpace(newEASID)
+	if messageID == "" || newEASID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE messages SET eas_remote_id = ? WHERE id = ? AND eas_remote_id = ''`, newEASID, messageID)
+	return err
+}
+
+// FolderHasPureEWSMessages 判断目录下是否已有「非 eas: 指纹」的内网 EWS 行（由它承载 EWS 身份与缓存归属）。
+func (s *MailStore) FolderHasPureEWSMessages(accountID, folderID string) bool {
+	accountID = strings.TrimSpace(accountID)
+	folderID = strings.TrimSpace(folderID)
+	if accountID == "" || folderID == "" {
+		return false
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id = ? AND folder_id = ? AND remote_id NOT LIKE 'eas:%'`,
+		accountID, folderID).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+// FolderHasFingerprintMessages 判断目录下是否仍有 remote_id 为 eas: 指纹的纯 EAS 邮件。
+func (s *MailStore) FolderHasFingerprintMessages(accountID, folderID string) bool {
+	accountID = strings.TrimSpace(accountID)
+	folderID = strings.TrimSpace(folderID)
+	if accountID == "" || folderID == "" {
+		return false
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%'`,
+		accountID, folderID).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+// BindPureEASRemoteID 把目录重同步后的 ServerId 重新绑定回该内容对应的纯 EAS 行（remote_id 为 eas: 指纹）。
+// 目录重同步会按指纹把纯 EAS 邮件并入同目录的 EWS 行；只要指纹行仍存在，就以它的身份补写映射，
+// 保证后续已读/星标/分类回写继续走 EAS，而不是因为该行缺少 EAS 身份而误走内网 EWS。
+func (s *MailStore) BindPureEASRemoteID(accountID, folderID string, cand MessageSummary, newEASID string) error {
+	accountID = strings.TrimSpace(accountID)
+	folderID = strings.TrimSpace(folderID)
+	newEASID = strings.TrimSpace(newEASID)
+	if accountID == "" || folderID == "" || newEASID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var targetID string
+	if mid := normalizeMessageID(cand.InternetMessageID); mid != "" {
+		_ = s.db.QueryRow(`
+SELECT id FROM messages
+WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%'
+	AND internet_message_id != '' AND trim(internet_message_id, ' <>') = ?
+LIMIT 1`, accountID, folderID, mid).Scan(&targetID)
+	}
+	if targetID == "" {
+		rows, err := s.db.Query(`
+SELECT id, conversation_guid, received_at, sender_email, subject FROM messages
+WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%'`, accountID, folderID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, rowGUID, rowSender, rowSubject string
+			var rowReceived int64
+			if err := rows.Scan(&id, &rowGUID, &rowReceived, &rowSender, &rowSubject); err != nil {
+				continue
+			}
+			candRow := MessageSummary{FolderID: folderID, ConversationGUID: rowGUID, ReceivedAt: rowReceived, SenderEmail: rowSender, Subject: rowSubject}
+			if easSummaryMatchesFingerprint(cand, candRow) {
+				targetID = id
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if targetID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE messages SET eas_remote_id = ? WHERE id = ? AND remote_id LIKE 'eas:%'`, newEASID, targetID)
+	return err
+}
+
 func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	if len(messages) == 0 {
 		return nil
@@ -2655,7 +2750,7 @@ func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id
@@ -2733,7 +2828,7 @@ func (s *MailStore) GetMessageSummary(messageID string) (MessageSummary, error) 
 SELECT id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
 	subject, sender_name, sender_email, to_json, cc_json, received_at,
 	body_preview, is_read, has_attachments, local_starred, flag_status, importance, last_verb, categories_json, meeting_json, local_archived,
-	local_snoozed_until, body_cached
+	local_snoozed_until, body_cached, (eas_remote_id != '') AS has_eas_identity
 FROM messages WHERE id = ?`, messageID)
 	m, err := scanMessageSummary(row)
 	if err != nil {
@@ -3309,7 +3404,7 @@ func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSu
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
 FROM messages m`
 	if accountID != "" && accountID != "all" {
 		args := make([]any, 0, 2+len(matchArgs))
@@ -3540,11 +3635,11 @@ func scanAccount(r rowScanner) (Account, error) {
 func scanMessageSummary(r rowScanner) (MessageSummary, error) {
 	var m MessageSummary
 	var toJSON, ccJSON, catsJSON, meetingJSON string
-	var isRead, hasAtt, starred, archived, bodyCached int
+	var isRead, hasAtt, starred, archived, bodyCached, hasEASIdentity int
 	if err := r.Scan(
 		&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
 		&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
-		&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached,
+		&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &hasEASIdentity,
 	); err != nil {
 		return MessageSummary{}, err
 	}
@@ -3563,6 +3658,7 @@ func scanMessageSummary(r rowScanner) (MessageSummary, error) {
 	m.LocalStarred = starred != 0
 	m.LocalArchived = archived != 0
 	m.BodyCached = bodyCached != 0
+	m.HasEASIdentity = hasEASIdentity != 0
 	return m, nil
 }
 

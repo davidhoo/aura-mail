@@ -302,6 +302,15 @@ func absInt64(v int64) int64 {
 	return v
 }
 
+// withEASWriteHint 在 EAS 写回失败错误上附加「本地状态已更新、服务器未同步」的提示，
+// 让用户明确知道本次操作在本地生效、只是服务器暂时没接受，而不是以为已经同步成功。
+func withEASWriteHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w（本地已更新，暂未同步到服务器）", err)
+}
+
 // probeEWSReachable 通过轻量 TCP 拨号（不发认证、不走系统代理）快速检测内网 EWS 端口是否已恢复可达（例如刚连上公司 VPN）。
 func probeEWSReachable(rawEndpoint string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawEndpoint))

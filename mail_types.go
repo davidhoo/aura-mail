@@ -98,6 +98,8 @@ type MessageSummary struct {
 	LocalSnoozedUntil string         `json:"localSnoozedUntil,omitempty"`
 	BodyCached        bool           `json:"bodyCached"`
 	Source            string         `json:"source,omitempty"` // local | remote-search
+	// HasEASIdentity 表示该本地行当前带有外网 EAS 身份（eas_remote_id 非空），仅内部同步逻辑使用，不暴露给前端。
+	HasEASIdentity bool `json:"-"`
 	// searchDistinguishedFolder 只在服务端标记 EWS 检索命中来自哪个 DistinguishedFolderId。
 	// 不序列化，也不占用 FolderID；FolderID 为空仍表示没有可借用的本地文件夹。
 	searchDistinguishedFolder string

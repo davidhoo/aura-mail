@@ -19,6 +19,7 @@ type easReadTestRecord struct {
 	categories   []string
 	replySource  string
 	syncCalls    int
+	serverIDs    []string // 每次 Change 使用的 ServerId，便于校验自愈后是否换用新 ID
 }
 
 // easRefreshAdd 描述目录刷新（ServerId 过期自愈）时返回的服务器邮件快照。
@@ -78,6 +79,7 @@ func newEASReadTestServer(t *testing.T, onChange func(rec easReadTestRecord) str
 				if ch := cmds.child("Change"); ch != nil {
 					rec.collectionID = colID
 					rec.serverID = ch.childText("ServerId")
+					rec.serverIDs = append(rec.serverIDs, rec.serverID)
 					if ad := ch.child("ApplicationData"); ad != nil {
 						if v := ad.childText("Read"); v != "" {
 							rec.read = v
@@ -166,6 +168,7 @@ type dualReadFixture struct {
 	svc      *MailService
 	store    *MailStore
 	acc      Account
+	inboxID  string
 	folder   Folder
 	msg      MessageSummary
 	received time.Time
@@ -237,7 +240,7 @@ func newDualReadFixture(t *testing.T, easURL string) dualReadFixture {
 		creds:     creds,
 		ewsClient: newEWSClient(httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).Client().Transport),
 	}
-	return dualReadFixture{svc: svc, store: store, acc: acc, folder: inbox, msg: msg, received: received}
+	return dualReadFixture{svc: svc, store: store, acc: acc, inboxID: inbox.ID, folder: inbox, msg: msg, received: received}
 }
 
 // TestSetMessageReadOnEASFetchedMessageOutsideEASWindow 回归：外网（EAS 熔断窗口已过期）预览 EAS 收取的邮件，
