@@ -603,7 +603,8 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 			`<t:FieldURI FieldURI="item:DateTimeReceived"/>`+
 			`<t:FieldURI FieldURI="message:InternetMessageId"/>`+
 			`<t:FieldURI FieldURI="message:From"/>`+
-			`<t:FieldURI FieldURI="message:ConversationId"/>`+
+			// ConversationId 是 Item 字段。写成 message:ConversationId 时，这台 Exchange 会让整次 GetItem 返回 ErrorInvalidRequest，已缓存正文的邮件就补不回收件人邮箱。
+			`<t:FieldURI FieldURI="item:ConversationId"/>`+
 			`<t:FieldURI FieldURI="message:ToRecipients"/>`+
 			`<t:FieldURI FieldURI="message:CcRecipients"/>`+
 			`<t:FieldURI FieldURI="message:BccRecipients"/>`+
@@ -767,6 +768,78 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 		})
 	}
 	return res, nil
+}
+
+// FetchMessageRecipients 只读取收件人和抄送。已缓存正文的邮件用它补邮箱，避免为了地址重下整封正文。
+func (c *EWSClient) FetchMessageRecipients(ctx context.Context, endpoint string, authType EWSAuthType, username, password, remoteID string) (to []EmailAddress, cc []EmailAddress, err error) {
+	body := fmt.Sprintf(
+		`<m:GetItem>`+
+			`<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>`+
+			`<t:FieldURI FieldURI="message:ToRecipients"/>`+
+			`<t:FieldURI FieldURI="message:CcRecipients"/>`+
+			`</t:AdditionalProperties></m:ItemShape>`+
+			`<m:ItemIds><t:ItemId Id="%s"/></m:ItemIds>`+
+			`</m:GetItem>`,
+		xmlEscape(remoteID),
+	)
+	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	type ewsMailboxXML struct {
+		Name         string `xml:"Name"`
+		EmailAddress string `xml:"EmailAddress"`
+	}
+	var parsed struct {
+		Body struct {
+			Response struct {
+				Messages struct {
+					Item struct {
+						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
+						MessageText   string `xml:"MessageText"`
+						Items         struct {
+							Message []struct {
+								ToRecipients struct {
+									Mailbox []ewsMailboxXML `xml:"Mailbox"`
+								} `xml:"ToRecipients"`
+								CcRecipients struct {
+									Mailbox []ewsMailboxXML `xml:"Mailbox"`
+								} `xml:"CcRecipients"`
+							} `xml:"Message"`
+						} `xml:"Items"`
+					} `xml:"GetItemResponseMessage"`
+				} `xml:"ResponseMessages"`
+			} `xml:"GetItemResponse"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return nil, nil, fmt.Errorf("解析 EWS 收件人响应失败：%w", err)
+	}
+	msg := parsed.Body.Response.Messages.Item
+	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
+		return nil, nil, newEWSResponseError("GetItem", "读取收件人", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
+	}
+	if len(msg.Items.Message) == 0 {
+		return nil, nil, errors.New("未在 Exchange 服务器找到该邮件")
+	}
+	convert := func(list []ewsMailboxXML) []EmailAddress {
+		out := make([]EmailAddress, 0, len(list))
+		for _, mb := range list {
+			email := strings.TrimSpace(mb.EmailAddress)
+			name := strings.TrimSpace(mb.Name)
+			if name == "" && email == "" {
+				continue
+			}
+			if name == "" {
+				name = email
+			}
+			out = append(out, EmailAddress{Name: name, Email: email})
+		}
+		return out
+	}
+	item := msg.Items.Message[0]
+	return convert(item.ToRecipients.Mailbox), convert(item.CcRecipients.Mailbox), nil
 }
 
 // DownloadAttachment L3：按需调用 EWS GetAttachment 下载单个文件附件。

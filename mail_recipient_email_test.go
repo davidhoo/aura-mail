@@ -200,6 +200,99 @@ func TestGetMessageDetailMergesPartialRecipientEmails(t *testing.T) {
 	}
 }
 
+func TestCachedBodyHealStillReadsRecipientsWhenConversationFieldIsValid(t *testing.T) {
+	ewsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyStr := string(body)
+		if strings.Contains(bodyStr, "message:ConversationId") {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>a:ErrorInvalidRequest</faultcode><faultstring>请求无效。</faultstring></s:Fault></s:Body></s:Envelope>`))
+			return
+		}
+		if strings.Contains(bodyStr, "item:Body") {
+			t.Errorf("已缓存正文时不应为了补邮箱重下正文")
+		}
+		_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><GetItemResponse><ResponseMessages><GetItemResponseMessage ResponseClass="Success"><Items><Message><ToRecipients><Mailbox><Name>赵强</Name><EmailAddress>zhaoqiang@example.com</EmailAddress></Mailbox></ToRecipients></Message></Items></GetItemResponseMessage></ResponseMessages></GetItemResponse></s:Body></s:Envelope>`))
+	}))
+	defer ewsServer.Close()
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败：%v", err)
+	}
+	defer store.Close()
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	acc := Account{
+		ID:       "acc-ews-cached",
+		Label:    "公司 EWS",
+		Email:    "me@example.com",
+		Provider: ProviderExchangeEWS,
+		Endpoint: ewsServer.URL + "/EWS/Exchange.asmx",
+		AuthMode: string(EWSAuthBasic),
+		Username: "me@example.com",
+	}
+	if err := store.UpsertAccount(acc); err != nil {
+		t.Fatalf("写入账号失败：%v", err)
+	}
+	if err := creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "basic", Username: "me@example.com", Password: "p"}); err != nil {
+		t.Fatalf("写入凭据失败：%v", err)
+	}
+	inbox := Folder{ID: folderLocalID(acc.ID, "inbox"), AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	if err := store.UpsertFolders([]Folder{inbox}); err != nil {
+		t.Fatalf("写入文件夹失败：%v", err)
+	}
+	msg := MessageSummary{
+		ID:          messageLocalID(acc.ID, "ews-cached-1"),
+		AccountID:   acc.ID,
+		FolderID:    inbox.ID,
+		RemoteID:    "ews-cached-1",
+		Subject:     "测试反馈",
+		SenderName:  "天河系统",
+		SenderEmail: "qa_testcenter@corp.example.com",
+		To:          []EmailAddress{{Name: "赵强", Email: ""}},
+		ReceivedAt:  time.Now().UnixMilli(),
+	}
+	if err := store.UpsertMessageSummaries([]MessageSummary{msg}); err != nil {
+		t.Fatalf("写入摘要失败：%v", err)
+	}
+	if err := store.SaveCachedBody(msg.ID, "text", "", "缓存正文", 200); err != nil {
+		t.Fatalf("写入缓存正文失败：%v", err)
+	}
+	svc := &MailService{
+		store:     store,
+		creds:     creds,
+		ewsClient: newEWSClient(ewsServer.Client().Transport),
+		easClient: newEASClient(ewsServer.Client()),
+	}
+	detail, err := svc.GetMessageDetail(context.Background(), msg.ID)
+	if err != nil {
+		t.Fatalf("打开已缓存邮件失败：%v", err)
+	}
+	if len(detail.To) != 1 || detail.To[0].Email != "zhaoqiang@example.com" || detail.To[0].Name != "赵强" {
+		t.Fatalf("已缓存正文的邮件应补回收件人邮箱，实际 %+v", detail.To)
+	}
+}
+
+func TestFetchMessageBodyRequestsItemConversationId(t *testing.T) {
+	var request string
+	ewsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		request = string(body)
+		_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><GetItemResponse><ResponseMessages><GetItemResponseMessage ResponseClass="Success"><Items><Message><Body BodyType="Text">hi</Body></Message></Items></GetItemResponseMessage></ResponseMessages></GetItemResponse></s:Body></s:Envelope>`))
+	}))
+	defer ewsServer.Close()
+	_, err := newEWSClient(ewsServer.Client().Transport).FetchMessageBody(context.Background(), ewsServer.URL+"/EWS/Exchange.asmx", EWSAuthBasic, "me@example.com", "p", "m1", "ews-1")
+	if err != nil {
+		t.Fatalf("拉取正文失败：%v", err)
+	}
+	if strings.Contains(request, "message:ConversationId") {
+		t.Fatal("message:ConversationId 会让 Exchange GetItem 返回 ErrorInvalidRequest")
+	}
+	if !strings.Contains(request, "item:ConversationId") {
+		t.Fatal("正文 GetItem 应请求 item:ConversationId")
+	}
+}
+
 func TestParseEASAddressListKeepsCommaInsideQuotedName(t *testing.T) {
 	raw := `"Doe, Jane" <jane@example.com>; "Roe, Richard" <richard@example.com>`
 	got := parseEASAddressList(raw)

@@ -2817,7 +2817,13 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 			if acc, aErr := store.GetAccount(summary.AccountID); aErr == nil && !acc.Paused {
 				if secret, sErr := s.resolveValidSecret(ctx, acc); sErr == nil {
 					healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-					if healed, hErr := s.fetchRemoteMessageBody(healCtx, store, acc, secret, summary); hErr == nil {
+					if acc.Provider == ProviderExchangeEWS && !strings.HasPrefix(summary.RemoteID, "eas:") {
+						if to, cc, hErr := s.ewsClient.FetchMessageRecipients(healCtx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID); hErr == nil {
+							summary.To = adoptRemoteRecipientList(summary.To, to)
+							summary.Cc = adoptRemoteRecipientList(summary.Cc, cc)
+							_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
+						}
+					} else if healed, hErr := s.fetchRemoteMessageBody(healCtx, store, acc, secret, summary); hErr == nil {
 						summary.To = adoptRemoteRecipientList(summary.To, healed.To)
 						summary.Cc = adoptRemoteRecipientList(summary.Cc, healed.Cc)
 						_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
