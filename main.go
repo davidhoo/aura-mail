@@ -25,6 +25,13 @@ func buildAppMenu() *mygo.Menu {
 			Label: "Aura Mail",
 			Submenu: []*mygo.MenuItem{
 				{Role: mygo.RoleAbout},
+				{
+					ID:    "app-check-updates",
+					Label: "检查更新…",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						emitMenuAction(win, "check-updates")
+					},
+				},
 				mygo.Separator(),
 				{
 					ID:          "app-settings",
@@ -124,6 +131,7 @@ func main() {
 	mygo.Bind(&WorkspaceStore{})
 	mygo.Bind(&ExchangeService{client: defaultExchangeHTTPClient()})
 	mygo.Bind(mailService)
+	mygo.Bind(newUpdaterService())
 
 	var mainWin *mygo.Window
 	mygo.App.OnNotificationClick(func(_ string) {
