@@ -380,6 +380,69 @@ func (c *EWSClient) VerifyConnection(ctx context.Context, endpoint string, authT
 	return "Inbox", nil
 }
 
+// GetDistinguishedFolder 通过 GetFolder DistinguishedFolderId 读取真实 FolderId。
+// 调用方只把返回的 FolderId 写入本地目录，不能把 distinguished 名称当成 FolderId。
+func (c *EWSClient) GetDistinguishedFolder(ctx context.Context, endpoint string, authType EWSAuthType, username, password, distinguishedID string) (Folder, error) {
+	distinguishedID = strings.ToLower(strings.TrimSpace(distinguishedID))
+	if distinguishedID == "" {
+		return Folder{}, errors.New("缺少 DistinguishedFolderId")
+	}
+	body := fmt.Sprintf(
+		`<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="%s"/></m:FolderIds></m:GetFolder>`,
+		xmlEscape(distinguishedID),
+	)
+	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
+	if err != nil {
+		return Folder{}, err
+	}
+	var parsed struct {
+		Body struct {
+			Response struct {
+				Messages struct {
+					Item struct {
+						ResponseClass string `xml:"ResponseClass,attr"`
+						ResponseCode  string `xml:"ResponseCode"`
+						MessageText   string `xml:"MessageText"`
+						Folders       struct {
+							Folder []struct {
+								FolderID struct {
+									ID string `xml:"Id,attr"`
+								} `xml:"FolderId"`
+								DisplayName string `xml:"DisplayName"`
+							} `xml:"Folder"`
+						} `xml:"Folders"`
+					} `xml:"GetFolderResponseMessage"`
+				} `xml:"ResponseMessages"`
+			} `xml:"GetFolderResponse"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return Folder{}, fmt.Errorf("解析 EWS GetFolder 响应失败：%w", err)
+	}
+	msg := parsed.Body.Response.Messages.Item
+	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
+		text := strings.TrimSpace(msg.MessageText)
+		if text == "" {
+			text = strings.TrimSpace(msg.ResponseCode)
+		}
+		if text == "" {
+			text = "未返回文件夹"
+		}
+		return Folder{}, fmt.Errorf("EWS GetFolder 失败：%s", text)
+	}
+	if len(msg.Folders.Folder) == 0 {
+		return Folder{}, errors.New("EWS GetFolder 未返回 FolderId")
+	}
+	remoteID := strings.TrimSpace(msg.Folders.Folder[0].FolderID.ID)
+	if remoteID == "" || syntheticEWSFolderRemoteID(remoteID) {
+		return Folder{}, errors.New("EWS GetFolder 未返回可发送的 FolderId")
+	}
+	return Folder{
+		RemoteID:    remoteID,
+		DisplayName: strings.TrimSpace(msg.Folders.Folder[0].DisplayName),
+	}, nil
+}
+
 // ListFolders L0：深度只读拉取 Exchange 邮件文件夹及其全部子文件夹（如收件箱下的子收件箱），并过滤非邮件系统目录。
 func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string, authType EWSAuthType, username, password string) ([]Folder, error) {
 	const (
@@ -533,6 +596,9 @@ func (c *EWSClient) FetchFolderMessages(
 ) (RemoteMessagePage, error) {
 	if pageSize <= 0 || pageSize > 100 {
 		pageSize = 50
+	}
+	if syntheticEWSFolderRemoteID(folderRemoteID) {
+		return RemoteMessagePage{}, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
 	}
 	offset := 0
 	if strings.TrimSpace(cursor) != "" {
@@ -2319,6 +2385,9 @@ func (c *EWSClient) DeleteFolder(ctx context.Context, endpoint string, authType 
 func (c *EWSClient) MoveMessages(ctx context.Context, endpoint string, authType EWSAuthType, username, password string, remoteIDs []string, targetFolderRemoteID string) (map[string]string, error) {
 	if len(remoteIDs) == 0 {
 		return map[string]string{}, nil
+	}
+	if syntheticEWSFolderRemoteID(targetFolderRemoteID) {
+		return nil, errors.New("拒绝把占位文件夹当作 EWS FolderId 发送")
 	}
 	var idsXML strings.Builder
 	for _, rid := range remoteIDs {

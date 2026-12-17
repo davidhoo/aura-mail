@@ -1347,7 +1347,73 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 			return err
 		}
 	}
+	if err := absorbSearchPlaceholderFolders(tx, folders); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// absorbSearchPlaceholderFolders 在真实已发送或归档夹入库后，把检索占位夹里的邮件并入该夹并删除占位夹。
+// 只处理 local-search: 与 distinguished: 前缀，避免和 EAS 目录或真实 FolderId 并列保留两份。
+func absorbSearchPlaceholderFolders(tx *sql.Tx, incoming []Folder) error {
+	type pair struct {
+		accountID  string
+		folderType string
+	}
+	done := make(map[pair]struct{}, len(incoming))
+	for _, folder := range incoming {
+		if folder.FolderType != "sent" && folder.FolderType != "archive" {
+			continue
+		}
+		if !ewsRemoteFolderIDSendable(folder.RemoteID) {
+			continue
+		}
+		key := pair{accountID: folder.AccountID, folderType: folder.FolderType}
+		if _, ok := done[key]; ok {
+			continue
+		}
+		done[key] = struct{}{}
+		var keepID string
+		if err := tx.QueryRow(
+			`SELECT id FROM folders WHERE account_id = ? AND remote_id = ?`,
+			folder.AccountID, folder.RemoteID,
+		).Scan(&keepID); err != nil || strings.TrimSpace(keepID) == "" {
+			continue
+		}
+		rows, err := tx.Query(`
+SELECT id FROM folders
+WHERE account_id = ? AND folder_type = ? AND id != ?
+  AND (remote_id LIKE 'local-search:%' OR remote_id LIKE 'distinguished:%')`,
+			folder.AccountID, folder.FolderType, keepID)
+		if err != nil {
+			return err
+		}
+		var placeholderIDs []string
+		for rows.Next() {
+			var id string
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			if id != "" && id != keepID {
+				placeholderIDs = append(placeholderIDs, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, placeholderID := range placeholderIDs {
+			if _, err := tx.Exec(`UPDATE messages SET folder_id = ? WHERE folder_id = ?`, keepID, placeholderID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM folders WHERE id = ?`, placeholderID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // PruneStaleEmptyFolders 清理本次同步已过滤掉且本地无任何缓存邮件的旧杂项目录（例如 EWS 非邮件系统文件夹）。
@@ -1685,6 +1751,11 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				return nil, err
 			}
 			merged = append(merged, inc)
+		}
+	}
+	if !viaEAS {
+		if err := absorbSearchPlaceholderFolders(tx, incoming); err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -2543,6 +2614,26 @@ LIMIT ? OFFSET ?`, whereClause)
 		result = append(result, m)
 	}
 	return result, rows.Err()
+}
+
+// messageIdentityByRemote 返回同账号同 remote id 已落库的本地 id 与文件夹。
+// ON CONFLICT(account_id, remote_id) 会保留旧 id，搜索结果必须用这条实际 id。
+func (s *MailStore) messageIdentityByRemote(accountID, remoteID string) (messageID, folderID string, ok bool) {
+	accountID = strings.TrimSpace(accountID)
+	remoteID = strings.TrimSpace(remoteID)
+	if accountID == "" || remoteID == "" {
+		return "", "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.db.QueryRow(
+		`SELECT id, folder_id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`,
+		accountID, remoteID,
+	).Scan(&messageID, &folderID)
+	if err != nil || strings.TrimSpace(messageID) == "" {
+		return "", "", false
+	}
+	return messageID, folderID, true
 }
 
 // messageFolderID 按远端 id 或本地 id 读取已入库邮件的文件夹。folder_id 为空视为未找到。
