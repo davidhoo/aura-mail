@@ -459,6 +459,7 @@ export interface MessageDetail {
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
+  recipientWarning?: string;
   /** html | text */
   bodyType: string;
   bodyHtml?: string;

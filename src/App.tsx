@@ -2249,7 +2249,12 @@ export function App() {
             disableShortcuts={hasBlockingModal}
             showShortcutHints={showShortcutHints}
             onRetryFetch={() => {
-              if (selectedSummary) void loadMessageDetail(selectedSummary);
+              if (!selectedSummary) return;
+              // 单独重试地址补拉时，保持当前未读标记和列表选择记忆。
+              void loadMessageDetail(
+                selectedSummary,
+                messageDetail?.recipientWarning ? { markRead: false, remember: false } : undefined
+              );
             }}
             onToggleStar={(id) => void handleToggleStar(id)}
             onUpdateCategories={handleUpdateCategories}

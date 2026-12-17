@@ -58,6 +58,8 @@ type RemoteBodyResult struct {
 	Bcc         []EmailAddress
 	Attachments []AttachmentMeta
 	IsAutomated bool
+	// 正文可用，但目录地址解析未完成。
+	RecipientLookupFailed bool
 	// 以下字段仅 EAS ItemOperations 响应携带，用于写缓存前校验正文确实属于本地这封邮件。
 	InternetMessageID string
 	Subject           string

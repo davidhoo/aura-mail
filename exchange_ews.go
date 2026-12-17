@@ -593,26 +593,37 @@ func (c *EWSClient) FetchFolderMessages(
 
 // FetchMessageBody L2：按需拉取单封 EWS 邮件完整正文与附件元信息（不包含附件内容字节）。
 func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authType EWSAuthType, username, password, messageID, remoteID string) (RemoteBodyResult, error) {
-	body := fmt.Sprintf(
-		`<m:GetItem>`+
-			`<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Best</t:BodyType><t:AdditionalProperties>`+
-			`<t:FieldURI FieldURI="item:Body"/>`+
-			`<t:FieldURI FieldURI="item:Attachments"/>`+
-			`<t:FieldURI FieldURI="item:InternetMessageHeaders"/>`+
-			`<t:FieldURI FieldURI="item:Subject"/>`+
-			`<t:FieldURI FieldURI="item:DateTimeReceived"/>`+
-			`<t:FieldURI FieldURI="message:InternetMessageId"/>`+
-			`<t:FieldURI FieldURI="message:From"/>`+
-			// ConversationId 是 Item 字段。写成 message:ConversationId 时，这台 Exchange 会让整次 GetItem 返回 ErrorInvalidRequest，已缓存正文的邮件就补不回收件人邮箱。
-			`<t:FieldURI FieldURI="item:ConversationId"/>`+
-			`<t:FieldURI FieldURI="message:ToRecipients"/>`+
-			`<t:FieldURI FieldURI="message:CcRecipients"/>`+
-			`<t:FieldURI FieldURI="message:BccRecipients"/>`+
-			`</t:AdditionalProperties></m:ItemShape>`+
-			`<m:ItemIds><t:ItemId Id="%s"/></m:ItemIds>`+
-			`</m:GetItem>`,
-		xmlEscape(remoteID),
-	)
+	return c.fetchMessageItem(ctx, endpoint, authType, username, password, messageID, remoteID, false)
+}
+
+func isExchangeDN(email string) bool {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	return strings.HasPrefix(lower, "/o=") || strings.HasPrefix(lower, "ex:")
+}
+
+// FetchMessageRecipients 只请求收件人与抄送，复用正文请求的会议消息和地址解析。
+func (c *EWSClient) FetchMessageRecipients(ctx context.Context, endpoint string, authType EWSAuthType, username, password, remoteID string) (RemoteBodyResult, error) {
+	return c.fetchMessageItem(ctx, endpoint, authType, username, password, "", remoteID, true)
+}
+
+func (c *EWSClient) fetchMessageItem(ctx context.Context, endpoint string, authType EWSAuthType, username, password, messageID, remoteID string, recipientsOnly bool) (RemoteBodyResult, error) {
+	fields := `<t:FieldURI FieldURI="message:ToRecipients"/><t:FieldURI FieldURI="message:CcRecipients"/>`
+	bodyType := ""
+	if !recipientsOnly {
+		bodyType = `<t:BodyType>Best</t:BodyType>`
+		fields += `<t:FieldURI FieldURI="item:Body"/>` +
+			`<t:FieldURI FieldURI="item:Attachments"/>` +
+			`<t:FieldURI FieldURI="item:InternetMessageHeaders"/>` +
+			`<t:FieldURI FieldURI="item:Subject"/>` +
+			`<t:FieldURI FieldURI="item:DateTimeReceived"/>` +
+			`<t:FieldURI FieldURI="message:InternetMessageId"/>` +
+			`<t:FieldURI FieldURI="message:From"/>` +
+			`<t:FieldURI FieldURI="item:ConversationId"/>` +
+			`<t:FieldURI FieldURI="message:BccRecipients"/>`
+	}
+	body := fmt.Sprintf(`<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>%s`+
+		`<t:AdditionalProperties>%s</t:AdditionalProperties></m:ItemShape>`+
+		`<m:ItemIds><t:ItemId Id="%s"/></m:ItemIds></m:GetItem>`, bodyType, fields, xmlEscape(remoteID))
 
 	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
 	if err != nil {
@@ -620,6 +631,7 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 	}
 
 	type ewsMailboxXML struct {
+		RoutingType  string `xml:"RoutingType"`
 		Name         string `xml:"Name"`
 		EmailAddress string `xml:"EmailAddress"`
 	}
@@ -715,11 +727,47 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 			headerMap[k] = h.Value
 		}
 	}
-	convertEWSMailboxes := func(list []ewsMailboxXML) []EmailAddress {
+	// EX 旧式目录地址不能直接用于投递。只按完整地址查询，避免用显示名猜测同名联系人的邮箱。
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resolved := make(map[string]string)
+	lookupFailed := false
+	resolveDN := func(address string) string {
+		dn := address
+		if strings.HasPrefix(strings.ToLower(dn), "ex:") {
+			dn = dn[3:]
+		}
+		key := strings.ToLower(dn)
+		if value, ok := resolved[key]; ok || !strings.HasPrefix(key, "/o=") {
+			return value
+		}
+		if len(resolved) >= 16 || resolveCtx.Err() != nil {
+			lookupFailed = true
+			return ""
+		}
+		matches, err := c.resolveNames(resolveCtx, endpoint, authType, username, password, "EX:"+dn, true)
+		if err != nil {
+			lookupFailed = true
+		}
+		resolved[key] = ""
+		if err == nil && len(matches) == 1 {
+			resolved[key] = matches[0].Email
+		}
+		return resolved[key]
+	}
+	convertEWSMailboxes := func(list []ewsMailboxXML, resolveEX bool) []EmailAddress {
 		out := make([]EmailAddress, 0, len(list))
 		for _, mb := range list {
 			email := strings.TrimSpace(mb.EmailAddress)
 			name := strings.TrimSpace(mb.Name)
+			if resolveEX {
+				if strings.EqualFold(mb.RoutingType, "EX") || isExchangeDN(email) {
+					email = resolveDN(email)
+				}
+				if !isValidSMTPEnvelopeAddress(email) {
+					email = ""
+				}
+			}
 			if name == "" && email == "" {
 				continue
 			}
@@ -730,18 +778,21 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 		}
 		return out
 	}
+	to := convertEWSMailboxes(m.ToRecipients.Mailbox, true)
+	cc := convertEWSMailboxes(m.CcRecipients.Mailbox, true)
 	res := RemoteBodyResult{
-		To:                convertEWSMailboxes(m.ToRecipients.Mailbox),
-		Cc:                convertEWSMailboxes(m.CcRecipients.Mailbox),
-		Bcc:               convertEWSMailboxes(m.BccRecipients.Mailbox),
-		Attachments:       make([]AttachmentMeta, 0, len(m.Attachments.FileAttachment)),
-		IsAutomated:       detectAutomatedByHeaders(headerMap),
-		InternetMessageID: strings.TrimSpace(m.InternetMessageID),
-		Subject:           strings.TrimSpace(m.Subject),
-		SenderName:        strings.TrimSpace(m.From.Mailbox.Name),
-		SenderEmail:       strings.TrimSpace(m.From.Mailbox.EmailAddress),
-		ReceivedAt:        parseRFC3339Millis(m.DateTimeReceived),
-		ConversationID:    strings.TrimSpace(m.ConversationID.ID),
+		To:                    to,
+		Cc:                    cc,
+		Bcc:                   convertEWSMailboxes(m.BccRecipients.Mailbox, false),
+		RecipientLookupFailed: lookupFailed,
+		Attachments:           make([]AttachmentMeta, 0, len(m.Attachments.FileAttachment)),
+		IsAutomated:           detectAutomatedByHeaders(headerMap),
+		InternetMessageID:     strings.TrimSpace(m.InternetMessageID),
+		Subject:               strings.TrimSpace(m.Subject),
+		SenderName:            strings.TrimSpace(m.From.Mailbox.Name),
+		SenderEmail:           strings.TrimSpace(m.From.Mailbox.EmailAddress),
+		ReceivedAt:            parseRFC3339Millis(m.DateTimeReceived),
+		ConversationID:        strings.TrimSpace(m.ConversationID.ID),
 	}
 	if strings.EqualFold(m.Body.BodyType, "HTML") {
 		res.BodyType = "html"
@@ -768,78 +819,6 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 		})
 	}
 	return res, nil
-}
-
-// FetchMessageRecipients 只读取收件人和抄送。已缓存正文的邮件用它补邮箱，避免为了地址重下整封正文。
-func (c *EWSClient) FetchMessageRecipients(ctx context.Context, endpoint string, authType EWSAuthType, username, password, remoteID string) (to []EmailAddress, cc []EmailAddress, err error) {
-	body := fmt.Sprintf(
-		`<m:GetItem>`+
-			`<m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>`+
-			`<t:FieldURI FieldURI="message:ToRecipients"/>`+
-			`<t:FieldURI FieldURI="message:CcRecipients"/>`+
-			`</t:AdditionalProperties></m:ItemShape>`+
-			`<m:ItemIds><t:ItemId Id="%s"/></m:ItemIds>`+
-			`</m:GetItem>`,
-		xmlEscape(remoteID),
-	)
-	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
-	if err != nil {
-		return nil, nil, err
-	}
-	type ewsMailboxXML struct {
-		Name         string `xml:"Name"`
-		EmailAddress string `xml:"EmailAddress"`
-	}
-	var parsed struct {
-		Body struct {
-			Response struct {
-				Messages struct {
-					Item struct {
-						ResponseClass string `xml:"ResponseClass,attr"`
-						ResponseCode  string `xml:"ResponseCode"`
-						MessageText   string `xml:"MessageText"`
-						Items         struct {
-							Message []struct {
-								ToRecipients struct {
-									Mailbox []ewsMailboxXML `xml:"Mailbox"`
-								} `xml:"ToRecipients"`
-								CcRecipients struct {
-									Mailbox []ewsMailboxXML `xml:"Mailbox"`
-								} `xml:"CcRecipients"`
-							} `xml:"Message"`
-						} `xml:"Items"`
-					} `xml:"GetItemResponseMessage"`
-				} `xml:"ResponseMessages"`
-			} `xml:"GetItemResponse"`
-		} `xml:"Body"`
-	}
-	if err := xml.Unmarshal(data, &parsed); err != nil {
-		return nil, nil, fmt.Errorf("解析 EWS 收件人响应失败：%w", err)
-	}
-	msg := parsed.Body.Response.Messages.Item
-	if msg.ResponseClass != "" && msg.ResponseClass != "Success" {
-		return nil, nil, newEWSResponseError("GetItem", "读取收件人", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
-	}
-	if len(msg.Items.Message) == 0 {
-		return nil, nil, errors.New("未在 Exchange 服务器找到该邮件")
-	}
-	convert := func(list []ewsMailboxXML) []EmailAddress {
-		out := make([]EmailAddress, 0, len(list))
-		for _, mb := range list {
-			email := strings.TrimSpace(mb.EmailAddress)
-			name := strings.TrimSpace(mb.Name)
-			if name == "" && email == "" {
-				continue
-			}
-			if name == "" {
-				name = email
-			}
-			out = append(out, EmailAddress{Name: name, Email: email})
-		}
-		return out
-	}
-	item := msg.Items.Message[0]
-	return convert(item.ToRecipients.Mailbox), convert(item.CcRecipients.Mailbox), nil
 }
 
 // DownloadAttachment L3：按需调用 EWS GetAttachment 下载单个文件附件。
@@ -1872,14 +1851,22 @@ func (c *EWSClient) RespondMeeting(ctx context.Context, endpoint string, authTyp
 
 // ResolveNames 调用 EWS ResolveNames 检索公司 Exchange AD 全局通讯录与个人联系人。
 func (c *EWSClient) ResolveNames(ctx context.Context, endpoint string, authType EWSAuthType, username, password, query string) ([]ContactSuggestion, error) {
+	return c.resolveNames(ctx, endpoint, authType, username, password, query, false)
+}
+
+func (c *EWSClient) resolveNames(ctx context.Context, endpoint string, authType EWSAuthType, username, password, query string, uniqueOnly bool) ([]ContactSuggestion, error) {
 	q := strings.TrimSpace(query)
 	if len([]rune(q)) < 2 {
 		return []ContactSuggestion{}, nil
 	}
+	scope := "ActiveDirectoryContacts"
+	if uniqueOnly {
+		scope = "ActiveDirectory"
+	}
 	body := fmt.Sprintf(
-		`<m:ResolveNames ReturnFullContactData="false" SearchScope="ActiveDirectoryContacts">`+
+		`<m:ResolveNames ReturnFullContactData="false" SearchScope="%s">`+
 			`<m:UnresolvedEntry>%s</m:UnresolvedEntry></m:ResolveNames>`,
-		xmlEscape(q),
+		scope, xmlEscape(q),
 	)
 	data, err := c.doSOAP(ctx, endpoint, authType, username, password, body)
 	if err != nil {
@@ -1898,6 +1885,7 @@ func (c *EWSClient) ResolveNames(ctx context.Context, endpoint string, authType 
 								Mailbox struct {
 									Name         string `xml:"Name"`
 									EmailAddress string `xml:"EmailAddress"`
+									RoutingType  string `xml:"RoutingType"`
 								} `xml:"Mailbox"`
 							} `xml:"Resolution"`
 						} `xml:"ResolutionSet"`
@@ -1914,10 +1902,17 @@ func (c *EWSClient) ResolveNames(ctx context.Context, endpoint string, authType 
 	if msg.ResponseClass == "Error" && msg.ResponseCode != "ErrorNameResolutionNoResults" {
 		return nil, newEWSResponseError("ResolveNames", "通讯录检索", msg.ResponseClass, msg.ResponseCode, msg.MessageText)
 	}
+	// 多候选即使过滤后只剩一个 SMTP 地址也不能自动选中。
+	if uniqueOnly && (msg.ResponseClass != "Success" || len(msg.ResolutionSet.Resolution) != 1) {
+		return nil, nil
+	}
 	res := make([]ContactSuggestion, 0, len(msg.ResolutionSet.Resolution))
 	for _, r := range msg.ResolutionSet.Resolution {
 		email := strings.TrimSpace(r.Mailbox.EmailAddress)
-		if email == "" || !strings.Contains(email, "@") {
+		if uniqueOnly && (isExchangeDN(email) || (r.Mailbox.RoutingType != "" && !strings.EqualFold(r.Mailbox.RoutingType, "SMTP"))) {
+			continue
+		}
+		if !isValidSMTPEnvelopeAddress(email) {
 			continue
 		}
 		name := strings.TrimSpace(r.Mailbox.Name)

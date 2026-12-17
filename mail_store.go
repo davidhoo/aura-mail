@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS message_bodies (
 	last_accessed_at INTEGER NOT NULL DEFAULT 0,
 	cache_version INTEGER NOT NULL DEFAULT 0,
 	origin_fingerprint TEXT NOT NULL DEFAULT '',
+	recipients_checked_at INTEGER NOT NULL DEFAULT 0,
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 
@@ -263,6 +264,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE folders ADD COLUMN parent_remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN bcc_addr TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN recipients_checked_at INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN bcc_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN cache_version INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN origin_fingerprint TEXT NOT NULL DEFAULT ''`)
@@ -3415,36 +3417,40 @@ func (s *MailStore) MarkMessageLastVerb(messageID, verb string) error {
 	return err
 }
 
-// UpdateMessageRecipients 在按需拉取完整正文（L2）后，用带真实邮箱地址的收件人/抄送人列表回填覆盖仅有展示名的 L1 摘要。
-func (s *MailStore) UpdateMessageRecipients(messageID string, to, cc []EmailAddress) error {
-	hasAnyEmail := func(list []EmailAddress) bool {
-		for _, item := range list {
-			if strings.Contains(strings.TrimSpace(item.Email), "@") {
-				return true
-			}
-		}
-		return false
-	}
-	updateTo := hasAnyEmail(to)
-	updateCc := hasAnyEmail(cc)
-	if !updateTo && !updateCc {
-		return nil
-	}
+// 只对已成功查询过的缺失地址限频；旧缓存和临时失败下次打开仍可补拉。
+func (s *MailStore) recipientsRecentlyChecked(messageID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if updateTo {
-		rawTo, _ := json.Marshal(nonNilAddresses(to))
-		if _, err := s.db.Exec(`UPDATE messages SET to_json = ? WHERE id = ?`, string(rawTo), messageID); err != nil {
-			return err
-		}
+	var checked int64
+	err := s.db.QueryRow(`SELECT recipients_checked_at FROM message_bodies WHERE message_id = ?`, messageID).Scan(&checked)
+	return err == nil && checked > time.Now().Add(-24*time.Hour).UnixMilli()
+}
+
+// UpdateMessageRecipients 原子写入收件人、抄送和查询时间，写入失败时下次打开仍能重试。
+func (s *MailStore) UpdateMessageRecipients(messageID string, to, cc []EmailAddress, checked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	if updateCc {
-		rawCc, _ := json.Marshal(nonNilAddresses(cc))
-		if _, err := s.db.Exec(`UPDATE messages SET cc_json = ? WHERE id = ?`, string(rawCc), messageID); err != nil {
-			return err
-		}
+	defer tx.Rollback()
+	rawTo, _ := json.Marshal(nonNilAddresses(to))
+	rawCc, _ := json.Marshal(nonNilAddresses(cc))
+	if _, err := tx.Exec(`UPDATE messages SET
+		to_json = CASE WHEN ? OR to_json = '[]' THEN ? ELSE to_json END,
+		cc_json = CASE WHEN ? OR cc_json = '[]' THEN ? ELSE cc_json END WHERE id = ?`,
+		addressListHasEmail(to), string(rawTo), addressListHasEmail(cc), string(rawCc), messageID); err != nil {
+		return err
 	}
-	return nil
+	var checkedAt int64
+	if checked {
+		checkedAt = time.Now().UnixMilli()
+	}
+	if _, err := tx.Exec(`UPDATE message_bodies SET recipients_checked_at = ? WHERE message_id = ?`, checkedAt, messageID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpsertCategoryPresets 保存从 EWS CategoryList 同步的账号级分类颜色调色板。

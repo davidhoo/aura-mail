@@ -73,6 +73,7 @@ import {
   printMailDetail,
   sanitizeMailHtml,
 } from '../utils/mailReaderTools';
+import { recipientAddress, recipientHint } from '../services/recipientAddress';
 import { ShortcutHint } from './ShortcutHint';
 import {
   CLOSE_FLOATING_EVENT,
@@ -135,9 +136,7 @@ const AddressPopoverChip: React.FC<{
   emphasize?: boolean;
   onCopy: (text: string, label: string) => void;
   onComposeTo?: (name: string, email: string) => void;
-  /** 详情还没返回时为 true，避免把加载中或拉取失败显示成服务器确认没有邮箱。 */
-  emailUnresolved?: boolean;
-  unresolvedHint?: string;
+  emptyAddressHint?: string;
 }> = ({
   name,
   email,
@@ -149,8 +148,7 @@ const AddressPopoverChip: React.FC<{
   emphasize,
   onCopy,
   onComposeTo,
-  emailUnresolved = false,
-  unresolvedHint = '正在获取邮箱地址',
+  emptyAddressHint = '未提供邮箱地址',
 }) => {
   const isOpen = openKey === chipKey;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -227,7 +225,7 @@ const AddressPopoverChip: React.FC<{
                   </div>
                 ) : (
                   <div className="mt-0.5 text-[11px] text-zinc-400">
-                    {emailUnresolved ? unresolvedHint : '未提供邮箱地址'}
+                    {emptyAddressHint}
                   </div>
                 )}
               </div>
@@ -1412,17 +1410,12 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 const toList: EmailAddress[] = current.to || [];
                 const ccList: EmailAddress[] = current.cc || [];
                 const maxInline = recipientsExpanded ? 999 : 5;
-                const recipientEmailUnresolved = !detail && (loading || Boolean(error));
-                const recipientUnresolvedHint =
-                  error && !loading ? '暂时无法获取邮箱地址' : '正在获取邮箱地址';
+                const emptyAddressHint = recipientHint(loading, error, detail);
                 const renderGroup = (label: string, prefix: string, list: EmailAddress[]) => {
                   if (list.length === 0) return null;
                   const visible = list.slice(0, maxInline);
                   const hiddenCount = list.length - visible.length;
-                  const allEmails = list
-                    .map((r) => (r.email || '').trim())
-                    .filter(Boolean)
-                    .join(', ');
+                  const allEmails = list.map((r) => recipientAddress(r.email)).filter(Boolean);
                   return (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] leading-snug text-zinc-500">
                       <span className="shrink-0 text-zinc-400">{label}：</span>
@@ -1430,7 +1423,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                         <AddressPopoverChip
                           key={`${prefix}-${idx}-${r.email || r.name}`}
                           name={r.name}
-                          email={r.email}
+                          email={recipientAddress(r.email)}
                           chipKey={`${prefix}-${idx}`}
                           openKey={openAddressKey}
                           profile={contactProfiles[(r.email || '').trim().toLowerCase()]}
@@ -1438,8 +1431,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                           onToggle={setOpenAddressKey}
                           onCopy={handleCopyAddress}
                           onComposeTo={onComposeTo}
-                          emailUnresolved={recipientEmailUnresolved}
-                          unresolvedHint={recipientUnresolvedHint}
+                          emptyAddressHint={emptyAddressHint}
                         />
                       ))}
                       {hiddenCount > 0 && (
@@ -1460,13 +1452,13 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                           收起
                         </button>
                       )}
-                      {list.length > 1 && allEmails && (
+                      {list.length > 1 && allEmails.length > 0 && (
                         <button
                           type="button"
                           onClick={() =>
-                            handleCopyAddress(allEmails, `已复制全部 ${list.length} 个${label}邮箱`)
+                            handleCopyAddress(allEmails.join(', '), `已复制 ${allEmails.length} 个${label}邮箱`)
                           }
-                          title={`复制全部 ${list.length} 个${label}邮箱`}
+                          title={`复制 ${allEmails.length} 个${label}邮箱`}
                           className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-zinc-400 transition hover:bg-black/[0.05] hover:text-zinc-700"
                         >
                           <Copy className="h-2.5 w-2.5" />
@@ -1479,6 +1471,14 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   <div className="space-y-0.5">
                     {renderGroup('收件人', 'to', toList)}
                     {renderGroup('抄送', 'cc', ccList)}
+                    {detail?.recipientWarning && (
+                      <div role="status" className="flex items-center gap-2 text-[11px] text-zinc-500">
+                        {detail.recipientWarning}
+                        <button type="button" className="text-blue-600 hover:underline" onClick={onRetryFetch}>
+                          重试
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })()}

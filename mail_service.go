@@ -2788,42 +2788,79 @@ func (s *MailService) ListMessages(query MessageListQuery) ([]MessageSummary, er
 
 func addressListHasEmail(list []EmailAddress) bool {
 	for _, item := range list {
-		if strings.Contains(strings.TrimSpace(item.Email), "@") {
+		if isValidSMTPEnvelopeAddress(strings.TrimSpace(item.Email)) && !isExchangeDN(item.Email) {
 			return true
 		}
 	}
 	return false
 }
 
-func addressListHasIdentity(list []EmailAddress) bool {
-	for _, item := range list {
-		if strings.TrimSpace(item.Name) != "" || strings.TrimSpace(item.Email) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// adoptRemoteRecipientList 按条目保留远端已经解析出的地址。
-// 远端含有任意有效邮箱时采用整组结果，包括服务器确实没给 SMTP 的姓名条目；
-// 远端一个邮箱都没有时，不用空地址覆盖本地已经回填的结果。
+// 同一封邮件再次补拉时，保留顺序和姓名均未变且不重名的已知地址。
 func adoptRemoteRecipientList(local, remote []EmailAddress) []EmailAddress {
-	if len(remote) == 0 {
+	if len(remote) == 0 || (!addressListHasEmail(remote) && addressListHasEmail(local)) {
 		return local
 	}
-	if !addressListHasEmail(remote) && addressListHasEmail(local) {
-		return local
+	if len(local) == len(remote) && addressListHasEmail(local) {
+		counts := make(map[string]int)
+		for i, item := range remote {
+			if item.Name != local[i].Name {
+				return remote
+			}
+			counts[item.Name]++
+		}
+		for i, item := range remote {
+			if item.Email == "" && item.Name != "" && counts[item.Name] == 1 && isValidSMTPEnvelopeAddress(local[i].Email) && !isExchangeDN(local[i].Email) {
+				remote[i].Email = local[i].Email
+			}
+		}
 	}
 	return remote
 }
 
-// cachedRecipientsNeedRemoteHeal 只在正文已缓存、但收件人和抄送仍全是 FindItem DisplayTo（没有任何邮箱）时补拉一次。
-// 已经混有有效邮箱的结果是 GetItem 终态，部分条目没有 SMTP 不再每次打开都打远端。
-func cachedRecipientsNeedRemoteHeal(to, cc []EmailAddress) bool {
-	if addressListHasEmail(to) || addressListHasEmail(cc) {
-		return false
+func missingRecipientEmail(to, cc []EmailAddress) bool {
+	for _, list := range [][]EmailAddress{to, cc} {
+		for _, r := range list {
+			if isExchangeDN(r.Email) || (r.Name != "" && !isValidSMTPEnvelopeAddress(r.Email)) {
+				return true
+			}
+		}
 	}
-	return addressListHasIdentity(to) || addressListHasIdentity(cc)
+	return false
+}
+
+const recipientFetchWarning = "收件人地址获取不完整"
+
+func applyMessageRecipients(store *MailStore, summary *MessageSummary, remote RemoteBodyResult) string {
+	summary.To = adoptRemoteRecipientList(summary.To, remote.To)
+	summary.Cc = adoptRemoteRecipientList(summary.Cc, remote.Cc)
+	if err := store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc, !remote.RecipientLookupFailed); err != nil {
+		return "收件人地址未能保存到本机"
+	}
+	if remote.RecipientLookupFailed {
+		return recipientFetchWarning
+	}
+	return ""
+}
+
+func (s *MailService) healCachedRecipients(ctx context.Context, store *MailStore, summary *MessageSummary) string {
+	if !missingRecipientEmail(summary.To, summary.Cc) || store.recipientsRecentlyChecked(summary.ID) {
+		return ""
+	}
+	acc, err := store.GetAccount(summary.AccountID)
+	if err != nil || acc.Paused {
+		return recipientFetchWarning
+	}
+	healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	secret, err := s.resolveValidSecret(healCtx, acc)
+	if err != nil {
+		return recipientFetchWarning
+	}
+	remote, err := s.fetchRemoteMessage(healCtx, store, acc, secret, *summary, true)
+	if err != nil {
+		return recipientFetchWarning
+	}
+	return applyMessageRecipients(store, summary, remote)
 }
 
 // GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。
@@ -2843,26 +2880,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
 
 	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBodyChecked(messageID, summary); err == nil && ok {
-		// 历史邮件可能只缓存了 DisplayTo 姓名。仅在一个邮箱都没有时短超时补拉一次，并按条目保留已解析地址。
-		if cachedRecipientsNeedRemoteHeal(summary.To, summary.Cc) {
-			if acc, aErr := store.GetAccount(summary.AccountID); aErr == nil && !acc.Paused {
-				if secret, sErr := s.resolveValidSecret(ctx, acc); sErr == nil {
-					healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-					if acc.Provider == ProviderExchangeEWS && !strings.HasPrefix(summary.RemoteID, "eas:") {
-						if to, cc, hErr := s.ewsClient.FetchMessageRecipients(healCtx, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID); hErr == nil {
-							summary.To = adoptRemoteRecipientList(summary.To, to)
-							summary.Cc = adoptRemoteRecipientList(summary.Cc, cc)
-							_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
-						}
-					} else if healed, hErr := s.fetchRemoteMessageBody(healCtx, store, acc, secret, summary); hErr == nil {
-						summary.To = adoptRemoteRecipientList(summary.To, healed.To)
-						summary.Cc = adoptRemoteRecipientList(summary.Cc, healed.Cc)
-						_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
-					}
-					cancel()
-				}
-			}
-		}
+		warning := s.healCachedRecipients(ctx, store, &summary)
 		atts, _ := store.ListAttachments(messageID)
 		summary.BodyCached = true
 		if bodyType == "html" && htmlHasUnresolvedInlineImages(bodyHTML) {
@@ -2870,6 +2888,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		}
 		return MessageDetail{
 			MessageSummary:    summary,
+			RecipientWarning:  warning,
 			BodyType:          bodyType,
 			BodyHTML:          bodyHTML,
 			BodyText:          bodyText,
@@ -2889,7 +2908,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		return MessageDetail{}, err
 	}
 
-	remote, err := s.fetchRemoteMessageBody(ctx, store, acc, secret, summary)
+	remote, err := s.fetchRemoteMessage(ctx, store, acc, secret, summary, false)
 	if err != nil {
 		return MessageDetail{}, err
 	}
@@ -2900,10 +2919,9 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	if err := store.SaveCachedBodyWithBcc(summary.ID, remote.BodyType, remote.BodyHTML, remote.BodyText, remote.Bcc, acc.MaxBodyCacheMB); err != nil {
 		return MessageDetail{}, err
 	}
-	if len(remote.To) > 0 || len(remote.Cc) > 0 {
-		summary.To = adoptRemoteRecipientList(summary.To, remote.To)
-		summary.Cc = adoptRemoteRecipientList(summary.Cc, remote.Cc)
-		_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
+	warning := ""
+	if len(remote.To) > 0 || len(remote.Cc) > 0 || acc.Provider == ProviderExchangeEWS {
+		warning = applyMessageRecipients(store, &summary, remote)
 	}
 	if remote.IsAutomated {
 		_ = store.SetMessageAutomated(summary.ID, true)
@@ -2919,6 +2937,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	}
 	return MessageDetail{
 		MessageSummary:    summary,
+		RecipientWarning:  warning,
 		BodyType:          remote.BodyType,
 		BodyHTML:          renderedHTML,
 		BodyText:          remote.BodyText,
@@ -2929,12 +2948,13 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	}, nil
 }
 
-func (s *MailService) fetchRemoteMessageBody(
+func (s *MailService) fetchRemoteMessage(
 	ctx context.Context,
 	store *MailStore,
 	acc Account,
 	secret AccountSecret,
 	summary MessageSummary,
+	recipientsOnly bool,
 ) (RemoteBodyResult, error) {
 	var (
 		remote RemoteBodyResult
@@ -2951,7 +2971,11 @@ func (s *MailService) fetchRemoteMessageBody(
 					return errors.New("dial tcp fallback")
 				}
 				var eErr error
-				remote, eErr = s.ewsClient.FetchMessageBody(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.ID, summary.RemoteID)
+				if recipientsOnly {
+					remote, eErr = s.ewsClient.FetchMessageRecipients(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID)
+				} else {
+					remote, eErr = s.ewsClient.FetchMessageBody(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.ID, summary.RemoteID)
+				}
 				return eErr
 			},
 			func(c context.Context) error {
