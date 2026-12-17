@@ -611,6 +611,45 @@ func easFilterTypeForWindowDays(windowDays int) string {
 	}
 }
 
+// splitEASAddressList 按引号外的分号、逗号和换行拆分地址。引号内的逗号属于显示名。
+func splitEASAddressList(raw string) []string {
+	parts := make([]string, 0, 4)
+	var b strings.Builder
+	inQuotes := false
+	escaped := false
+	flush := func() {
+		part := strings.TrimSpace(b.String())
+		b.Reset()
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	for _, r := range raw {
+		if escaped {
+			b.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && inQuotes {
+			b.WriteRune(r)
+			escaped = true
+			continue
+		}
+		if r == '"' {
+			inQuotes = !inQuotes
+			b.WriteRune(r)
+			continue
+		}
+		if !inQuotes && (r == ';' || r == '；' || r == ',' || r == '\n' || r == '\r') {
+			flush()
+			continue
+		}
+		b.WriteRune(r)
+	}
+	flush()
+	return parts
+}
+
 func parseEASAddressList(raw string) []EmailAddress {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -628,9 +667,8 @@ func parseEASAddressList(raw string) []EmailAddress {
 		}
 		return out
 	}
-	// 容错拆分非严格 RFC 地址
-	cleaned := strings.NewReplacer(";", ",", "；", ",", "\n", ",").Replace(raw)
-	parts := strings.Split(cleaned, ",")
+	// 标准解析失败时按引号外的分号、逗号拆分，避免 "Doe, Jane" <jane@example.com> 被逗号拆碎。
+	parts := splitEASAddressList(raw)
 	out := make([]EmailAddress, 0, len(parts))
 	for _, p := range parts {
 		p = strings.TrimSpace(p)

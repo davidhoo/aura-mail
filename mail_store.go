@@ -2073,6 +2073,7 @@ func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	}
 	defer tx.Rollback()
 
+	// 纯 EWS 的 FindItem 只有 DisplayTo，邮箱是空串。已回填的 to/cc 含 @ 时，不用空地址覆盖；发件人邮箱不走这层保护。
 	stmt, err := tx.Prepare(`
 INSERT INTO messages (
 	id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
@@ -2089,8 +2090,8 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	subject = excluded.subject,
 	sender_name = excluded.sender_name,
 	sender_email = excluded.sender_email,
-	to_json = excluded.to_json,
-	cc_json = excluded.cc_json,
+	to_json = CASE WHEN messages.to_json LIKE '%@%' AND excluded.to_json NOT LIKE '%@%' THEN messages.to_json ELSE excluded.to_json END,
+	cc_json = CASE WHEN messages.cc_json LIKE '%@%' AND excluded.cc_json NOT LIKE '%@%' THEN messages.cc_json ELSE excluded.cc_json END,
 	received_at = excluded.received_at,
 	body_preview = excluded.body_preview,
 	is_read = excluded.is_read,

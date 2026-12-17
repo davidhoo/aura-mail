@@ -2755,19 +2755,44 @@ func (s *MailService) ListMessages(query MessageListQuery) ([]MessageSummary, er
 
 // ---- L2 正文按需拉取与 LRU 缓存 ----
 
-// hasMissingRecipientEmails 判断收件人/抄送人列表中是否存在仅有姓名却缺失真实邮箱地址的条目（常见于旧版 EWS FindItem DisplayTo 缓存）。
-func hasMissingRecipientEmails(to, cc []EmailAddress) bool {
-	for _, r := range to {
-		if strings.TrimSpace(r.Name) != "" && !strings.Contains(strings.TrimSpace(r.Email), "@") {
-			return true
-		}
-	}
-	for _, r := range cc {
-		if strings.TrimSpace(r.Name) != "" && !strings.Contains(strings.TrimSpace(r.Email), "@") {
+func addressListHasEmail(list []EmailAddress) bool {
+	for _, item := range list {
+		if strings.Contains(strings.TrimSpace(item.Email), "@") {
 			return true
 		}
 	}
 	return false
+}
+
+func addressListHasIdentity(list []EmailAddress) bool {
+	for _, item := range list {
+		if strings.TrimSpace(item.Name) != "" || strings.TrimSpace(item.Email) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// adoptRemoteRecipientList 按条目保留远端已经解析出的地址。
+// 远端含有任意有效邮箱时采用整组结果，包括服务器确实没给 SMTP 的姓名条目；
+// 远端一个邮箱都没有时，不用空地址覆盖本地已经回填的结果。
+func adoptRemoteRecipientList(local, remote []EmailAddress) []EmailAddress {
+	if len(remote) == 0 {
+		return local
+	}
+	if !addressListHasEmail(remote) && addressListHasEmail(local) {
+		return local
+	}
+	return remote
+}
+
+// cachedRecipientsNeedRemoteHeal 只在正文已缓存、但收件人和抄送仍全是 FindItem DisplayTo（没有任何邮箱）时补拉一次。
+// 已经混有有效邮箱的结果是 GetItem 终态，部分条目没有 SMTP 不再每次打开都打远端。
+func cachedRecipientsNeedRemoteHeal(to, cc []EmailAddress) bool {
+	if addressListHasEmail(to) || addressListHasEmail(cc) {
+		return false
+	}
+	return addressListHasIdentity(to) || addressListHasIdentity(cc)
 }
 
 // GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。
@@ -2787,19 +2812,15 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
 
 	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBodyChecked(messageID, summary); err == nil && ok {
-		// 对历史仅缓存了 DisplayTo（无邮箱）的旧邮件，按需短超时补拉一次完整收件人/抄送人邮箱并持久化自愈
-		if hasMissingRecipientEmails(summary.To, summary.Cc) {
+		// 历史邮件可能只缓存了 DisplayTo 姓名。仅在一个邮箱都没有时短超时补拉一次，并按条目保留已解析地址。
+		if cachedRecipientsNeedRemoteHeal(summary.To, summary.Cc) {
 			if acc, aErr := store.GetAccount(summary.AccountID); aErr == nil && !acc.Paused {
 				if secret, sErr := s.resolveValidSecret(ctx, acc); sErr == nil {
 					healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 					if healed, hErr := s.fetchRemoteMessageBody(healCtx, store, acc, secret, summary); hErr == nil {
-						if len(healed.To) > 0 && !hasMissingRecipientEmails(healed.To, nil) {
-							summary.To = healed.To
-						}
-						if len(healed.Cc) > 0 && !hasMissingRecipientEmails(nil, healed.Cc) {
-							summary.Cc = healed.Cc
-						}
-						_ = store.UpdateMessageRecipients(summary.ID, healed.To, healed.Cc)
+						summary.To = adoptRemoteRecipientList(summary.To, healed.To)
+						summary.Cc = adoptRemoteRecipientList(summary.Cc, healed.Cc)
+						_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
 					}
 					cancel()
 				}
@@ -2843,13 +2864,9 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		return MessageDetail{}, err
 	}
 	if len(remote.To) > 0 || len(remote.Cc) > 0 {
-		_ = store.UpdateMessageRecipients(summary.ID, remote.To, remote.Cc)
-		if len(remote.To) > 0 && !hasMissingRecipientEmails(remote.To, nil) {
-			summary.To = remote.To
-		}
-		if len(remote.Cc) > 0 && !hasMissingRecipientEmails(nil, remote.Cc) {
-			summary.Cc = remote.Cc
-		}
+		summary.To = adoptRemoteRecipientList(summary.To, remote.To)
+		summary.Cc = adoptRemoteRecipientList(summary.Cc, remote.Cc)
+		_ = store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc)
 	}
 	if remote.IsAutomated {
 		_ = store.SetMessageAutomated(summary.ID, true)

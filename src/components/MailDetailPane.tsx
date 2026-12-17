@@ -135,6 +135,9 @@ const AddressPopoverChip: React.FC<{
   emphasize?: boolean;
   onCopy: (text: string, label: string) => void;
   onComposeTo?: (name: string, email: string) => void;
+  /** 详情还没返回时为 true，避免把加载中或拉取失败显示成服务器确认没有邮箱。 */
+  emailUnresolved?: boolean;
+  unresolvedHint?: string;
 }> = ({
   name,
   email,
@@ -146,6 +149,8 @@ const AddressPopoverChip: React.FC<{
   emphasize,
   onCopy,
   onComposeTo,
+  emailUnresolved = false,
+  unresolvedHint = '正在获取邮箱地址',
 }) => {
   const isOpen = openKey === chipKey;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -221,7 +226,9 @@ const AddressPopoverChip: React.FC<{
                     {addr}
                   </div>
                 ) : (
-                  <div className="mt-0.5 text-[11px] text-zinc-400">未提供邮箱地址</div>
+                  <div className="mt-0.5 text-[11px] text-zinc-400">
+                    {emailUnresolved ? unresolvedHint : '未提供邮箱地址'}
+                  </div>
                 )}
               </div>
             </div>
@@ -1405,6 +1412,9 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 const toList: EmailAddress[] = current.to || [];
                 const ccList: EmailAddress[] = current.cc || [];
                 const maxInline = recipientsExpanded ? 999 : 5;
+                const recipientEmailUnresolved = !detail && (loading || Boolean(error));
+                const recipientUnresolvedHint =
+                  error && !loading ? '暂时无法获取邮箱地址' : '正在获取邮箱地址';
                 const renderGroup = (label: string, prefix: string, list: EmailAddress[]) => {
                   if (list.length === 0) return null;
                   const visible = list.slice(0, maxInline);
@@ -1428,6 +1438,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                           onToggle={setOpenAddressKey}
                           onCopy={handleCopyAddress}
                           onComposeTo={onComposeTo}
+                          emailUnresolved={recipientEmailUnresolved}
+                          unresolvedHint={recipientUnresolvedHint}
                         />
                       ))}
                       {hiddenCount > 0 && (
