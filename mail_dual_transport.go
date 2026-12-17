@@ -170,6 +170,102 @@ func easMessageRemoteID(m MessageSummary) string {
 	return ""
 }
 
+// effectiveConversationGUID 返回邮件归一化后的 16 字节 ConversationGUID（优先已入库字段，其次从原始 ConversationId 提取）。
+func effectiveConversationGUID(convGUID, convID string) string {
+	if g := strings.ToLower(strings.TrimSpace(convGUID)); g != "" {
+		return g
+	}
+	return extractConversationGUID(convID)
+}
+
+// easOwnershipStatus 表示一次 EAS 正文响应与本地邮件摘要的归属校验结果。
+type easOwnershipStatus int
+
+const (
+	easOwnershipUnknown easOwnershipStatus = iota
+	easOwnershipMatched
+	easOwnershipMismatch
+)
+
+// easFetchedBodyHasIdentityMetadata 判断 EAS ItemOperations 响应是否携带可用于归属校验的邮件身份字段。
+func easFetchedBodyHasIdentityMetadata(res RemoteBodyResult) bool {
+	return strings.TrimSpace(res.Subject) != "" ||
+		strings.TrimSpace(res.SenderEmail) != "" ||
+		res.ReceivedAt > 0 ||
+		strings.TrimSpace(res.ConversationID) != ""
+}
+
+// checkEASFetchedBodyOwnership 校验 EAS 取回的正文/附件是否确实属于 summary 对应的邮件。
+// 不单独信任 eas_remote_id：响应带身份字段时必须与本地摘要的标题/发件人/时间/会话一致，
+// 缺省身份字段时退化为摘要预览比对；仍无法判断则返回 Unknown 交由调用方刷新映射或走 Search LongId 复核。
+func checkEASFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) easOwnershipStatus {
+	if !easFetchedBodyHasIdentityMetadata(res) {
+		if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
+			return easOwnershipMatched
+		}
+		if trustedBySearch {
+			return easOwnershipMatched
+		}
+		return easOwnershipUnknown
+	}
+
+	sumSubject := strings.TrimSpace(summary.Subject)
+	resSubject := strings.TrimSpace(res.Subject)
+	if sumSubject != "" && resSubject != "" && !strings.EqualFold(sumSubject, resSubject) {
+		return easOwnershipMismatch
+	}
+	sumSender := strings.ToLower(strings.TrimSpace(summary.SenderEmail))
+	resSender := strings.ToLower(strings.TrimSpace(res.SenderEmail))
+	if sumSender != "" && resSender != "" && sumSender != resSender {
+		return easOwnershipMismatch
+	}
+	timeComparable := summary.ReceivedAt > 0 && res.ReceivedAt > 0
+	timeDiff := absInt64(summary.ReceivedAt - res.ReceivedAt)
+	if timeComparable && timeDiff > 5000 {
+		return easOwnershipMismatch
+	}
+	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
+	resGUID := extractConversationGUID(res.ConversationID)
+	if sumGUID != "" && resGUID != "" && sumGUID != resGUID {
+		return easOwnershipMismatch
+	}
+
+	subjectEqual := sumSubject != "" && resSubject != "" && strings.EqualFold(sumSubject, resSubject)
+	senderEqual := sumSender != "" && resSender != "" && sumSender == resSender
+	if sumGUID != "" && resGUID != "" && sumGUID == resGUID {
+		if !timeComparable || timeDiff <= 5000 {
+			return easOwnershipMatched
+		}
+	}
+	if timeComparable && timeDiff <= 5000 && (senderEqual || subjectEqual) {
+		return easOwnershipMatched
+	}
+	if subjectEqual && senderEqual {
+		return easOwnershipMatched
+	}
+	if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
+		return easOwnershipMatched
+	}
+	if trustedBySearch {
+		return easOwnershipMatched
+	}
+	return easOwnershipUnknown
+}
+
+// easSummaryMatchesFingerprint 按与 UpsertMessageSummariesDual 一致的内容指纹判断两条 EAS 摘要是否同一封邮件。
+func easSummaryMatchesFingerprint(candidate, summary MessageSummary) bool {
+	candGUID := effectiveConversationGUID(candidate.ConversationGUID, candidate.ConversationID)
+	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
+	senderEqual := strings.EqualFold(strings.TrimSpace(candidate.SenderEmail), strings.TrimSpace(summary.SenderEmail))
+	if candGUID != "" && sumGUID != "" && candGUID == sumGUID &&
+		absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 5000 && senderEqual {
+		return true
+	}
+	return absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 3000 &&
+		senderEqual &&
+		strings.TrimSpace(candidate.Subject) == strings.TrimSpace(summary.Subject)
+}
+
 func absInt64(v int64) int64 {
 	if v < 0 {
 		return -v

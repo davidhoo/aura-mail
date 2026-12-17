@@ -20,6 +20,8 @@ import (
 const (
 	defaultSyncWindowDays = 30
 	defaultMaxBodyCacheMB = 200
+	// bodyCacheVersion 标识当前正文缓存写入协议：写入前已做归属校验并记录邮件身份指纹。
+	bodyCacheVersion = 2
 )
 
 // MailStore 封装本地 SQLite + FTS5 四层按需缓存数据库（L0 目录 / L1 滑动窗口元数据 / L2 正文 LRU 缓存 / L3 附件按需缓存）。
@@ -161,6 +163,8 @@ CREATE TABLE IF NOT EXISTS message_bodies (
 	bcc_json TEXT NOT NULL DEFAULT '[]',
 	byte_size INTEGER NOT NULL DEFAULT 0,
 	last_accessed_at INTEGER NOT NULL DEFAULT 0,
+	cache_version INTEGER NOT NULL DEFAULT 0,
+	origin_fingerprint TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 
@@ -260,6 +264,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN bcc_addr TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`)
 	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN bcc_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN cache_version INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE message_bodies ADD COLUMN origin_fingerprint TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE local_drafts ADD COLUMN synced_to_server INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN is_automated INTEGER NOT NULL DEFAULT 0`)
@@ -280,11 +286,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE attachments ADD COLUMN content_location TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_eas_remote ON messages(account_id, eas_remote_id)`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_conv_guid ON messages(account_id, conversation_guid, received_at)`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_folder_eas_remote ON messages(account_id, folder_id, eas_remote_id)`)
 
 	// 为历史已缓存邮件补齐 16 字节归一化 conversation_guid，确保后续 EWS/EAS 跨协议 0 重复对齐
 	s.backfillConversationGUIDs()
 	// 清理双通道（EWS/EAS）历史交叉拉取导致的同邮件同文件名同大小重复附件记录
 	s.dedupAttachments()
+	// 修复历史因 EAS ServerId 复用/映射碰撞写错的正文与附件缓存（重新打开时自动失效并重取）
+	if err := s.repairLegacyBodyCache(); err != nil {
+		return err
+	}
+	// 清理历史重复的 EAS ServerId 映射，冲突映射一律置空交由按需重新解析，避免后续再次命中错项
+	if err := s.clearDuplicateEASRemoteIDs(); err != nil {
+		return err
+	}
 
 	// 一次性迁移：从早期“全局强制只读阶段”过渡到“用户可控写操作阶段”，默认解锁已有账号以便手动测试，之后用户仍可在设置里随时单独上锁。
 	var migrated string
@@ -499,14 +514,31 @@ func (s *MailStore) MoveMessageLocalDual(messageID, targetFolderID, newRemoteID 
 	newRemoteID = strings.TrimSpace(newRemoteID)
 	if viaEAS {
 		if newRemoteID != "" {
-			_, err := s.db.Exec(`
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			var accountID string
+			if err := tx.QueryRow(`SELECT account_id FROM messages WHERE id = ?`, messageID).Scan(&accountID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`
+UPDATE messages SET eas_remote_id = ''
+WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
+				accountID, targetFolderID, newRemoteID, messageID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`
 UPDATE messages
 SET folder_id = ?,
 	eas_remote_id = ?,
 	remote_id = CASE WHEN remote_id LIKE 'eas:%' THEN 'eas:' || ? ELSE remote_id END,
 	local_archived = 0
-WHERE id = ?`, targetFolderID, newRemoteID, newRemoteID, messageID)
-			return err
+WHERE id = ?`, targetFolderID, newRemoteID, newRemoteID, messageID); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 		_, err := s.db.Exec(`UPDATE messages SET folder_id = ?, local_archived = 0 WHERE id = ?`, targetFolderID, messageID)
 		return err
@@ -1726,6 +1758,208 @@ func easStableRemoteKey(folderID, convGUID string, receivedAt int64, senderEmail
 	return "eas:" + hex.EncodeToString(sum[:12])
 }
 
+// messageBodyFingerprintFromFields 计算邮件内容身份指纹（不含目录，移动邮件不影响归属），用于校验已缓存正文仍属于同一封邮件。
+func messageBodyFingerprintFromFields(convGUID, convID string, receivedAt int64, senderEmail, subject string) string {
+	raw := fmt.Sprintf("%s|%d|%s|%s",
+		effectiveConversationGUID(convGUID, convID),
+		receivedAt/1000,
+		strings.ToLower(strings.TrimSpace(senderEmail)),
+		strings.TrimSpace(subject),
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:12])
+}
+
+func messageBodyFingerprint(m MessageSummary) string {
+	return messageBodyFingerprintFromFields(m.ConversationGUID, m.ConversationID, m.ReceivedAt, m.SenderEmail, m.Subject)
+}
+
+// repairLegacyBodyCache 一次性修复历史版本写入的 EAS 正文缓存：
+// EAS 通道正文、EAS ServerId 存在碰撞的邮件、以及摘要预览明显对不上的旧缓存一律失效并清空附件，
+// 下次打开邮件时按需重新拉取并在写入前完成归属校验；其余非风险缓存仅升级版本号。
+func (s *MailStore) repairLegacyBodyCache() error {
+	type easKey struct{ accountID, folderID, easID string }
+	type msgRef struct {
+		accountID string
+		folderID  string
+		easID     string
+	}
+	refs := map[string]msgRef{}
+	counts := map[easKey]int{}
+	rows, err := s.db.Query(`SELECT id, account_id, folder_id, eas_remote_id FROM messages WHERE eas_remote_id != ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		var r msgRef
+		if err := rows.Scan(&id, &r.accountID, &r.folderID, &r.easID); err != nil {
+			rows.Close()
+			return err
+		}
+		refs[id] = r
+		counts[easKey{r.accountID, r.folderID, r.easID}]++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	type legacyBody struct {
+		messageID   string
+		accountID   string
+		folderID    string
+		remoteID    string
+		easID       string
+		subject     string
+		senderName  string
+		senderEmail string
+		bodyPreview string
+		convGUID    string
+		convID      string
+		receivedAt  int64
+		provider    string
+		easFallback string
+		bodyHTML    string
+		bodyText    string
+		purge       bool
+		fingerprint string
+	}
+	var legacy []legacyBody
+	brows, err := s.db.Query(`
+SELECT b.message_id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id,
+	m.subject, m.sender_name, m.sender_email, m.body_preview, m.conversation_guid, m.conversation_id, m.received_at,
+	a.provider, a.eas_fallback_endpoint, b.body_html, b.body_text
+FROM message_bodies b
+JOIN messages m ON m.id = b.message_id
+JOIN accounts a ON a.id = m.account_id
+WHERE b.cache_version < ?`, bodyCacheVersion)
+	if err != nil {
+		return err
+	}
+	for brows.Next() {
+		var b legacyBody
+		if err := brows.Scan(
+			&b.messageID, &b.accountID, &b.folderID, &b.remoteID, &b.easID,
+			&b.subject, &b.senderName, &b.senderEmail, &b.bodyPreview, &b.convGUID, &b.convID, &b.receivedAt,
+			&b.provider, &b.easFallback, &b.bodyHTML, &b.bodyText,
+		); err != nil {
+			brows.Close()
+			return err
+		}
+		easNative := b.provider == string(ProviderExchangeEAS) || strings.HasPrefix(strings.TrimSpace(b.remoteID), "eas:")
+		collided := false
+		if r, ok := refs[b.messageID]; ok && r.easID != "" {
+			collided = counts[easKey{r.accountID, r.folderID, r.easID}] > 1
+		}
+		previewMismatch := strings.TrimSpace(b.easFallback) != "" &&
+			strings.TrimSpace(b.easID) != "" &&
+			strings.TrimSpace(b.bodyPreview) != "" &&
+			!textContainsBodyPreview(b.bodyText, b.bodyHTML, b.bodyPreview)
+		b.purge = easNative || collided || previewMismatch
+		b.fingerprint = messageBodyFingerprintFromFields(b.convGUID, b.convID, b.receivedAt, b.senderEmail, b.subject)
+		legacy = append(legacy, b)
+	}
+	if err := brows.Err(); err != nil {
+		brows.Close()
+		return err
+	}
+	brows.Close()
+	if len(legacy) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var purgeDirs []string
+	for _, b := range legacy {
+		if !b.purge {
+			if _, err := tx.Exec(`UPDATE message_bodies SET cache_version = ?, origin_fingerprint = ? WHERE message_id = ?`,
+				bodyCacheVersion, b.fingerprint, b.messageID); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM message_bodies WHERE message_id = ?`, b.messageID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE message_id = ?`, b.messageID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE messages SET body_cached = 0 WHERE id = ?`, b.messageID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, b.messageID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
+VALUES (?, ?, ?, ?, ?, ?, '')`, b.messageID, b.accountID, b.subject, b.senderName, b.senderEmail, b.bodyPreview); err != nil {
+			return err
+		}
+		purgeDirs = append(purgeDirs, filepath.Join(s.attachmentDir, sanitizePathSegment(b.accountID), sanitizePathSegment(b.messageID)))
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, dir := range purgeDirs {
+		_ = os.RemoveAll(dir)
+	}
+	return nil
+}
+
+// clearDuplicateEASRemoteIDs 清理同账号同目录下被多条邮件共用的 eas_remote_id 映射。
+// EAS ServerId 会随同步窗口变化被复用，冲突映射无法判断归属，置空后由后续按需解析（指纹同步 / Search LongId）重新绑定。
+func (s *MailStore) clearDuplicateEASRemoteIDs() error {
+	_, err := s.db.Exec(`
+UPDATE messages SET eas_remote_id = ''
+WHERE eas_remote_id != '' AND id IN (
+	SELECT m.id FROM messages m
+	JOIN (
+		SELECT account_id, folder_id, eas_remote_id
+		FROM messages
+		WHERE eas_remote_id != ''
+		GROUP BY account_id, folder_id, eas_remote_id
+		HAVING COUNT(*) > 1
+	) d ON d.account_id = m.account_id AND d.folder_id = m.folder_id AND d.eas_remote_id = m.eas_remote_id
+)`)
+	return err
+}
+
+// HasConflictingEASRemoteID 判断同账号同目录下是否存在其他邮件占用了相同的 eas_remote_id。
+func (s *MailStore) HasConflictingEASRemoteID(accountID, folderID, easID, excludeMessageID string) bool {
+	easID = strings.TrimSpace(easID)
+	if easID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int
+	if err := s.db.QueryRow(`
+SELECT COUNT(*) FROM messages
+WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
+		accountID, folderID, easID, excludeMessageID).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+// ClearMessageEASRemoteID 仅在本地映射仍等于失效/冲突的 expectedEASID 时清空，避免覆盖并发写入的新映射。
+func (s *MailStore) ClearMessageEASRemoteID(messageID, expectedEASID string) error {
+	expectedEASID = strings.TrimSpace(expectedEASID)
+	if expectedEASID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE messages SET eas_remote_id = '' WHERE id = ? AND eas_remote_id = ?`, messageID, expectedEASID)
+	return err
+}
+
 func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	if len(messages) == 0 {
 		return nil
@@ -1865,6 +2099,19 @@ VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE m
 	}
 	defer insFTS.Close()
 
+	// EAS ServerId 可在服务端复用；同一目录下只允许最新确认的邮件持有该映射，其余冲突映射立即清空，避免后续取正文/回写命中错项。
+	clearEASConflicts := func(accountID, folderID, easID, keepMessageID string) error {
+		easID = strings.TrimSpace(easID)
+		if easID == "" {
+			return nil
+		}
+		_, err := tx.Exec(`
+UPDATE messages SET eas_remote_id = ''
+WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
+			accountID, folderID, easID, keepMessageID)
+		return err
+	}
+
 	findMatchByFingerprint := func(accID, folderID, convGUID string, receivedAt int64, senderEmail, subject string, onlyEASPrefix bool) string {
 		prefixFilter := ""
 		if onlyEASPrefix {
@@ -1909,6 +2156,9 @@ VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT body_text FROM message_bodies WHERE m
 			// 绝不单独用易变的 eas_remote_id (如 17:1) 匹配，强制在同 folder_id 下按内容指纹匹配，防止新邮件进来后序号顺延串台
 			existingID := findMatchByFingerprint(m.AccountID, m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject, false)
 			if existingID != "" {
+				if err := clearEASConflicts(m.AccountID, m.FolderID, easID, existingID); err != nil {
+					return inserted, err
+				}
 				if _, err := tx.Exec(`
 UPDATE messages
 SET eas_remote_id = ?,
@@ -1934,6 +2184,13 @@ WHERE id = ?`, easID, convGUID, string(toJSON), string(toJSON), string(ccJSON), 
 			newID := messageLocalID(m.AccountID, newRemote)
 			var conflictID string
 			_ = tx.QueryRow(`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`, m.AccountID, newRemote).Scan(&conflictID)
+			targetID := newID
+			if conflictID != "" {
+				targetID = conflictID
+			}
+			if err := clearEASConflicts(m.AccountID, m.FolderID, easID, targetID); err != nil {
+				return inserted, err
+			}
 			if _, err := tx.Exec(`
 INSERT INTO messages (
 	id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
@@ -1960,15 +2217,15 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
 				return inserted, err
 			}
-			if _, err := delFTS.Exec(newID); err != nil {
+			if _, err := delFTS.Exec(targetID); err != nil {
 				return inserted, err
 			}
-			if _, err := insFTS.Exec(newID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, newID); err != nil {
+			if _, err := insFTS.Exec(targetID, m.AccountID, m.Subject, m.SenderName, m.SenderEmail, m.BodyPreview, targetID); err != nil {
 				return inserted, err
 			}
 			if conflictID == "" {
 				inserted = append(inserted, MessageSummary{
-					ID:          newID,
+					ID:          targetID,
 					AccountID:   m.AccountID,
 					FolderID:    m.FolderID,
 					RemoteID:    newRemote,
@@ -2219,6 +2476,53 @@ func (s *MailStore) GetCachedBody(messageID string) (bodyType, bodyHTML, bodyTex
 	return bodyType, bodyHTML, bodyText, true, nil
 }
 
+// GetCachedBodyChecked 在读取 L2 正文缓存时校验缓存版本与邮件身份指纹；
+// 命中历史未验证版本或邮件身份已变化的脏缓存时自动失效（连同附件与 FTS 正文），交由上层重新按需拉取并校验归属。
+func (s *MailStore) GetCachedBodyChecked(messageID string, summary MessageSummary) (bodyType, bodyHTML, bodyText string, ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var version int
+	var origin string
+	err = s.db.QueryRow(`SELECT body_type, body_html, body_text, cache_version, origin_fingerprint FROM message_bodies WHERE message_id = ?`, messageID).
+		Scan(&bodyType, &bodyHTML, &bodyText, &version, &origin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", false, nil
+	}
+	if err != nil {
+		return "", "", "", false, err
+	}
+	expected := messageBodyFingerprint(summary)
+	if version < bodyCacheVersion || (origin != "" && expected != "" && origin != expected) {
+		tx, tErr := s.db.Begin()
+		if tErr != nil {
+			return "", "", "", false, tErr
+		}
+		defer tx.Rollback()
+		if _, e := tx.Exec(`DELETE FROM message_bodies WHERE message_id = ?`, messageID); e != nil {
+			return "", "", "", false, e
+		}
+		if _, e := tx.Exec(`DELETE FROM attachments WHERE message_id = ?`, messageID); e != nil {
+			return "", "", "", false, e
+		}
+		if _, e := tx.Exec(`UPDATE messages SET body_cached = 0 WHERE id = ?`, messageID); e != nil {
+			return "", "", "", false, e
+		}
+		var accID, subject, senderName, senderEmail, preview string
+		if qErr := tx.QueryRow(`SELECT account_id, subject, sender_name, sender_email, body_preview FROM messages WHERE id = ?`, messageID).
+			Scan(&accID, &subject, &senderName, &senderEmail, &preview); qErr == nil {
+			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID)
+			_, _ = tx.Exec(`INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text) VALUES (?, ?, ?, ?, ?, ?, '')`,
+				messageID, accID, subject, senderName, senderEmail, preview)
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return "", "", "", false, cErr
+		}
+		return "", "", "", false, nil
+	}
+	_, _ = s.db.Exec(`UPDATE message_bodies SET last_accessed_at = ? WHERE message_id = ?`, time.Now().UnixMilli(), messageID)
+	return bodyType, bodyHTML, bodyText, true, nil
+}
+
 // GetCachedBodyBcc 读取缓存正文时一并返回该邮件的密送人（用于服务器草稿续写保留密送）。
 func (s *MailStore) GetCachedBodyBcc(messageID string) []EmailAddress {
 	s.mu.Lock()
@@ -2249,17 +2553,26 @@ func (s *MailStore) SaveCachedBodyWithBcc(messageID, bodyType, bodyHTML, bodyTex
 		s.mu.Unlock()
 		return err
 	}
+	var accID, subject, senderName, senderEmail, preview, convGUID, convID string
+	var receivedAt int64
+	fingerprint := ""
+	if qErr := tx.QueryRow(`SELECT account_id, subject, sender_name, sender_email, body_preview, conversation_guid, conversation_id, received_at FROM messages WHERE id = ?`, messageID).
+		Scan(&accID, &subject, &senderName, &senderEmail, &preview, &convGUID, &convID, &receivedAt); qErr == nil {
+		fingerprint = messageBodyFingerprintFromFields(convGUID, convID, receivedAt, senderEmail, subject)
+	}
 	if _, err := tx.Exec(`
-INSERT INTO message_bodies (message_id, body_type, body_html, body_text, bcc_json, byte_size, last_accessed_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO message_bodies (message_id, body_type, body_html, body_text, bcc_json, byte_size, last_accessed_at, cache_version, origin_fingerprint)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(message_id) DO UPDATE SET
 	body_type = excluded.body_type,
 	body_html = excluded.body_html,
 	body_text = excluded.body_text,
 	bcc_json = CASE WHEN excluded.bcc_json != '[]' THEN excluded.bcc_json ELSE message_bodies.bcc_json END,
 	byte_size = excluded.byte_size,
-	last_accessed_at = excluded.last_accessed_at
-`, messageID, bodyType, bodyHTML, bodyText, bccJSON(bcc), byteSize, now); err != nil {
+	last_accessed_at = excluded.last_accessed_at,
+	cache_version = excluded.cache_version,
+	origin_fingerprint = excluded.origin_fingerprint
+`, messageID, bodyType, bodyHTML, bodyText, bccJSON(bcc), byteSize, now, bodyCacheVersion, fingerprint); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
 		return err
@@ -2270,9 +2583,7 @@ ON CONFLICT(message_id) DO UPDATE SET
 		return err
 	}
 	// 更新 FTS5 让已缓存正文的邮件可被本地全文检索命中
-	var accID, subject, senderName, senderEmail, preview string
-	if err := tx.QueryRow(`SELECT account_id, subject, sender_name, sender_email, body_preview FROM messages WHERE id = ?`, messageID).
-		Scan(&accID, &subject, &senderName, &senderEmail, &preview); err == nil {
+	if accID != "" {
 		_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID)
 		_, _ = tx.Exec(`INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			messageID, accID, subject, senderName, senderEmail, preview, bodyText)

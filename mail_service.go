@@ -2782,7 +2782,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	}
 	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
 
-	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBody(messageID); err == nil && ok {
+	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBodyChecked(messageID, summary); err == nil && ok {
 		// 对历史仅缓存了 DisplayTo（无邮箱）的旧邮件，按需短超时补拉一次完整收件人/抄送人邮箱并持久化自愈
 		if hasMissingRecipientEmails(summary.To, summary.Cc) {
 			if acc, aErr := store.GetAccount(summary.AccountID); aErr == nil && !acc.Paused {
@@ -4378,7 +4378,29 @@ func (s *MailService) fetchFolderPageDual(ctx context.Context, acc Account, secr
 	}
 }
 
+// syncEASFolderFirstPage 轻量刷新单个目录的 EAS 首页快照，并按内容指纹合并回本地映射。
+func (s *MailService) syncEASFolderFirstPage(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	fldEASID string,
+) ([]MessageSummary, error) {
+	page, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, s.makeEASPolicyUpdater(acc.ID, easSecret))
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Messages) > 0 {
+		if uErr := store.UpsertMessageSummariesDual(page.Messages, true); uErr != nil {
+			return page.Messages, uErr
+		}
+	}
+	return page.Messages, nil
+}
+
 // resolveEASMessageTarget 在外网 EAS 通道操作一封可能由内网 EWS 先收下来的邮件时，自动解析或按需补齐其 EAS ServerId。
+// 若本地 eas_remote_id 与其他邮件冲突（EAS ServerId 复用），一律先刷新目录映射按内容指纹重定位，绝不带着冲突映射直接请求服务器。
 func (s *MailService) resolveEASMessageTarget(
 	ctx context.Context,
 	store *MailStore,
@@ -4404,18 +4426,21 @@ func (s *MailService) resolveEASMessageTarget(
 		return Folder{}, "", errors.New("该文件夹暂未同步至免 VPN 通道，请先点击同步")
 	}
 
-	if easID := easMessageRemoteID(summary); easID != "" {
+	easID := easMessageRemoteID(summary)
+	if easID != "" && !store.HasConflictingEASRemoteID(summary.AccountID, summary.FolderID, easID, summary.ID) {
 		return folder, easID, nil
 	}
 
-	// 老内网邮件暂无 eas_remote_id：对该目录轻量执行一次 EAS 同步自动按 ConversationGUID/时间指纹补齐映射
-	if page, pErr := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, s.makeEASPolicyUpdater(acc.ID, easSecret)); pErr == nil && len(page.Messages) > 0 {
-		_ = store.UpsertMessageSummariesDual(page.Messages, true)
+	// 老内网邮件暂无 eas_remote_id，或映射与其他邮件冲突：刷新目录首页按 ConversationGUID/时间指纹重新定位
+	if _, syncErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, fldEASID); syncErr == nil {
 		if updated, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
-			if easID := easMessageRemoteID(updated); easID != "" {
-				return folder, easID, nil
+			if newID := easMessageRemoteID(updated); newID != "" && !store.HasConflictingEASRemoteID(updated.AccountID, updated.FolderID, newID, updated.ID) {
+				return folder, newID, nil
 			}
 		}
+	}
+	if easID != "" {
+		return folder, "", errors.New("该邮件的 EAS ServerId 映射与其他邮件冲突，已跳过以避免串邮件，请刷新同步后重试")
 	}
 	return folder, "", errors.New("该历史邮件尚未在免 VPN 通道索引中定位，请先同步或在公司内网查看")
 }
@@ -4457,7 +4482,79 @@ func (s *MailService) easItemWriteWithSelfHeal(
 	return wErr
 }
 
-// fetchEASMessageBodyWithSelfHeal 拉取 EAS 正文并在命中状态码 6/8（过期 ServerId）时自动刷新目录映射或通过 Search LongId 自愈重试。
+var (
+	errEASFetchedBodyMismatch   = errors.New("EAS 返回的邮件内容与本地摘要不一致，已拒绝写入正文/附件缓存")
+	errEASFetchedBodyUnverified = errors.New("无法确认 EAS 返回邮件与本地摘要的归属关系")
+)
+
+// findEASServerIDByFreshSync 刷新目录首页快照并按内容指纹查找该邮件当前的 EAS ServerId。
+func (s *MailService) findEASServerIDByFreshSync(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	summary MessageSummary,
+) (string, bool, error) {
+	msgs, err := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, easFolderRemoteID(folder))
+	if err != nil {
+		return "", false, err
+	}
+	for _, cand := range msgs {
+		if !easSummaryMatchesFingerprint(cand, summary) {
+			continue
+		}
+		if sid := strings.TrimSpace(cand.RemoteID); sid != "" {
+			return sid, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// fetchEASBodyDirect 按 ServerId 拉取正文并在返回前校验内容归属；
+// 响应缺少身份字段时，先比对摘要预览，再通过一次目录刷新确认 ServerId 仍指向同一封邮件。
+func (s *MailService) fetchEASBodyDirect(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	easID string,
+	summary MessageSummary,
+	allowConfirm bool,
+) (RemoteBodyResult, error) {
+	endpoint := easEndpointForAccount(acc)
+	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	res, err := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, easFolderRemoteID(folder), summary.ID, easID, updater)
+	if err != nil {
+		return RemoteBodyResult{}, err
+	}
+	switch checkEASFetchedBodyOwnership(summary, res, false) {
+	case easOwnershipMismatch:
+		return RemoteBodyResult{}, errEASFetchedBodyMismatch
+	case easOwnershipMatched:
+		return res, nil
+	}
+	if !allowConfirm {
+		return res, nil
+	}
+	freshID, found, cErr := s.findEASServerIDByFreshSync(ctx, store, acc, easSecret, folder, summary)
+	if cErr == nil && found {
+		if freshID == strings.TrimSpace(easID) {
+			return res, nil
+		}
+		// 当前 ServerId 已指向别的邮件，改用目录刷新确认的新 ServerId 重取并再次校验归属
+		return s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, freshID, summary, false)
+	}
+	if cErr == nil {
+		return RemoteBodyResult{}, errEASFetchedBodyUnverified
+	}
+	// 服务端不支持或暂时无法刷新目录：无法进一步确认，保留旧行为直接返回（避免破坏缺省元数据的网关兼容性）
+	return res, nil
+}
+
+// fetchEASMessageBodyWithSelfHeal 拉取 EAS 正文：写缓存前校验返回内容归属，
+// 命中状态码 6/8（过期 ServerId）、内容归属不符或映射冲突时自动刷新目录映射或通过 Search LongId 自愈重试，绝不把错项正文挂到本地邮件。
 func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 	ctx context.Context,
 	store *MailStore,
@@ -4465,36 +4562,43 @@ func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 	easSecret AccountSecret,
 	summary MessageSummary,
 ) (RemoteBodyResult, error) {
-	endpoint := easEndpointForAccount(acc)
-	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
 	folder, easMsgID, resolveErr := s.resolveEASMessageTarget(ctx, store, acc, easSecret, summary)
 	if resolveErr == nil {
-		fldEASID := easFolderRemoteID(folder)
-		res, err := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldEASID, summary.ID, easMsgID, updater)
+		res, err := s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, easMsgID, summary, true)
 		if err == nil {
 			return res, nil
 		}
-		// 状态码 6 (Not found) / 8 (Object not found)：旧目录 SyncState 下的 ServerId 已失效，刷新该目录映射后立刻静默重试
-		if !strings.Contains(err.Error(), "状态码 6") && !strings.Contains(err.Error(), "状态码 8") {
+		staleStatus := strings.Contains(err.Error(), "状态码 6") || strings.Contains(err.Error(), "状态码 8")
+		ownershipErr := errors.Is(err, errEASFetchedBodyMismatch) || errors.Is(err, errEASFetchedBodyUnverified)
+		if !staleStatus && !ownershipErr {
 			return RemoteBodyResult{}, err
 		}
-		if page, pErr := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, updater); pErr == nil && len(page.Messages) > 0 {
-			_ = store.UpsertMessageSummariesDual(page.Messages, true)
+		lastErr := err
+		if ownershipErr {
+			_ = store.ClearMessageEASRemoteID(summary.ID, easMsgID)
+		}
+		// 状态码 6/8 或归属不符：刷新该目录映射后按新 ServerId 重试一次
+		if msgs, pErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, easFolderRemoteID(folder)); pErr == nil && len(msgs) > 0 {
 			if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
-				if newEASID := easMessageRemoteID(refreshed); newEASID != "" {
-					if res2, err2 := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldEASID, summary.ID, newEASID, updater); err2 == nil {
+				if newEASID := easMessageRemoteID(refreshed); newEASID != "" && newEASID != easMsgID {
+					if res2, err2 := s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, newEASID, refreshed, true); err2 == nil {
 						return res2, nil
+					} else {
+						if errors.Is(err2, errEASFetchedBodyMismatch) || errors.Is(err2, errEASFetchedBodyUnverified) {
+							_ = store.ClearMessageEASRemoteID(summary.ID, newEASID)
+						}
+						lastErr = err2
 					}
 				}
 			}
 		}
-		// 仍未定位（例如超出 30 天时间窗的历史邮件）：通过 Search(Mailbox) 换取持久 LongId 再拉正文
+		// 仍未定位（例如超出 30 天时间窗的历史邮件）：通过 Search(Mailbox) 换取持久 LongId 再拉正文并校验归属
 		if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
 			return res3, nil
 		}
-		return RemoteBodyResult{}, err
+		return RemoteBodyResult{}, lastErr
 	}
-	// 初始解析未找到 eas_remote_id 时也尝试 Search LongId 兜底
+	// 初始解析未找到可用 eas_remote_id（缺失或冲突）时也尝试 Search LongId 兜底
 	if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
 		return res3, nil
 	}
@@ -4528,12 +4632,16 @@ func (s *MailService) tryFetchEASBodyViaSearchLongID(
 			diff = -diff
 		}
 		matched := (wantGUID != "" && hGUID == wantGUID && diff <= 5000) ||
-			(diff <= 3000 && strings.EqualFold(h.SenderEmail, summary.SenderEmail) && strings.TrimSpace(h.Subject) == q)
+			(diff <= 3000 && strings.EqualFold(h.SenderEmail, summary.SenderEmail) && strings.TrimSpace(h.Subject) == q) ||
+			easSummaryMatchesFingerprint(h, summary)
 		if !matched || strings.TrimSpace(h.RemoteID) == "" {
 			continue
 		}
 		// LongId 模式传空 folderRemoteID
 		if res, bErr := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, "", summary.ID, h.RemoteID, updater); bErr == nil {
+			if checkEASFetchedBodyOwnership(summary, res, true) == easOwnershipMismatch {
+				continue
+			}
 			return res, true
 		}
 	}

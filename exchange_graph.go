@@ -58,6 +58,12 @@ type RemoteBodyResult struct {
 	Bcc         []EmailAddress
 	Attachments []AttachmentMeta
 	IsAutomated bool
+	// 以下字段仅 EAS ItemOperations 响应携带，用于写缓存前校验正文确实属于本地这封邮件。
+	Subject        string
+	SenderName     string
+	SenderEmail    string
+	ReceivedAt     int64
+	ConversationID string
 }
 
 // GraphClient 封装 Microsoft Graph 只读邮件同步与 OAuth 2.0 PKCE 认证。
@@ -1479,4 +1485,23 @@ func stripHTMLToPlainText(raw string) string {
 		}
 	}
 	return strings.Join(cleaned, "\n")
+}
+
+// normalizeComparableText 把正文/摘要归一化为可比较的小写单空格文本，用于跨 HTML/纯文本的归属校验。
+func normalizeComparableText(raw string) string {
+	plain := strings.ToLower(stripHTMLToPlainText(raw))
+	return strings.Join(strings.Fields(plain), " ")
+}
+
+// textContainsBodyPreview 判断正文是否包含本地 L1 摘要预览，作为 EAS 响应缺省身份字段时的兜底归属证据。
+func textContainsBodyPreview(bodyText, bodyHTML, preview string) bool {
+	p := normalizeComparableText(strings.TrimRight(strings.TrimSpace(preview), ".。…"))
+	if len([]rune(p)) < 8 {
+		return false
+	}
+	body := normalizeComparableText(bodyText)
+	if body == "" {
+		body = normalizeComparableText(bodyHTML)
+	}
+	return body != "" && strings.Contains(body, p)
 }
