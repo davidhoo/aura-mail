@@ -11,7 +11,7 @@ export default {
   bindings: "mygo.ts",
   out: "build",
   updates: {
-    publicKey: "088XH7MGBarqKt0vk3kr2vAWDROc+GLl7IjiKEaRTK4=",
+    publicKey: "AKWoZzL/E9qP9j27euGZpflM231QcJKFniRLry5DOCs=",
     github: "liuweifeng/aura-mail",
     tagPrefix: "v",
     changelog: "CHANGELOG.md",
