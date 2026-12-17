@@ -296,8 +296,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	if err := s.repairLegacyBodyCache(); err != nil {
 		return err
 	}
-	// 清理历史重复的 EAS ServerId 映射，冲突映射一律置空交由按需重新解析，避免后续再次命中错项
-	if err := s.clearDuplicateEASRemoteIDs(); err != nil {
+	// 冲突/重复的 EAS ServerId 映射：清空映射并按内容指纹重新匹配，同时失效受影响邮件的本地正文缓存
+	if err := s.repairEASRemoteIDCollisions(); err != nil {
 		return err
 	}
 
@@ -1746,10 +1746,11 @@ func (s *MailStore) backfillConversationGUIDs() {
 }
 
 // easStableRemoteKey 基于目录与不可变内容指纹生成稳定本地键，彻底免疫 EAS SyncKey=0 重拉时 ServerId (如 17:1 -> 17:2) 顺延移位。
-func easStableRemoteKey(folderID, convGUID string, receivedAt int64, senderEmail, subject string) string {
-	raw := fmt.Sprintf("%s|%s|%d|%s|%s",
+func easStableRemoteKey(folderID, convGUID, internetMessageID string, receivedAt int64, senderEmail, subject string) string {
+	raw := fmt.Sprintf("%s|%s|%s|%d|%s|%s",
 		strings.TrimSpace(folderID),
 		strings.ToLower(strings.TrimSpace(convGUID)),
+		normalizeMessageID(internetMessageID),
 		receivedAt/1000,
 		strings.ToLower(strings.TrimSpace(senderEmail)),
 		strings.TrimSpace(subject),
@@ -1912,22 +1913,121 @@ VALUES (?, ?, ?, ?, ?, ?, '')`, b.messageID, b.accountID, b.subject, b.senderNam
 	return nil
 }
 
-// clearDuplicateEASRemoteIDs 清理同账号同目录下被多条邮件共用的 eas_remote_id 映射。
-// EAS ServerId 会随同步窗口变化被复用，冲突映射无法判断归属，置空后由后续按需解析（指纹同步 / Search LongId）重新绑定。
-func (s *MailStore) clearDuplicateEASRemoteIDs() error {
-	_, err := s.db.Exec(`
-UPDATE messages SET eas_remote_id = ''
-WHERE eas_remote_id != '' AND id IN (
-	SELECT m.id FROM messages m
-	JOIN (
-		SELECT account_id, folder_id, eas_remote_id
-		FROM messages
-		WHERE eas_remote_id != ''
-		GROUP BY account_id, folder_id, eas_remote_id
-		HAVING COUNT(*) > 1
-	) d ON d.account_id = m.account_id AND d.folder_id = m.folder_id AND d.eas_remote_id = m.eas_remote_id
-)`)
+// InvalidateFolderEASRemoteIDs 在 EAS SyncKey 重置/重新全量同步时作废该账号目录内所有 ServerId 映射，
+// 随后由本次同步响应按同一指纹/Message-ID 重新绑定；ServerId 只在文件夹+同步状态内有意义。
+func (s *MailStore) InvalidateFolderEASRemoteIDs(accountID, folderID string) error {
+	accountID = strings.TrimSpace(accountID)
+	folderID = strings.TrimSpace(folderID)
+	if accountID == "" || folderID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE messages SET eas_remote_id = '' WHERE account_id = ? AND folder_id = ? AND eas_remote_id != ''`, accountID, folderID)
 	return err
+}
+
+// repairEASRemoteIDCollisions 按 Thunderbird Repair Folder 思路处理历史遗留的 EAS ServerId 冲突：
+// 检测同账号同目录内被多条邮件共用的 eas_remote_id → 清空冲突映射 → 失效受影响邮件的正文与附件缓存并入 FTS 去正文。
+// 下次打开或同步时再凭服务器元数据按 Message-ID/内容指纹重匹配，而不是继续沿用碰撞映射。
+func (s *MailStore) repairEASRemoteIDCollisions() error {
+	type easKey struct{ accountID, folderID, easID string }
+	rows, err := s.db.Query(`
+SELECT account_id, folder_id, eas_remote_id
+FROM messages
+WHERE eas_remote_id != ''
+GROUP BY account_id, folder_id, eas_remote_id
+HAVING COUNT(*) > 1`)
+	if err != nil {
+		return err
+	}
+	dups := map[easKey]bool{}
+	for rows.Next() {
+		var k easKey
+		if err := rows.Scan(&k.accountID, &k.folderID, &k.easID); err != nil {
+			rows.Close()
+			return err
+		}
+		dups[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(dups) == 0 {
+		return nil
+	}
+
+	type affectedMsg struct {
+		id          string
+		accountID   string
+		subject     string
+		senderName  string
+		senderEmail string
+		bodyPreview string
+	}
+	var affected []affectedMsg
+	mrows, err := s.db.Query(`
+SELECT id, account_id, folder_id, eas_remote_id, subject, sender_name, sender_email, body_preview
+FROM messages
+WHERE eas_remote_id != ''`)
+	if err != nil {
+		return err
+	}
+	for mrows.Next() {
+		var m affectedMsg
+		var folderID, easID string
+		if err := mrows.Scan(&m.id, &m.accountID, &folderID, &easID, &m.subject, &m.senderName, &m.senderEmail, &m.bodyPreview); err != nil {
+			mrows.Close()
+			return err
+		}
+		if dups[easKey{m.accountID, folderID, easID}] {
+			affected = append(affected, m)
+		}
+	}
+	if err := mrows.Err(); err != nil {
+		mrows.Close()
+		return err
+	}
+	mrows.Close()
+	if len(affected) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	purgeDirs := make([]string, 0, len(affected))
+	for _, m := range affected {
+		if _, err := tx.Exec(`UPDATE messages SET eas_remote_id = '', body_cached = 0 WHERE id = ?`, m.id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM message_bodies WHERE message_id = ?`, m.id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE message_id = ?`, m.id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
+VALUES (?, ?, ?, ?, ?, ?, '')`, m.id, m.accountID, m.subject, m.senderName, m.senderEmail, m.bodyPreview); err != nil {
+			return err
+		}
+		purgeDirs = append(purgeDirs, filepath.Join(s.attachmentDir, sanitizePathSegment(m.accountID), sanitizePathSegment(m.id)))
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, dir := range purgeDirs {
+		_ = os.RemoveAll(dir)
+	}
+	return nil
 }
 
 // HasConflictingEASRemoteID 判断同账号同目录下是否存在其他邮件占用了相同的 eas_remote_id。
@@ -2131,6 +2231,47 @@ WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
 		return ""
 	}
 
+	// RFC 5322 Message-ID 规范化（去尖括号与首尾空白）后作为跨协议首选匹配键；
+	// 同批次出现重复 Message-ID 时视为不可靠，退回内容指纹，避免弱键硬并。
+	midCounts := make(map[string]int, len(messages))
+	for _, m := range messages {
+		if mid := normalizeMessageID(m.InternetMessageID); mid != "" {
+			midCounts[mid]++
+		}
+	}
+	findMatchByMessageID := func(accID, folderID, rawMID string, onlyEASPrefix bool) string {
+		mid := normalizeMessageID(rawMID)
+		if mid == "" {
+			return ""
+		}
+		prefixFilter := ""
+		if onlyEASPrefix {
+			prefixFilter = " AND remote_id LIKE 'eas:%'"
+		}
+		rows, err := tx.Query(`
+SELECT id FROM messages
+WHERE account_id = ? AND folder_id = ?
+	AND internet_message_id != ''
+	AND trim(internet_message_id, ' <>') = ?`+prefixFilter+`
+LIMIT 2`, accID, folderID, mid)
+		if err != nil {
+			return ""
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return ""
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) == 1 {
+			return ids[0]
+		}
+		return ""
+	}
+
 	for _, m := range messages {
 		toJSON, _ := json.Marshal(nonNilAddresses(m.To))
 		ccJSON, _ := json.Marshal(nonNilAddresses(m.Cc))
@@ -2147,14 +2288,22 @@ WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
 		if src == "" {
 			src = "local"
 		}
+		normalizedMID := normalizeMessageID(m.InternetMessageID)
+		reliableMID := normalizedMID != "" && midCounts[normalizedMID] == 1
 
 		if viaEAS {
 			easID := strings.TrimSpace(m.EASRemoteID)
 			if easID == "" {
 				easID = strings.TrimSpace(m.RemoteID)
 			}
+			var existingID string
+			if reliableMID {
+				existingID = findMatchByMessageID(m.AccountID, m.FolderID, normalizedMID, false)
+			}
 			// 绝不单独用易变的 eas_remote_id (如 17:1) 匹配，强制在同 folder_id 下按内容指纹匹配，防止新邮件进来后序号顺延串台
-			existingID := findMatchByFingerprint(m.AccountID, m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject, false)
+			if existingID == "" {
+				existingID = findMatchByFingerprint(m.AccountID, m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject, false)
+			}
 			if existingID != "" {
 				if err := clearEASConflicts(m.AccountID, m.FolderID, easID, existingID); err != nil {
 					return inserted, err
@@ -2163,6 +2312,7 @@ WHERE account_id = ? AND folder_id = ? AND eas_remote_id = ? AND id != ?`,
 UPDATE messages
 SET eas_remote_id = ?,
 	conversation_guid = CASE WHEN conversation_guid = '' THEN ? ELSE conversation_guid END,
+	internet_message_id = CASE WHEN ? != '' THEN ? ELSE internet_message_id END,
 	to_json = CASE WHEN ? LIKE '%@%' AND to_json NOT LIKE '%@%' THEN ? ELSE to_json END,
 	cc_json = CASE WHEN ? LIKE '%@%' AND cc_json NOT LIKE '%@%' THEN ? ELSE cc_json END,
 	body_preview = CASE WHEN body_preview = '' AND ? != '' THEN ? ELSE body_preview END,
@@ -2174,13 +2324,13 @@ SET eas_remote_id = ?,
 	categories_json = CASE WHEN ? != '[]' THEN ? ELSE categories_json END,
 	meeting_json = CASE WHEN ? != '' THEN ? ELSE meeting_json END,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
-WHERE id = ?`, easID, convGUID, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON), m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.LocalStarred),
+WHERE id = ?`, easID, convGUID, m.InternetMessageID, m.InternetMessageID, string(toJSON), string(toJSON), string(ccJSON), string(ccJSON), m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.LocalStarred),
 					flagSt, flagSt, imp, imp, lastVerb, lastVerb, string(catsJSON), string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
 					return inserted, err
 				}
 				continue
 			}
-			newRemote := easStableRemoteKey(m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject)
+			newRemote := easStableRemoteKey(m.FolderID, convGUID, m.InternetMessageID, m.ReceivedAt, m.SenderEmail, m.Subject)
 			newID := messageLocalID(m.AccountID, newRemote)
 			var conflictID string
 			_ = tx.QueryRow(`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`, m.AccountID, newRemote).Scan(&conflictID)
@@ -2238,9 +2388,12 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				})
 			}
 		} else {
-			// EWS 同步：先查同 remote_id，未命中则在同目录下查外网 EAS 先收下的同指纹记录并原地升级其 EWS remote_id（保留原 id 与缓存）
+			// EWS 同步：先查同 remote_id；未命中再按规范化 RFC 5322 Message-ID 跨协议匹配，最后按同指纹升级外网 EAS 先收下的记录
 			var existingID string
 			_ = tx.QueryRow(`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? LIMIT 1`, m.AccountID, m.RemoteID).Scan(&existingID)
+			if existingID == "" && reliableMID {
+				existingID = findMatchByMessageID(m.AccountID, m.FolderID, normalizedMID, false)
+			}
 			if existingID == "" {
 				existingID = findMatchByFingerprint(m.AccountID, m.FolderID, convGUID, m.ReceivedAt, m.SenderEmail, m.Subject, true)
 			}

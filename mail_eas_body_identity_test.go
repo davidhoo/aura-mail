@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ type syntheticEASMessage struct {
 // syntheticEASBodyServer 模拟会复用 ServerId 的 ActiveSync 服务器：
 // itemByServerID 可故意让旧 ServerId 指向另一封邮件，用于验证正文归属校验与自愈路径。
 type syntheticEASBodyServer struct {
+	mu             sync.Mutex
 	syncAdds       []syntheticEASMessage
 	itemByServerID map[string]syntheticEASMessage
 	itemByLongID   map[string]syntheticEASMessage
@@ -43,6 +45,18 @@ type syntheticEASBodyServer struct {
 	itemCalls      atomic.Int32
 	searchCalls    atomic.Int32
 	syncCalls      atomic.Int32
+}
+
+func (c *syntheticEASBodyServer) setSyncAdds(adds []syntheticEASMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.syncAdds = append([]syntheticEASMessage(nil), adds...)
+}
+
+func (c *syntheticEASBodyServer) syncSnapshot() []syntheticEASMessage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]syntheticEASMessage(nil), c.syncAdds...)
 }
 
 func newSyntheticEASBodyServer(t *testing.T, cfg *syntheticEASBodyServer) *httptest.Server {
@@ -137,8 +151,9 @@ func newSyntheticEASBodyServer(t *testing.T, cfg *syntheticEASBodyServer) *httpt
 				))
 				return
 			}
-			adds := make([]*wbNode, 0, len(cfg.syncAdds))
-			for _, m := range cfg.syncAdds {
+			syncAdds := cfg.syncSnapshot()
+			adds := make([]*wbNode, 0, len(syncAdds))
+			for _, m := range syncAdds {
 				adds = append(adds, messageAddNode(m))
 			}
 			writeWB(wbElem(cpAirSync, "Sync",
@@ -680,5 +695,335 @@ func TestCachedBodyProvenanceMismatchInvalidatesCache(t *testing.T) {
 	}
 	if after, _ := store.GetMessageSummary(summary.ID); after.BodyCached {
 		t.Fatalf("失效后 body_cached 应清零")
+	}
+}
+
+// TestUpsertMessageSummariesDualPrefersNormalizedMessageIDForCrossProtocolMerge 回归补充要求：
+// EWS 与 EAS 跨协议识别同一封邮件时，规范化 RFC 5322 Message-ID 优先于内容指纹，合并后保留本地主键与正文缓存。
+func TestUpsertMessageSummariesDualPrefersNormalizedMessageIDForCrossProtocolMerge(t *testing.T) {
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+
+	accID := "acc-synth-mid-merge"
+	_ = store.UpsertAccount(Account{
+		ID: accID, Label: "合成测试邮箱", Email: "owner@example.org",
+		Provider: ProviderExchangeEWS, Endpoint: "https://ews.example.org/EWS/Exchange.asmx",
+		EASFallbackEndpoint: "https://eas.example.org/Microsoft-Server-ActiveSync", AuthMode: "basic",
+	})
+	folders, _ := store.UpsertFoldersDual(accID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true)
+	inbox := folders[0]
+	t1 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Minute) // 超出指纹时间容差，只能靠 Message-ID 命中
+
+	// 外网 EAS 先收到的邮件：本地 remote_id 为稳定内容指纹
+	if err := store.UpsertMessageSummariesDual([]MessageSummary{{
+		AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:1",
+		ConversationID:    "11111111111111111111111111111111",
+		InternetMessageID: "<synthetic-mid-a@example.org>",
+		Subject:           "合成标题甲", SenderName: "发件人甲", SenderEmail: "sender-a@example.org",
+		ReceivedAt: t1.UnixMilli(), BodyPreview: "合成正文甲",
+	}}, true); err != nil {
+		t.Fatalf("写入 EAS 邮件失败：%v", err)
+	}
+	beforeList, _ := store.ListMessages(MessageListQuery{AccountID: accID, View: "inbox"})
+	if len(beforeList) != 1 || !strings.HasPrefix(beforeList[0].RemoteID, "eas:") {
+		t.Fatalf("EAS 邮件应以稳定指纹存储：%+v", beforeList)
+	}
+	originalID := beforeList[0].ID
+	if err := store.SaveCachedBody(originalID, "text", "", "合成正文甲", 10); err != nil {
+		t.Fatalf("写入正文缓存失败：%v", err)
+	}
+
+	// 连上 VPN 后 EWS 再同步到同一封邮件：标题/时间与会话元数据均变化，但 Message-ID 相同（无尖括号）
+	if err := store.UpsertMessageSummariesDual([]MessageSummary{{
+		AccountID: accID, FolderID: inbox.ID, RemoteID: "AAMkADcx-synthetic-ews-a",
+		ConversationID:    "different-conversation-id",
+		InternetMessageID: "synthetic-mid-a@example.org",
+		Subject:           "合成标题甲-更新", SenderName: "发件人甲", SenderEmail: "sender-a@example.org",
+		ReceivedAt: t2.UnixMilli(),
+	}}, false); err != nil {
+		t.Fatalf("EWS 合并失败：%v", err)
+	}
+	afterList, _ := store.ListMessages(MessageListQuery{AccountID: accID, View: "inbox"})
+	if len(afterList) != 1 {
+		t.Fatalf("相同 Message-ID 应合并为同一行，实际 %d：%+v", len(afterList), afterList)
+	}
+	merged := afterList[0]
+	if merged.ID != originalID || merged.RemoteID != "AAMkADcx-synthetic-ews-a" {
+		t.Fatalf("合并应保留本地稳定主键并升级 EWS ItemId，实际 id=%q remote=%q", merged.ID, merged.RemoteID)
+	}
+	if _, _, text, ok, _ := store.GetCachedBody(originalID); !ok || text != "合成正文甲" {
+		t.Fatalf("合并后应保留已有正文缓存，ok=%v text=%q", ok, text)
+	}
+}
+
+// TestUpsertMessageSummariesDualDuplicateMessageIDFallsBackToFingerprint 回归补充要求：
+// Message-ID 本地重复或同批次重复时不可靠，必须退回内容指纹，既不能按弱键硬并，也不能把不同邮件合二为一。
+func TestUpsertMessageSummariesDualDuplicateMessageIDFallsBackToFingerprint(t *testing.T) {
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+
+	accID := "acc-synth-mid-dup"
+	_ = store.UpsertAccount(Account{
+		ID: accID, Label: "合成测试邮箱", Email: "owner@example.org",
+		Provider: ProviderExchangeEWS, Endpoint: "https://ews.example.org/EWS/Exchange.asmx",
+		EASFallbackEndpoint: "https://eas.example.org/Microsoft-Server-ActiveSync", AuthMode: "basic",
+	})
+	folders, _ := store.UpsertFoldersDual(accID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true)
+	inbox := folders[0]
+	t1 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+
+	// 两条不同邮件误带相同 Message-ID：指纹不同，应各自入库为 2 行
+	if err := store.UpsertMessageSummariesDual([]MessageSummary{
+		{
+			AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:1",
+			ConversationID:    "11111111111111111111111111111111",
+			InternetMessageID: "<dup-mid@example.org>",
+			Subject:           "合成标题甲", SenderEmail: "sender-a@example.org", ReceivedAt: t1.UnixMilli(),
+		},
+		{
+			AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:2",
+			ConversationID:    "22222222222222222222222222222222",
+			InternetMessageID: "<dup-mid@example.org>",
+			Subject:           "合成标题乙", SenderEmail: "sender-b@example.org", ReceivedAt: t2.UnixMilli(),
+		},
+	}, true); err != nil {
+		t.Fatalf("写入重复 Message-ID 邮件失败：%v", err)
+	}
+	firstList, _ := store.ListMessages(MessageListQuery{AccountID: accID, View: "inbox"})
+	if len(firstList) != 2 {
+		t.Fatalf("重复 Message-ID 的不同邮件不应被合并，期望 2 行实际 %d：%+v", len(firstList), firstList)
+	}
+	var idA, idB string
+	for _, m := range firstList {
+		if m.Subject == "合成标题甲" {
+			idA = m.ID
+		}
+		if m.Subject == "合成标题乙" {
+			idB = m.ID
+		}
+	}
+
+	// 本地已有两条相同 Message-ID 时，新同步邮件即使携带该 Message-ID，也只能按内容指纹命中其中一条
+	if err := store.UpsertMessageSummariesDual([]MessageSummary{{
+		AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:3",
+		ConversationID:    "11111111111111111111111111111111",
+		InternetMessageID: "dup-mid@example.org",
+		Subject:           "合成标题甲", SenderEmail: "sender-a@example.org", ReceivedAt: t1.UnixMilli(),
+	}}, true); err != nil {
+		t.Fatalf("写入重复 Message-ID 更新失败：%v", err)
+	}
+	secondList, _ := store.ListMessages(MessageListQuery{AccountID: accID, View: "inbox"})
+	if len(secondList) != 2 {
+		t.Fatalf("重复 Message-ID 场景不得新增或合并行，期望 2 行实际 %d", len(secondList))
+	}
+	if got, _ := store.GetMessageSummary(idA); got.EASRemoteID != "17:3" {
+		t.Fatalf("内容指纹命中的邮件甲应更新映射为 17:3，实际 %q", got.EASRemoteID)
+	}
+	if got, _ := store.GetMessageSummary(idB); got.EASRemoteID != "17:2" {
+		t.Fatalf("邮件乙不应被重复 Message-ID 误合并，实际映射 %q", got.EASRemoteID)
+	}
+
+	// 同批次两条新邮件共用同一 Message-ID：Message-ID 视为不可靠，按指纹分别插入
+	if err := store.UpsertMessageSummariesDual([]MessageSummary{
+		{
+			AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:7",
+			ConversationID:    "33333333333333333333333333333333",
+			InternetMessageID: "<same-batch-dup@example.org>",
+			Subject:           "合成标题丙", SenderEmail: "sender-c@example.org", ReceivedAt: t1.UnixMilli(),
+		},
+		{
+			AccountID: accID, FolderID: inbox.ID, EASRemoteID: "17:8",
+			ConversationID:    "44444444444444444444444444444444",
+			InternetMessageID: "<same-batch-dup@example.org>",
+			Subject:           "合成标题丁", SenderEmail: "sender-d@example.org", ReceivedAt: t2.UnixMilli(),
+		},
+	}, true); err != nil {
+		t.Fatalf("写入同批次重复 Message-ID 失败：%v", err)
+	}
+	finalList, _ := store.ListMessages(MessageListQuery{AccountID: accID, View: "inbox"})
+	if len(finalList) != 4 {
+		t.Fatalf("同批次重复 Message-ID 的两封不同邮件应各自入库，期望 4 行实际 %d", len(finalList))
+	}
+}
+
+// TestCheckFetchedBodyOwnershipPrefersMessageID 验证按协议 ID 取回正文后的归属校验：
+// Message-ID 一致且无头部冲突时优先判归属；Message-ID 不一致直接拒绝；缺失时退回内容指纹。
+func TestCheckFetchedBodyOwnershipPrefersMessageID(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC).UnixMilli()
+	summary := MessageSummary{
+		InternetMessageID: "<mid-a@example.org>",
+		Subject:           "合成标题甲",
+		SenderEmail:       "sender-a@example.org",
+		ReceivedAt:        t0,
+	}
+	base := RemoteBodyResult{
+		InternetMessageID: "mid-a@example.org",
+		Subject:           "合成标题甲",
+		SenderEmail:       "sender-a@example.org",
+		ReceivedAt:        t0 + 2000,
+	}
+	if got := checkFetchedBodyOwnership(summary, base, false); got != easOwnershipMatched {
+		t.Fatalf("Message-ID 规范化一致应判定归属匹配，实际 %v", got)
+	}
+	wrongMID := base
+	wrongMID.InternetMessageID = "mid-b@example.org"
+	if got := checkFetchedBodyOwnership(summary, wrongMID, false); got != easOwnershipMismatch {
+		t.Fatalf("Message-ID 不一致应判定归属失配，实际 %v", got)
+	}
+	conflictSubject := base
+	conflictSubject.Subject = "合成标题不同"
+	if got := checkFetchedBodyOwnership(summary, conflictSubject, false); got != easOwnershipMismatch {
+		t.Fatalf("Message-ID 相同但标题冲突仍应拒绝，实际 %v", got)
+	}
+	noMID := base
+	noMID.InternetMessageID = ""
+	if got := checkFetchedBodyOwnership(summary, noMID, false); got != easOwnershipMatched {
+		t.Fatalf("Message-ID 缺失时应退回指纹匹配，实际 %v", got)
+	}
+}
+
+// TestEASSyncKeyResetInvalidatesOldServerIDsAndRemapsByFingerprint 回归补充要求：
+// EAS 每次 SyncKey=0 重同步先作废旧 eas_remote_id，再按服务器元数据+内容指纹重映射；
+// 纯 EAS 邮件的本地主键来自稳定内容指纹，不来自协议 ServerId。
+func TestEASSyncKeyResetInvalidatesOldServerIDsAndRemapsByFingerprint(t *testing.T) {
+	dateA := "2026-12-15T10:00:00.000Z"
+	dateB := "2026-12-14T09:00:00.000Z"
+	cfg := &syntheticEASBodyServer{syncAdds: []syntheticEASMessage{
+		syntheticBodyMessage("17:1", "合成标题甲", `"发件人甲" <sender-a@example.org>`, dateA, "11111111111111111111111111111111", ""),
+	}}
+	server := newSyntheticEASBodyServer(t, cfg)
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+	acc := Account{ID: "acc-synth-eas-reset", Label: "合成测试邮箱", Email: "owner@example.org", Provider: ProviderExchangeEAS, Endpoint: server.URL, AuthMode: "eas-basic", SyncWindowDays: 30, MaxBodyCacheMB: 10}
+	_ = store.UpsertAccount(acc)
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	_ = creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "eas-basic", Username: "owner@example.org", Password: "anon-pass", DeviceID: "APPLSYNTHETICDEVICE000001", ProtocolVersion: "14.1", PolicyKey: "PK-SYNTH"})
+	folders, _ := store.UpsertFoldersDual(acc.ID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true)
+	inbox := folders[0]
+	svc := &MailService{store: store, creds: creds, easClient: newEASClient(server.Client())}
+
+	if _, err := svc.SyncFolder(context.Background(), acc.ID, inbox.ID); err != nil {
+		t.Fatalf("首次 EAS 同步失败：%v", err)
+	}
+	first, _ := store.ListMessages(MessageListQuery{AccountID: acc.ID, View: "inbox"})
+	if len(first) != 1 || first[0].EASRemoteID != "17:1" {
+		t.Fatalf("首次同步应写入 1 封邮件并映射 17:1：%+v", first)
+	}
+	if !strings.HasPrefix(first[0].RemoteID, "eas:") || first[0].ID == messageLocalID(acc.ID, "17:1") {
+		t.Fatalf("EAS 邮件本地 remote_id/主键必须由客户端稳定指纹生成而非协议 ServerId：id=%q remote=%q", first[0].ID, first[0].RemoteID)
+	}
+	idA := first[0].ID
+
+	// 服务端 SyncKey 重置重编号：原邮件甲改为 17:9，新邮件乙复用 17:1
+	cfg.setSyncAdds([]syntheticEASMessage{
+		syntheticBodyMessage("17:9", "合成标题甲", `"发件人甲" <sender-a@example.org>`, dateA, "11111111111111111111111111111111", ""),
+		syntheticBodyMessage("17:1", "合成标题乙", `"发件人乙" <sender-b@example.org>`, dateB, "22222222222222222222222222222222", ""),
+	})
+	if _, err := svc.SyncFolder(context.Background(), acc.ID, inbox.ID); err != nil {
+		t.Fatalf("重编号后 EAS 同步失败：%v", err)
+	}
+	second, _ := store.ListMessages(MessageListQuery{AccountID: acc.ID, View: "inbox"})
+	if len(second) != 2 {
+		t.Fatalf("重编号后应保留原邮件并新增另一封，期望 2 行实际 %d：%+v", len(second), second)
+	}
+	var idB string
+	for _, m := range second {
+		switch m.Subject {
+		case "合成标题甲":
+			if m.ID != idA || m.EASRemoteID != "17:9" {
+				t.Fatalf("原邮件甲应按指纹重映射到 17:9 且保持本地主键，实际 id=%q eas=%q", m.ID, m.EASRemoteID)
+			}
+		case "合成标题乙":
+			idB = m.ID
+			if m.EASRemoteID != "17:1" {
+				t.Fatalf("新邮件乙应映射到 17:1，实际 %q", m.EASRemoteID)
+			}
+		}
+	}
+	if idB == "" || idB == idA {
+		t.Fatalf("新邮件应使用独立本地主键：idA=%q idB=%q", idA, idB)
+	}
+
+	// 再次 SyncKey 重置后，页面外的旧邮件不得继续沿用上一同步状态的 ServerId
+	cfg.setSyncAdds([]syntheticEASMessage{
+		syntheticBodyMessage("17:2", "合成标题乙", `"发件人乙" <sender-b@example.org>`, dateB, "22222222222222222222222222222222", ""),
+	})
+	if _, err := svc.SyncFolder(context.Background(), acc.ID, inbox.ID); err != nil {
+		t.Fatalf("再次重置后 EAS 同步失败：%v", err)
+	}
+	afterA, _ := store.GetMessageSummary(idA)
+	afterB, _ := store.GetMessageSummary(idB)
+	if afterA.EASRemoteID != "" {
+		t.Fatalf("SyncKey 重置后页面外旧邮件的 ServerId 映射应失效，实际 %q", afterA.EASRemoteID)
+	}
+	if afterB.EASRemoteID != "17:2" {
+		t.Fatalf("页面内邮件乙应按指纹重映射为 17:2，实际 %q", afterB.EASRemoteID)
+	}
+}
+
+// TestRepairEASRemoteIDCollisionsInvalidatesVerifiedBodies 回归补充要求（Thunderbird Repair Folder 思路）：
+// 检测 eas_remote_id 重复 → 清理该目录冲突映射 → 失效/清理受影响邮件正文与附件缓存；非冲突邮件缓存不受影响。
+func TestRepairEASRemoteIDCollisionsInvalidatesVerifiedBodies(t *testing.T) {
+	dir := t.TempDir()
+	store, err := openMailStore(dir)
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	acc := Account{ID: "acc-synth-repair", Label: "合成测试邮箱", Email: "owner@example.org", Provider: ProviderExchangeEAS, Endpoint: "https://eas.example.org/Microsoft-Server-ActiveSync", AuthMode: "eas-basic"}
+	_ = store.UpsertAccount(acc)
+	folders, _ := store.UpsertFoldersDual(acc.ID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true)
+	inbox := folders[0]
+	baseTime := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	msgs := []MessageSummary{
+		{ID: "msg-repair-a", AccountID: acc.ID, FolderID: inbox.ID, RemoteID: "eas:111111111111111111111111", EASRemoteID: "17:1", Subject: "合成标题甲", SenderEmail: "sender-a@example.org", ReceivedAt: baseTime.UnixMilli()},
+		{ID: "msg-repair-b", AccountID: acc.ID, FolderID: inbox.ID, RemoteID: "eas:222222222222222222222222", EASRemoteID: "17:1", Subject: "合成标题乙", SenderEmail: "sender-b@example.org", ReceivedAt: baseTime.Add(time.Hour).UnixMilli()},
+		{ID: "msg-repair-c", AccountID: acc.ID, FolderID: inbox.ID, RemoteID: "eas:333333333333333333333333", EASRemoteID: "17:9", Subject: "合成标题丙", SenderEmail: "sender-c@example.org", ReceivedAt: baseTime.Add(2 * time.Hour).UnixMilli()},
+	}
+	if err := store.UpsertMessageSummaries(msgs); err != nil {
+		t.Fatalf("写入待修复邮件失败：%v", err)
+	}
+	_ = store.SaveCachedBody("msg-repair-a", "text", "", "独有正文词甲", 10)
+	_ = store.SaveCachedBody("msg-repair-b", "text", "", "独有正文词乙", 10)
+	_ = store.SaveCachedBody("msg-repair-c", "text", "", "独有正文词丙", 10)
+	_ = store.UpsertAttachments("msg-repair-a", []AttachmentMeta{{ID: "att-repair-a", MessageID: "msg-repair-a", RemoteID: "17:1:0", Name: "合成附件甲.txt"}})
+	_ = store.Close()
+
+	reopened, err := openMailStore(dir)
+	if err != nil {
+		t.Fatalf("重新打开数据库失败：%v", err)
+	}
+	defer reopened.Close()
+	for _, id := range []string{"msg-repair-a", "msg-repair-b"} {
+		if _, _, _, ok, _ := reopened.GetCachedBody(id); ok {
+			t.Fatalf("冲突邮件 %s 的现有版本正文缓存也应失效", id)
+		}
+		got, _ := reopened.GetMessageSummary(id)
+		if got.EASRemoteID != "" || got.BodyCached {
+			t.Fatalf("冲突邮件 %s 应清空 ServerId 与 body_cached，实际 eas=%q cached=%v", id, got.EASRemoteID, got.BodyCached)
+		}
+	}
+	if atts, _ := reopened.ListAttachments("msg-repair-a"); len(atts) != 0 {
+		t.Fatalf("冲突邮件附件缓存应清理：%+v", atts)
+	}
+	if hits, _ := reopened.SearchLocal(acc.ID, "独有正文词甲", 10); len(hits) != 0 {
+		t.Fatalf("冲突邮件 FTS 正文索引应清空，实际：%+v", hits)
+	}
+	if _, _, textC, ok, _ := reopened.GetCachedBody("msg-repair-c"); !ok || textC != "独有正文词丙" {
+		t.Fatalf("非冲突邮件正文缓存应保留，ok=%v text=%q", ok, textC)
+	}
+	if gotC, _ := reopened.GetMessageSummary("msg-repair-c"); gotC.EASRemoteID != "17:9" || !gotC.BodyCached {
+		t.Fatalf("非冲突邮件映射与缓存状态不应受影响：%+v", gotC)
 	}
 }

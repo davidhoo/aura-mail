@@ -59,11 +59,12 @@ type RemoteBodyResult struct {
 	Attachments []AttachmentMeta
 	IsAutomated bool
 	// 以下字段仅 EAS ItemOperations 响应携带，用于写缓存前校验正文确实属于本地这封邮件。
-	Subject        string
-	SenderName     string
-	SenderEmail    string
-	ReceivedAt     int64
-	ConversationID string
+	InternetMessageID string
+	Subject           string
+	SenderName        string
+	SenderEmail       string
+	ReceivedAt        int64
+	ConversationID    string
 }
 
 // GraphClient 封装 Microsoft Graph 只读邮件同步与 OAuth 2.0 PKCE 认证。
@@ -476,11 +477,16 @@ func (c *GraphClient) FetchMessageBody(ctx context.Context, baseEndpoint, messag
 	if err != nil {
 		return RemoteBodyResult{}, err
 	}
-	msgURL := fmt.Sprintf("%s/me/messages/%s?$select=id,body,hasAttachments,internetMessageHeaders,toRecipients,ccRecipients,bccRecipients", base, url.PathEscape(remoteID))
+	msgURL := fmt.Sprintf("%s/me/messages/%s?$select=id,body,hasAttachments,internetMessageHeaders,internetMessageId,subject,from,receivedDateTime,conversationId,toRecipients,ccRecipients,bccRecipients", base, url.PathEscape(remoteID))
 
 	var rawMsg struct {
-		ID   string `json:"id"`
-		Body struct {
+		ID                string         `json:"id"`
+		InternetMessageID string         `json:"internetMessageId"`
+		Subject           string         `json:"subject"`
+		From              graphRecipient `json:"from"`
+		ReceivedDateTime  string         `json:"receivedDateTime"`
+		ConversationID    string         `json:"conversationId"`
+		Body              struct {
 			ContentType string `json:"contentType"`
 			Content     string `json:"content"`
 		} `json:"body"`
@@ -506,11 +512,17 @@ func (c *GraphClient) FetchMessageBody(ctx context.Context, baseEndpoint, messag
 	}
 
 	res := RemoteBodyResult{
-		To:          convertGraphRecipients(rawMsg.ToRecipients),
-		Cc:          convertGraphRecipients(rawMsg.CcRecipients),
-		Bcc:         convertGraphRecipients(rawMsg.BccRecipients),
-		Attachments: []AttachmentMeta{},
-		IsAutomated: detectAutomatedByHeaders(headerMap),
+		To:                convertGraphRecipients(rawMsg.ToRecipients),
+		Cc:                convertGraphRecipients(rawMsg.CcRecipients),
+		Bcc:               convertGraphRecipients(rawMsg.BccRecipients),
+		Attachments:       []AttachmentMeta{},
+		IsAutomated:       detectAutomatedByHeaders(headerMap),
+		InternetMessageID: strings.TrimSpace(rawMsg.InternetMessageID),
+		Subject:           strings.TrimSpace(rawMsg.Subject),
+		SenderName:        strings.TrimSpace(rawMsg.From.EmailAddress.Name),
+		SenderEmail:       strings.TrimSpace(rawMsg.From.EmailAddress.Address),
+		ReceivedAt:        parseRFC3339Millis(rawMsg.ReceivedDateTime),
+		ConversationID:    strings.TrimSpace(rawMsg.ConversationID),
 	}
 	if strings.EqualFold(rawMsg.Body.ContentType, "html") {
 		res.BodyType = "html"

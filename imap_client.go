@@ -1055,6 +1055,7 @@ func (c *IMAPClient) FetchMessageBody(ctx context.Context, auth IMAPAuth, messag
 		uidSet := imap.UIDSetNum(imap.UID(uid))
 		msgs, err := cl.Fetch(uidSet, &imap.FetchOptions{
 			UID:           true,
+			InternalDate:  true,
 			Envelope:      true,
 			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
 			BodySection:   []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, Peek: true}},
@@ -1070,9 +1071,37 @@ func (c *IMAPClient) FetchMessageBody(ctx context.Context, auth IMAPAuth, messag
 			out.To = imapAddressesToEmail(m.Envelope.To)
 			out.Cc = imapAddressesToEmail(m.Envelope.Cc)
 			out.Bcc = imapAddressesToEmail(m.Envelope.Bcc)
+			out.Subject = strings.TrimSpace(m.Envelope.Subject)
+			out.InternetMessageID = bracketMessageID(m.Envelope.MessageID)
+			from := imapAddressesToEmail(m.Envelope.From)
+			if len(from) == 0 {
+				from = imapAddressesToEmail(m.Envelope.Sender)
+			}
+			if len(from) > 0 {
+				out.SenderName = strings.TrimSpace(from[0].Name)
+				out.SenderEmail = strings.TrimSpace(from[0].Email)
+			}
+			received := m.InternalDate
+			if received.IsZero() {
+				received = m.Envelope.Date
+			}
+			if !received.IsZero() {
+				out.ReceivedAt = received.UnixMilli()
+			}
 		}
+		var headers map[string]string
 		if len(m.BodySection) > 0 {
-			out.IsAutomated = detectAutomatedByHeaders(parseIMAPHeaderFields(m.BodySection[0].Bytes))
+			headers = parseIMAPHeaderFields(m.BodySection[0].Bytes)
+			out.IsAutomated = detectAutomatedByHeaders(headers)
+			if m.Envelope != nil {
+				out.ConversationID = imapConversationID(parseMessageIDList(headers["references"]), m.Envelope.InReplyTo, m.Envelope.MessageID)
+			}
+			if out.InternetMessageID == "" {
+				out.InternetMessageID = bracketMessageID(headers["message-id"])
+			}
+			if out.Subject == "" {
+				out.Subject = strings.TrimSpace(headers["subject"])
+			}
 		}
 
 		layout := analyzeIMAPBodyStructure(m.BodyStructure)

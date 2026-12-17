@@ -109,6 +109,12 @@ func hasEASFallback(acc Account) bool {
 	return acc.Provider == ProviderExchangeEWS && strings.TrimSpace(acc.EASFallbackEndpoint) != ""
 }
 
+// shouldUseDualMessageStore 判断本次同步是否应走稳定本地键 + 内容指纹/Message-ID 合并的邮件入库路径。
+// 纯 EAS 账号与走 EAS 通道的 EWS 账号均不得把易变的 ServerId 当作邮件本地主键。
+func shouldUseDualMessageStore(acc Account, viaEAS bool) bool {
+	return acc.Provider == ProviderExchangeEAS || viaEAS || hasEASFallback(acc)
+}
+
 // ensureEASSecretReady 确保双通道账号的钥匙串凭据中包含固定的 iPad DeviceId 与协议版本。
 func (s *MailService) ensureEASSecretReady(acc Account, secret AccountSecret) AccountSecret {
 	changed := false
@@ -187,19 +193,22 @@ const (
 	easOwnershipMismatch
 )
 
-// easFetchedBodyHasIdentityMetadata 判断 EAS ItemOperations 响应是否携带可用于归属校验的邮件身份字段。
-func easFetchedBodyHasIdentityMetadata(res RemoteBodyResult) bool {
-	return strings.TrimSpace(res.Subject) != "" ||
+// fetchedBodyHasIdentityMetadata 判断正文响应是否携带可用于归属校验的邮件身份字段。
+func fetchedBodyHasIdentityMetadata(res RemoteBodyResult) bool {
+	return normalizeMessageID(res.InternetMessageID) != "" ||
+		strings.TrimSpace(res.Subject) != "" ||
 		strings.TrimSpace(res.SenderEmail) != "" ||
 		res.ReceivedAt > 0 ||
 		strings.TrimSpace(res.ConversationID) != ""
 }
 
-// checkEASFetchedBodyOwnership 校验 EAS 取回的正文/附件是否确实属于 summary 对应的邮件。
-// 不单独信任 eas_remote_id：响应带身份字段时必须与本地摘要的标题/发件人/时间/会话一致，
-// 缺省身份字段时退化为摘要预览比对；仍无法判断则返回 Unknown 交由调用方刷新映射或走 Search LongId 复核。
-func checkEASFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) easOwnershipStatus {
-	if !easFetchedBodyHasIdentityMetadata(res) {
+// checkFetchedBodyOwnership 校验按协议 ID 取回的正文/附件是否确实属于 summary 对应的邮件。
+// 不单独信任协议 ID（EAS ServerId / EWS ItemId / IMAP UID）：
+// 1) 双方都有 RFC 5322 Message-ID 时优先比对（规范化去尖括号与空白）；
+// 2) 缺失/不一致时再比对标题、发件人、时间与会话 GUID 内容指纹；
+// 3) 缺省身份字段时退化为摘要预览比对；仍无法判断返回 Unknown 交由调用方刷新映射或走 Search LongId 复核。
+func checkFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) easOwnershipStatus {
+	if !fetchedBodyHasIdentityMetadata(res) {
 		if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
 			return easOwnershipMatched
 		}
@@ -209,6 +218,11 @@ func checkEASFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, 
 		return easOwnershipUnknown
 	}
 
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	resMID := normalizeMessageID(res.InternetMessageID)
+	if sumMID != "" && resMID != "" && sumMID != resMID {
+		return easOwnershipMismatch
+	}
 	sumSubject := strings.TrimSpace(summary.Subject)
 	resSubject := strings.TrimSpace(res.Subject)
 	if sumSubject != "" && resSubject != "" && !strings.EqualFold(sumSubject, resSubject) {
@@ -230,6 +244,9 @@ func checkEASFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, 
 		return easOwnershipMismatch
 	}
 
+	if sumMID != "" && resMID != "" && sumMID == resMID {
+		return easOwnershipMatched
+	}
 	subjectEqual := sumSubject != "" && resSubject != "" && strings.EqualFold(sumSubject, resSubject)
 	senderEqual := sumSender != "" && resSender != "" && sumSender == resSender
 	if sumGUID != "" && resGUID != "" && sumGUID == resGUID {
@@ -252,8 +269,14 @@ func checkEASFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, 
 	return easOwnershipUnknown
 }
 
-// easSummaryMatchesFingerprint 按与 UpsertMessageSummariesDual 一致的内容指纹判断两条 EAS 摘要是否同一封邮件。
+// easSummaryMatchesFingerprint 按与 UpsertMessageSummariesDual 一致的规则判断两条摘要是否同一封邮件：
+// 双方都有 RFC 5322 Message-ID 时优先按规范化 Message-ID 比对；缺失时退回内容指纹。
 func easSummaryMatchesFingerprint(candidate, summary MessageSummary) bool {
+	candMID := normalizeMessageID(candidate.InternetMessageID)
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	if candMID != "" && sumMID != "" {
+		return candMID == sumMID
+	}
 	candGUID := effectiveConversationGUID(candidate.ConversationGUID, candidate.ConversationID)
 	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
 	senderEqual := strings.EqualFold(strings.TrimSpace(candidate.SenderEmail), strings.TrimSpace(summary.SenderEmail))

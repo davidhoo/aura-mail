@@ -375,6 +375,11 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 			`<t:FieldURI FieldURI="item:Body"/>`+
 			`<t:FieldURI FieldURI="item:Attachments"/>`+
 			`<t:FieldURI FieldURI="item:InternetMessageHeaders"/>`+
+			`<t:FieldURI FieldURI="item:Subject"/>`+
+			`<t:FieldURI FieldURI="item:DateTimeReceived"/>`+
+			`<t:FieldURI FieldURI="message:InternetMessageId"/>`+
+			`<t:FieldURI FieldURI="message:From"/>`+
+			`<t:FieldURI FieldURI="message:ConversationId"/>`+
 			`<t:FieldURI FieldURI="message:ToRecipients"/>`+
 			`<t:FieldURI FieldURI="message:CcRecipients"/>`+
 			`<t:FieldURI FieldURI="message:BccRecipients"/>`+
@@ -394,6 +399,18 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 		EmailAddress string `xml:"EmailAddress"`
 	}
 	type ewsBodyItem struct {
+		ItemID struct {
+			ID string `xml:"Id,attr"`
+		} `xml:"ItemId"`
+		Subject           string `xml:"Subject"`
+		InternetMessageID string `xml:"InternetMessageId"`
+		DateTimeReceived  string `xml:"DateTimeReceived"`
+		ConversationID    struct {
+			ID string `xml:"Id,attr"`
+		} `xml:"ConversationId"`
+		From struct {
+			Mailbox ewsMailboxXML `xml:"Mailbox"`
+		} `xml:"From"`
 		Body struct {
 			BodyType string `xml:"BodyType,attr"`
 			Content  string `xml:",chardata"`
@@ -488,11 +505,17 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 		return out
 	}
 	res := RemoteBodyResult{
-		To:          convertEWSMailboxes(m.ToRecipients.Mailbox),
-		Cc:          convertEWSMailboxes(m.CcRecipients.Mailbox),
-		Bcc:         convertEWSMailboxes(m.BccRecipients.Mailbox),
-		Attachments: make([]AttachmentMeta, 0, len(m.Attachments.FileAttachment)),
-		IsAutomated: detectAutomatedByHeaders(headerMap),
+		To:                convertEWSMailboxes(m.ToRecipients.Mailbox),
+		Cc:                convertEWSMailboxes(m.CcRecipients.Mailbox),
+		Bcc:               convertEWSMailboxes(m.BccRecipients.Mailbox),
+		Attachments:       make([]AttachmentMeta, 0, len(m.Attachments.FileAttachment)),
+		IsAutomated:       detectAutomatedByHeaders(headerMap),
+		InternetMessageID: strings.TrimSpace(m.InternetMessageID),
+		Subject:           strings.TrimSpace(m.Subject),
+		SenderName:        strings.TrimSpace(m.From.Mailbox.Name),
+		SenderEmail:       strings.TrimSpace(m.From.Mailbox.EmailAddress),
+		ReceivedAt:        parseRFC3339Millis(m.DateTimeReceived),
+		ConversationID:    strings.TrimSpace(m.ConversationID.ID),
 	}
 	if strings.EqualFold(m.Body.BodyType, "HTML") {
 		res.BodyType = "html"
