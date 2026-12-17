@@ -721,6 +721,10 @@ export interface UpdateStatus {
   rolledBack?: string;
   /** InstalledVersion 非空表示新版本已下载并通过签名校验，等待重启生效。 */
   installedVersion?: string;
+  /** PendingRelease 表示 GitHub 上已有比当前版本更新的正式版本标签，但更新清单暂不可达（可能仍在发布中）。 */
+  pendingRelease?: boolean;
+  /** LatestVersion 是回退查询 GitHub Releases 得到的最新正式版本（不含 v 前缀）。 */
+  latestVersion?: string;
 }
 
 /** UpdateSyncPolicyInput 用于更新账号的滑动同步时间窗与正文 LRU 缓存上限。 */

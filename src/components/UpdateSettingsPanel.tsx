@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo } from 'react';
 import {
   CheckCircle2,
+  Clock,
   Download,
   ExternalLink,
   Loader2,
@@ -110,6 +111,16 @@ export const UpdateSettingsPanel: React.FC<UpdateSettingsPanelProps> = ({ update
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 <span>待重启生效</span>
               </span>
+            ) : checkError ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700">
+                <ShieldAlert className="h-3 w-3" />
+                <span>检查失败</span>
+              </span>
+            ) : status?.pendingRelease ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-100 px-2.5 py-1 text-[11px] font-medium text-zinc-600">
+                <Clock className="h-3 w-3 text-zinc-500" />
+                <span>暂无可用更新</span>
+              </span>
             ) : status?.checkedAt ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-100 px-2.5 py-1 text-[11px] font-medium text-zinc-600">
                 <CheckCircle2 className="h-3 w-3 text-emerald-600" />
@@ -165,7 +176,18 @@ export const UpdateSettingsPanel: React.FC<UpdateSettingsPanelProps> = ({ update
           </div>
         )}
 
-        {!checking && !checkError && status?.enabled && status.checkedAt > 0 && (
+        {!checking && !checkError && status?.pendingRelease && (
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-black/[0.06] bg-zinc-50 px-3 py-2.5 text-[11.5px] leading-relaxed text-zinc-600">
+            <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span>
+              {status.latestVersion
+                ? `GitHub 上最新正式版本为 v${status.latestVersion}，但更新清单尚未就绪，可能正在发布中，请稍后再试。`
+                : '暂未找到可用的正式发布更新清单，可能正在发布中，请稍后再试。'}
+            </span>
+          </div>
+        )}
+
+        {!checking && !checkError && !status?.pendingRelease && status?.enabled && status.checkedAt > 0 && (
           <div className="mt-3 text-[11.5px] leading-relaxed text-zinc-500">
             {status.available && update ? (
               <span>
