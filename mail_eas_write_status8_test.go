@@ -201,12 +201,7 @@ func TestSetMessageReadEASStatus8StaleFolderAndServerIDSelfHeals(t *testing.T) {
 	// 已处于外网 EAS 通道（模拟重连 VPN 前的外网会话）
 	f.svc.markTransportActive(f.acc.ID, "eas", time.Minute)
 
-	err := f.svc.SetMessageRead(context.Background(), f.msg.ID, true)
-	rows, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
-	for _, m := range rows {
-		t.Logf("DBG row %s rid=%s eas=%s subj=%s t=%d", m.ID, m.RemoteID, m.EASRemoteID, m.Subject, m.ReceivedAt)
-	}
-	if err != nil {
+	if err := f.svc.SetMessageRead(context.Background(), f.msg.ID, true); err != nil {
 		t.Fatalf("状态码 8 应通过刷新目录映射 + 重定位 ServerId 自愈成功，实际错误：%v", err)
 	}
 	if st.folderSyncCalls == 0 {
@@ -216,7 +211,7 @@ func TestSetMessageReadEASStatus8StaleFolderAndServerIDSelfHeals(t *testing.T) {
 		t.Fatalf("自愈重试必须使用刷新后的 CollectionId=21，实际 %v", st.collectionChanges)
 	}
 	if st.writeServerIDs[len(st.writeServerIDs)-1] != "21:11" || st.lastRead != "1" {
-		t.Fatalf("自愈重试必须使用重定位后的 ServerId=21:7 回写 Read=1，实际 serverID=%q read=%q",
+		t.Fatalf("自愈重试必须使用重定位后的 ServerId=21:11 回写 Read=1，实际 serverID=%q read=%q",
 			st.writeServerIDs[len(st.writeServerIDs)-1], st.lastRead)
 	}
 	folder, _ := f.store.GetFolder(f.folder.ID)
@@ -225,7 +220,7 @@ func TestSetMessageReadEASStatus8StaleFolderAndServerIDSelfHeals(t *testing.T) {
 	}
 	after, _ := f.store.GetMessageSummary(f.msg.ID)
 	if after.EASRemoteID != "21:11" {
-		t.Fatalf("邮件 eas_remote_id 应重定位为 21:7，实际 %q", after.EASRemoteID)
+		t.Fatalf("邮件 eas_remote_id 应重定位为 21:11，实际 %q", after.EASRemoteID)
 	}
 	if !after.IsRead {
 		t.Fatalf("回写成功后本地应保持已读")
@@ -235,13 +230,18 @@ func TestSetMessageReadEASStatus8StaleFolderAndServerIDSelfHeals(t *testing.T) {
 	}
 }
 
-// TestSetMessageReadEASStatus8FallbackLongIDWrite 回归：目录刷新后服务器汇总窗口已不含该邮件（仅 ServerId 失效，
-// 无法按指纹重定位）时，必须用 Search 换取的持久 LongId 兜底回写，而不是直接报错。
-func TestSetMessageReadEASStatus8FallbackLongIDWrite(t *testing.T) {
-	serverID := ""
-	var longIDWrites []string
-	var easSrv *httptest.Server
-	easSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// TestSetMessageReadEASStatus8NoInvalidLongIDWritePreservesError 回归真实协议约束：
+// AirSync Sync/Change 只接受真实目录 CollectionId + 目录内 ServerId，Search 换来的 LongId 不能用于 Sync 回写。
+// 当目录重同步的汇总窗口已不含该邮件（无法按内容指纹重定位）时，不得发出空 CollectionId/LongId 的非法 Sync 请求，
+// 必须保留原始状态码 8 错误如实上报，本地已读状态仍然生效。
+func TestSetMessageReadEASStatus8NoInvalidLongIDWritePreservesError(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		seenWrites      []string
+		invalidRequests []string
+		searchCalls     int
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			w.Header().Set("MS-ASProtocolVersions", "14.1")
 			w.WriteHeader(http.StatusOK)
@@ -256,7 +256,24 @@ func TestSetMessageReadEASStatus8FallbackLongIDWrite(t *testing.T) {
 			_, _ = w.Write(b)
 		}
 		switch cmd {
+		case "FolderSync":
+			// 目录映射已重建：新 CollectionId=21
+			writeWB(wbElem(cpFolderHierarchy, "FolderSync",
+				wbText(cpFolderHierarchy, "Status", "1"),
+				wbElem(cpFolderHierarchy, "Changes",
+					wbElem(cpFolderHierarchy, "Add",
+						wbText(cpFolderHierarchy, "ServerId", "21"),
+						wbText(cpFolderHierarchy, "ParentId", "0"),
+						wbText(cpFolderHierarchy, "DisplayName", "收件箱"),
+						wbText(cpFolderHierarchy, "Type", "2"),
+					),
+				),
+			))
 		case "Search":
+			mu.Lock()
+			searchCalls++
+			mu.Unlock()
+			// 即使服务器能搜到 LongId，也不能用于 Sync 回写（协议无此能力）
 			writeWB(wbElem(cpSearch, "Search",
 				wbText(cpSearch, "Status", "1"),
 				wbElem(cpSearch, "Response",
@@ -276,61 +293,92 @@ func TestSetMessageReadEASStatus8FallbackLongIDWrite(t *testing.T) {
 		case "Sync":
 			col := tree.child("Collections").child("Collection")
 			colID := col.childText("CollectionId")
+			// 真实协议约束：AirSync Sync 必须带真实 CollectionId，空 CollectionId 直接拒绝（HTTP 400）
+			if strings.TrimSpace(colID) == "" {
+				mu.Lock()
+				invalidRequests = append(invalidRequests, "empty-collection")
+				mu.Unlock()
+				http.Error(w, "invalid CollectionId", http.StatusBadRequest)
+				return
+			}
 			if col.childText("SyncKey") == "0" {
+				status := "1"
+				if colID != "21" {
+					status = "8"
+				}
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
 					wbText(cpAirSync, "SyncKey", "sk-1"),
 					wbText(cpAirSync, "CollectionId", colID),
-					wbText(cpAirSync, "Status", "1"),
+					wbText(cpAirSync, "Status", status),
 				))))
 				return
 			}
-			if col.child("Commands") == nil {
+			if cmds := col.child("Commands"); cmds != nil {
+				sid := cmds.child("Change").childText("ServerId")
+				mu.Lock()
+				seenWrites = append(seenWrites, colID+"/"+sid)
+				// 真实服务器约束：Sync/Change 的 ServerId 只能是目录内 ServerId，不能是 Search 返回的 LongId
+				if strings.TrimSpace(sid) == "" || strings.HasPrefix(sid, "AAMkAD") {
+					invalidRequests = append(invalidRequests, colID+"/"+sid)
+					mu.Unlock()
+					http.Error(w, "invalid ServerId for Sync Change", http.StatusBadRequest)
+					return
+				}
+				mu.Unlock()
+				// 该邮件已不在服务器汇总窗口内，任何合法写入都返回状态码 8
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
-					wbText(cpAirSync, "SyncKey", "sk-2"),
+					wbText(cpAirSync, "SyncKey", "sk-3"),
 					wbText(cpAirSync, "CollectionId", colID),
 					wbText(cpAirSync, "Status", "1"),
+					wbElem(cpAirSync, "Responses",
+						wbElem(cpAirSync, "Change",
+							wbText(cpAirSync, "ServerId", sid),
+							wbText(cpAirSync, "Status", "8"),
+						),
+					),
 				))))
 				return
 			}
-			serverID = col.child("Commands").child("Change").childText("ServerId")
-			longIDWrites = append(longIDWrites, serverID)
-			// 旧 ServerId 一律对象不存在（状态码 8），只有 Search 换来的持久 LongId 可写
-			status := "8"
-			if serverID == "AAMkAD-status8-longid" {
-				status = "1"
-			}
+			// 目录首页刷新：服务器汇总窗口已不含该邮件
 			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
-				wbText(cpAirSync, "SyncKey", "sk-3"),
+				wbText(cpAirSync, "SyncKey", "sk-2"),
 				wbText(cpAirSync, "CollectionId", colID),
 				wbText(cpAirSync, "Status", "1"),
-				wbElem(cpAirSync, "Responses",
-					wbElem(cpAirSync, "Change",
-						wbText(cpAirSync, "ServerId", serverID),
-						wbText(cpAirSync, "Status", status),
-					),
-				),
 			))))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer easSrv.Close()
+	defer srv.Close()
 
-	f := newStatus8Fixture(t, easSrv.URL)
-	f.svc.easClient = newEASClient(easSrv.Client())
-	// 已处于外网 EAS 通道（模拟重连 VPN 前的外网会话）
+	f := newStatus8Fixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
 	f.svc.markTransportActive(f.acc.ID, "eas", time.Minute)
 
 	err := f.svc.SetMessageRead(context.Background(), f.msg.ID, true)
-	rows, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
-	for _, m := range rows {
-		t.Logf("DBG row %s rid=%s eas=%s subj=%s t=%d", m.ID, m.RemoteID, m.EASRemoteID, m.Subject, m.ReceivedAt)
+	if err == nil || !strings.Contains(err.Error(), "状态码 8") {
+		t.Fatalf("无法合法重定位时应保留原始状态码 8 错误，实际 err=%v", err)
 	}
-	if err != nil {
-		t.Fatalf("按 LongId 兜底回写应成功，实际错误：%v", err)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(invalidRequests) != 0 {
+		t.Fatalf("不得发出空 CollectionId 或 LongId 的非法 Sync 回写请求，实际：%v", invalidRequests)
 	}
-	if serverID != "AAMkAD-status8-longid" {
-		t.Fatalf("兜底回写必须使用 Search 返回的长期 ServerId，实际使用 %q（历史：%v）", serverID, longIDWrites)
+	if searchCalls != 0 {
+		t.Fatalf("状态回写不应调用 Search（LongId 不能用于 Sync 回写），实际调用 %d 次", searchCalls)
+	}
+	if len(seenWrites) == 0 {
+		t.Fatalf("应至少尝试过协议合法的 Sync/Change")
+	}
+	for _, w := range seenWrites {
+		parts := strings.SplitN(w, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ":") {
+			t.Fatalf("Sync/Change 应使用真实 CollectionId + 目录内 ServerId，实际 %q", w)
+		}
+	}
+	after, _ := f.store.GetMessageSummary(f.msg.ID)
+	if !after.IsRead {
+		t.Fatalf("写回失败时本地仍应保持用户本次已读")
 	}
 }
 
@@ -388,7 +436,7 @@ func TestSetMessageReadEASStatus8ReusedServerIDDoesNotCrossWrite(t *testing.T) {
 	}
 	for _, id := range st.writeServerIDs {
 		if id == "21:11" {
-			t.Fatalf("不得把已读写到未确认归属的 ServerId 21:7 上")
+			t.Fatalf("不得把已读写到未确认归属的 ServerId 21:11 上")
 		}
 	}
 	after, _ := f.store.GetMessageSummary(f.msg.ID)
@@ -415,7 +463,7 @@ func TestToggleStarEASStatus8StaleFolderSelfHeals(t *testing.T) {
 		t.Fatalf("星标回写命中状态码 8 时也必须刷新目录映射")
 	}
 	if st.writeServerIDs[len(st.writeServerIDs)-1] != "21:11" || st.lastFlag != "2" {
-		t.Fatalf("自愈重试应使用 21:7 回写 FlagStatus=2，实际 serverID=%q flag=%q",
+		t.Fatalf("自愈重试应使用 21:11 回写 FlagStatus=2，实际 serverID=%q flag=%q",
 			st.writeServerIDs[len(st.writeServerIDs)-1], st.lastFlag)
 	}
 	after, _ := f.store.GetMessageSummary(f.msg.ID)
@@ -445,7 +493,7 @@ func TestUpdateCategoriesEASStatus8StaleFolderSelfHeals(t *testing.T) {
 		t.Fatalf("分类回写命中状态码 8 时也必须刷新目录映射")
 	}
 	if st.writeServerIDs[len(st.writeServerIDs)-1] != "21:11" || len(st.lastCategories) != 1 || st.lastCategories[0] != "待跟进" {
-		t.Fatalf("自愈重试应使用 21:7 回写 [待跟进]，实际 serverID=%q categories=%v",
+		t.Fatalf("自愈重试应使用 21:11 回写 [待跟进]，实际 serverID=%q categories=%v",
 			st.writeServerIDs[len(st.writeServerIDs)-1], st.lastCategories)
 	}
 	after, _ := f.store.GetMessageSummary(f.msg.ID)
@@ -504,5 +552,105 @@ func TestSetMessageReadEASStatus8ConcurrentFolderSyncKeepsLocalRead(t *testing.T
 	}
 	if unread := f.store.GetInboxUnreadCount(); unread != 0 {
 		t.Fatalf("未读红点应保持为 0，实际 %d", unread)
+	}
+}
+
+// TestToggleLocalStarEASStatus8UnwritableSurfacesError 回归必改项：服务器无法接受星标回写时必须如实返回错误，
+// 提示本地已更新但暂未同步到服务器，并保留 EAS 状态码；本地星标仍以用户本次操作为准。
+func TestToggleLocalStarEASStatus8UnwritableSurfacesError(t *testing.T) {
+	srv, st := newEASStatus8Server(t, "", false)
+	defer srv.Close()
+
+	f := newStatus8Fixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	f.svc.markTransportActive(f.acc.ID, "eas", time.Minute)
+
+	starred, err := f.svc.ToggleLocalStar(context.Background(), f.msg.ID)
+	if err == nil {
+		t.Fatalf("服务器拒绝星标回写时必须返回错误，不能静默当作同步成功")
+	}
+	if !starred {
+		t.Fatalf("ToggleLocalStar 应返回本地切换后的目标状态 true")
+	}
+	if !strings.Contains(err.Error(), "本地已更新") || !strings.Contains(err.Error(), "暂未同步到服务器") {
+		t.Fatalf("错误信息应提示本地已更新、暂未同步到服务器，实际：%v", err)
+	}
+	if !strings.Contains(err.Error(), "状态码 8") {
+		t.Fatalf("错误信息应保留 EAS 状态码便于排查，实际：%v", err)
+	}
+	if len(st.writeServerIDs) == 0 {
+		t.Fatalf("应先尝试过原始星标回写")
+	}
+	after, _ := f.store.GetMessageSummary(f.msg.ID)
+	if !after.LocalStarred {
+		t.Fatalf("同步失败时本地星标应保持用户本次切换结果")
+	}
+}
+
+// TestSyncEASFolderFirstPageRebindsPureEASRowWhenServerIDShifts 回归必改项 2：目录重同步后 ServerId 顺延
+// （旧 17:1 → 新 17:5）时，纯 EAS 指纹行的 eas_remote_id 必须绑定为本次响应的新 ServerId，
+// 否则后续已读/星标/分类回写缺 EAS 身份会误走内网 EWS。
+func TestSyncEASFolderFirstPageRebindsPureEASRowWhenServerIDShifts(t *testing.T) {
+	received := time.Date(2026, 3, 4, 10, 20, 30, 123000000, time.UTC)
+	date := received.Format("2006-01-02T15:04:05.000Z")
+	easSrv, _ := newEASReadTestServer(t, nil, &easRefreshAdd{
+		serverID: "17:5", // 重同步后 ServerId 顺延变化
+		subject:  "目录重同步顺延测试",
+		from:     `"同事" <sender-a@example.org>`,
+		date:     date,
+	})
+	defer easSrv.Close()
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	defer store.Close()
+
+	acc := Account{
+		ID: "acc-synth-rebind", Label: "公司 Exchange", Email: "owner@example.org",
+		Provider: ProviderExchangeEWS, Endpoint: "https://mail.corp.example.org/EWS/Exchange.asmx",
+		EASFallbackEndpoint: easSrv.URL, AuthMode: "basic",
+	}
+	_ = store.UpsertAccount(acc)
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	_ = creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "basic", Username: "owner@example.org", Password: "secret", DeviceID: "APPLTESTDEVICE123456789012", ProtocolVersion: "14.1", PolicyKey: "PK-1"})
+	inbox := Folder{ID: "fld-synth-rebind", AccountID: acc.ID, RemoteID: "AAMkADcx-inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	_ = store.UpsertFolders([]Folder{inbox})
+	if _, err := store.UpsertFoldersDual(acc.ID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true); err != nil {
+		t.Fatalf("写入目录映射失败：%v", err)
+	}
+	if got, gErr := store.GetFolder(inbox.ID); gErr == nil {
+		inbox = got
+	}
+
+	// 同一封邮件在本地既有内网 EWS 行（先入库），也有纯 EAS 指纹行（后入库，旧 ServerId=17:1）
+	ewsRow := MessageSummary{
+		ID: "msg-synth-ews-same", AccountID: acc.ID, FolderID: inbox.ID,
+		RemoteID: "AAMkADcx-same-ews", Subject: "目录重同步顺延测试", SenderName: "同事",
+		SenderEmail: "sender-a@example.org", ReceivedAt: received.UnixMilli(),
+	}
+	pureEASRow := MessageSummary{
+		ID: "msg-synth-pure-eas", AccountID: acc.ID, FolderID: inbox.ID,
+		RemoteID: "eas:dddddddddddddddddddddddd", EASRemoteID: "17:1",
+		Subject: "目录重同步顺延测试", SenderName: "同事", SenderEmail: "sender-a@example.org",
+		ReceivedAt: received.UnixMilli(),
+	}
+	if err := store.UpsertMessageSummaries([]MessageSummary{ewsRow, pureEASRow}); err != nil {
+		t.Fatalf("写入邮件失败：%v", err)
+	}
+
+	svc := &MailService{store: store, creds: creds, easClient: newEASClient(easSrv.Client())}
+	secret := AccountSecret{AuthMode: "basic", Username: "owner@example.org", Password: "secret", DeviceID: "APPLTESTDEVICE123456789012", ProtocolVersion: "14.1", PolicyKey: "PK-1"}
+
+	if _, err := svc.syncEASFolderFirstPage(context.Background(), store, acc, secret, inbox, easFolderRemoteID(inbox)); err != nil {
+		t.Fatalf("目录重同步失败：%v", err)
+	}
+	afterPure, _ := store.GetMessageSummary(pureEASRow.ID)
+	if afterPure.RemoteID != "eas:dddddddddddddddddddddddd" {
+		t.Fatalf("纯 EAS 指纹行 remote_id 应保持指纹形态，实际 %q", afterPure.RemoteID)
+	}
+	if afterPure.EASRemoteID != "17:5" {
+		t.Fatalf("ServerId 顺延后纯 EAS 指纹行应绑定新 ServerId=17:5，实际 %q", afterPure.EASRemoteID)
 	}
 }

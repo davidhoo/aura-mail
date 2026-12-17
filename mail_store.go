@@ -2237,7 +2237,6 @@ WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%'`, accountID, f
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var id, rowGUID, rowSender, rowSubject string
 			var rowReceived int64
@@ -2250,8 +2249,11 @@ WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%'`, accountID, f
 				break
 			}
 		}
-		if err := rows.Err(); err != nil {
-			return err
+		rowErr := rows.Err()
+		// 必须在执行 UPDATE 前关闭结果集：SQLite 单连接下持有的 rows 会阻塞后续写入
+		rows.Close()
+		if rowErr != nil {
+			return rowErr
 		}
 	}
 	if targetID == "" {

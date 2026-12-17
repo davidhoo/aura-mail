@@ -4072,6 +4072,7 @@ func applyStoredSearchIdentities(store *MailStore, prepared []MessageSummary, pe
 // ---- 本地轻量状态整理与本地草稿（绝不修改或删除服务器邮件） ----
 
 // ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
+// 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。
 func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bool, error) {
 	store, err := s.ensureStore()
 	if err != nil {
@@ -4091,13 +4092,15 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 	}
 	secret, secErr := s.resolveValidSecret(ctx, acc)
 	if secErr != nil {
-		return next, nil
+		return next, fmt.Errorf("已更新本地星标，但同步至服务器失败：%w", secErr)
 	}
+	var syncErr error
+	easWriteAttempted := false
 	switch acc.Provider {
 	case ProviderExchangeGraph:
-		_ = s.graphClient.SetFlagStatus(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, next)
+		syncErr = s.graphClient.SetFlagStatus(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, next)
 	case ProviderExchangeEWS:
-		_, _ = s.runEWSDualWrite(ctx, acc,
+		_, syncErr = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
 					return errEASOnlyTarget
@@ -4105,33 +4108,48 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 				return s.ewsClient.SetFlagStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, next)
 			},
 			func(c context.Context) error {
+				easWriteAttempted = true
 				easSecret := s.ensureEASSecretReady(acc, secret)
 				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
 				if resolveErr != nil {
 					return resolveErr
 				}
-				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
 					return s.getEASClient().SetFlagStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, next, updater)
 				})
+				return wErr
 			},
 		)
 	case ProviderExchangeEAS:
-		if folder, fErr := store.GetFolder(summary.FolderID); fErr == nil {
-			if easMsgID := easMessageRemoteID(summary); easMsgID != "" {
-				_ = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-					return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, next, updater)
-				})
-			}
+		easWriteAttempted = true
+		folder, fErr := store.GetFolder(summary.FolderID)
+		if fErr != nil {
+			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
+			break
 		}
+		easMsgID := easMessageRemoteID(summary)
+		if easMsgID == "" {
+			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
+			break
+		}
+		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
+			return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, next, updater)
+		})
 	case ProviderIMAP:
 		if next {
-			_ = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), []imap.Flag{imap.FlagFlagged}, nil)
+			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), []imap.Flag{imap.FlagFlagged}, nil)
 		} else {
-			_ = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), nil, []imap.Flag{imap.FlagFlagged})
+			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), nil, []imap.Flag{imap.FlagFlagged})
 		}
 	}
 	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里以用户本次操作为准重新落库
 	_ = store.SetLocalStarred(messageID, next)
+	if syncErr != nil {
+		if easWriteAttempted {
+			return next, withEASWriteHint(syncErr)
+		}
+		return next, fmt.Errorf("已更新本地星标，但同步至服务器失败：%w", syncErr)
+	}
 	return next, nil
 }
 
@@ -4929,7 +4947,11 @@ func (s *MailService) restorePureEASMessageServerIDs(store *MailStore, acc Accou
 	}
 	for _, cand := range refreshed {
 		sid := strings.TrimSpace(cand.RemoteID)
-		if sid == "" || pinned[easMessageLocatorKey(cand)] != sid {
+		if sid == "" {
+			continue
+		}
+		// 只看该内容在重同步前是否属于纯 EAS 指纹行：ServerId 顺延/变化后仍需把本次响应得到的新 ID 绑回该行
+		if _, wasPureEASRow := pinned[easMessageLocatorKey(cand)]; !wasPureEASRow {
 			continue
 		}
 		_ = store.BindPureEASRemoteID(acc.ID, folder.ID, cand, sid)
@@ -5077,8 +5099,10 @@ func (s *MailService) easItemWriteWithSelfHeal(
 // easItemWriteWithSelfHealResult 同 easItemWriteWithSelfHeal，并额外返回自愈是否已尝试，便于上层给出准确提示。
 // 命中状态码 6/8（ServerId 失效 / Object not found）时的自愈顺序：
 //  1. 先按 FolderSync 刷新目录映射：目录 CollectionId 过期时，只刷新目录内 ServerId 而仍用旧 CollectionId 重试必然继续失败；
-//  2. 再按 SyncKey=0 重同步该目录，用本次响应按内容指纹把邮件重定位到当前 ServerId（直接使用响应，不依赖是否写回本地映射）；
-//  3. 服务器汇总窗口已不含该邮件时，用 Search 换取的持久 LongId 兜底回写（与读正文同一套归属校验）。
+//  2. 再按 SyncKey=0 重同步该目录，用本次响应按内容指纹把邮件重定位到当前 ServerId（直接使用响应，不依赖是否写回本地映射）。
+//
+// 两条合法路径都定位不到该邮件时，保留原始状态码 6/8 错误如实上报：AirSync Sync/Change 只接受真实 CollectionId +
+// 目录内 ServerId，Search 换来的 LongId 不能用于 Sync 回写，绝不为此发起协议上必然失败的请求。
 func (s *MailService) easItemWriteWithSelfHealResult(
 	ctx context.Context,
 	store *MailStore,
@@ -5129,12 +5153,6 @@ func (s *MailService) easItemWriteWithSelfHealResult(
 			}
 		}
 	}
-	// 阶段 3：服务器汇总窗口已不含该邮件（超出时间窗 / 已被移动），用持久 LongId 兜底回写
-	if ok, sErr := s.tryEASWriteViaSearchLongID(ctx, acc, easSecret, summary, write); ok {
-		return report, nil
-	} else if sErr != nil {
-		lastErr = sErr
-	}
 	return report, lastErr
 }
 
@@ -5155,56 +5173,6 @@ func (s *MailService) refreshEASFolderMapping(ctx context.Context, store *MailSt
 		return Folder{}, false
 	}
 	return refreshed, true
-}
-
-// tryEASWriteViaSearchLongID 用 Search(Mailbox) 换取的持久 LongId 回写状态；
-// 只有搜索结果按 Message-ID/内容指纹确认归属（与读正文同一套校验）时才写，绝不把状态写到别的邮件上。
-func (s *MailService) tryEASWriteViaSearchLongID(
-	ctx context.Context,
-	acc Account,
-	easSecret AccountSecret,
-	summary MessageSummary,
-	write func(c context.Context, folderRemoteID, itemRemoteID string, onPolicyUpdated func(string)) error,
-) (bool, error) {
-	q := strings.TrimSpace(summary.Subject)
-	if q == "" || q == "（无主题）" {
-		return false, nil
-	}
-	endpoint := easEndpointForAccount(acc)
-	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
-	hits, err := s.getEASClient().SearchMessages(ctx, acc.ID, summary.FolderID, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, q, 10, updater)
-	if err != nil || len(hits) == 0 {
-		return false, nil
-	}
-	var lastErr error
-	for _, h := range hits {
-		longID := strings.TrimSpace(h.RemoteID)
-		if longID == "" {
-			continue
-		}
-		if !easSummaryMatchesFingerprint(h, summary) {
-			// 服务端检索结果可能缺少发件人/会话字段：仅在有明确身份冲突时排除，其余交给归属校验兜底
-			if hitMID, sumMID := normalizeMessageID(h.InternetMessageID), normalizeMessageID(summary.InternetMessageID); hitMID != "" && sumMID != "" && hitMID != sumMID {
-				continue
-			}
-			if strings.TrimSpace(h.Subject) != "" && !strings.EqualFold(strings.TrimSpace(h.Subject), strings.TrimSpace(summary.Subject)) {
-				continue
-			}
-			if h.SenderEmail != "" && summary.SenderEmail != "" && !strings.EqualFold(strings.TrimSpace(h.SenderEmail), strings.TrimSpace(summary.SenderEmail)) {
-				continue
-			}
-			if absInt64(h.ReceivedAt-summary.ReceivedAt) > 5000 {
-				continue
-			}
-		}
-		// LongId 模式传空 folderRemoteID
-		if wErr := write(ctx, "", longID, updater); wErr == nil {
-			return true, nil
-		} else {
-			lastErr = wErr
-		}
-	}
-	return false, lastErr
 }
 
 // matchEASRefreshedSummary 在目录重同步的响应里按内容指纹定位本地邮件（不信任可能已顺延/复用的 ServerId），

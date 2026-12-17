@@ -141,6 +141,7 @@ export function App() {
   const appliedScopeRef = useRef('');
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
+  const messageDetailRef = useRef<MessageDetail | null>(null);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
   const listLoadedKeyRef = useRef(listLoadedKey);
@@ -151,6 +152,7 @@ export function App() {
   const metadataReadyRef = useRef(metadataReady);
   selectedIdRef.current = selectedMessageId;
   selectedSummaryRef.current = selectedSummary;
+  messageDetailRef.current = messageDetail;
   messagesRef.current = messages;
   todayBriefingRef.current = todayBriefing;
   listLoadedKeyRef.current = listLoadedKey;
@@ -1063,20 +1065,35 @@ export function App() {
   }, [committedSearchQuery, handleRunSearch]);
 
   // 本地轻量状态操作（绝不删改服务器）
+  const applyLocalStar = useCallback((messageId: string, starred: boolean) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, localStarred: starred } : m))
+    );
+    setMessageDetail((prev) =>
+      prev && prev.id === messageId ? { ...prev, localStarred: starred } : prev
+    );
+    setSelectedSummary((prev) =>
+      prev && prev.id === messageId ? { ...prev, localStarred: starred } : prev
+    );
+  }, []);
+
   const handleToggleStar = useCallback(
     async (messageId: string) => {
-      const next = await mailClient.toggleLocalStar(messageId);
-      setMessages((prev) =>
-        prev.map((m) => (m.id === messageId ? { ...m, localStarred: next } : m))
-      );
-      setMessageDetail((prev) =>
-        prev && prev.id === messageId ? { ...prev, localStarred: next } : prev
-      );
-      setSelectedSummary((prev) =>
-        prev && prev.id === messageId ? { ...prev, localStarred: next } : prev
-      );
+      const current =
+        messagesRef.current.find((m) => m.id === messageId)?.localStarred ??
+        (messageDetailRef.current?.id === messageId ? messageDetailRef.current.localStarred : undefined) ??
+        (selectedSummaryRef.current?.id === messageId ? selectedSummaryRef.current.localStarred : false);
+      const next = !current;
+      try {
+        const confirmed = await mailClient.toggleLocalStar(messageId);
+        applyLocalStar(messageId, confirmed);
+      } catch (err) {
+        // Go 侧已先切换本地星标，失败只表示暂未同步到服务器：UI 仍按用户本次操作展示并如实提示
+        applyLocalStar(messageId, next);
+        showToast(err instanceof Error ? err.message : '已更新本地星标，但同步至服务器失败');
+      }
     },
-    []
+    [applyLocalStar, showToast]
   );
 
   const handleBatchStar = useCallback(
@@ -1084,10 +1101,19 @@ export function App() {
       if (msgs.length === 0) return;
       try {
         const changedIds = new Set<string>();
+        let syncFailedText = '';
         for (const m of msgs) {
           if (m.localStarred === starred) continue;
-          const next = await mailClient.toggleLocalStar(m.id);
-          if (next === starred) changedIds.add(m.id);
+          try {
+            const next = await mailClient.toggleLocalStar(m.id);
+            if (next === starred) changedIds.add(m.id);
+          } catch (err) {
+            // Go 侧已先切换本地星标，仅服务器同步失败：本地仍生效并继续处理其余邮件，聚合提示
+            changedIds.add(m.id);
+            if (!syncFailedText) {
+              syncFailedText = err instanceof Error ? err.message : '已更新本地星标，但同步至服务器失败';
+            }
+          }
         }
         if (changedIds.size > 0) {
           setMessages((prev) =>
@@ -1101,9 +1127,11 @@ export function App() {
           );
         }
         showToast(
-          changedIds.size > 0
-            ? `已${starred ? '为' : '取消'} ${changedIds.size} 封邮件${starred ? '加星标' : '星标'}`
-            : '星标状态无需变更'
+          syncFailedText
+            ? syncFailedText
+            : changedIds.size > 0
+              ? `已${starred ? '为' : '取消'} ${changedIds.size} 封邮件${starred ? '加星标' : '星标'}`
+              : '星标状态无需变更'
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : '批量更新星标失败');

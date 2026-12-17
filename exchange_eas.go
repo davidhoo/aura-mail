@@ -1652,6 +1652,14 @@ func (c *EASClient) applySyncChange(
 	appDataChildren []*wbNode,
 	onPolicyUpdated func(string),
 ) error {
+	// MS-ASCMD：AirSync Sync/Change 必须携带真实目录 CollectionId 与目录内 ServerId；
+	// 缺任一项（尤其是用 Search 换来的 LongId 代替 ServerId）在真实服务器上必然失败，这里直接拒绝，不发出非法请求。
+	if strings.TrimSpace(folderRemoteID) == "" {
+		return errors.New("EAS Sync 回写缺少目录 CollectionId，已拒绝发起非法协议请求")
+	}
+	if strings.TrimSpace(itemRemoteID) == "" {
+		return errors.New("EAS Sync 回写缺少邮件 ServerId，已拒绝发起非法协议请求")
+	}
 	// Step 1：获取当前目录有效 SyncKey
 	initReq := wbElem(cpAirSync, "Sync",
 		wbElem(cpAirSync, "Collections",
