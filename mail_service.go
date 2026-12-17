@@ -41,31 +41,40 @@ var MailUpdated = mygo.NewEvent[string]("mail:updated")
 
 // MailService 是暴露给前端的统一邮件核心引擎（四层按需缓存 + 钥匙串凭据隔离 + 软删除保护）。
 type MailService struct {
-	mu                 sync.Mutex
-	store              *MailStore
-	creds              *CredentialStore
-	graphClient        *GraphClient
-	ewsClient          *EWSClient
-	easClient          *EASClient
-	imapClient         *IMAPClient
-	smtpClient         *SMTPClient
-	imapOnce           sync.Once
-	imapBG             sync.WaitGroup // 发信后的后台善后（已发送副本、原邮件标记）
-	imapBGCtx          context.Context
-	imapBGCancel       context.CancelFunc
-	imapSyncMu         sync.Mutex
-	imapAccountMu      map[string]*sync.Mutex // 按账号串行化 IMAP 收件箱同步，防 IDLE 与轮询并发重入
-	aiHTTPClient       *http.Client
-	aiGuardMu          sync.Mutex
-	aiGuardedClient    *http.Client
-	transportMu        sync.RWMutex
-	transportState     map[string]*ewsFallbackState
-	pushMu             sync.RWMutex
-	pushWorkers        map[string]*pushWorkerHandle
-	bgStopCh           chan struct{}
-	bgStarted          bool
-	desktopReady       atomic.Bool
-	notificationClicks notificationClickBridge
+	mu                   sync.Mutex
+	store                *MailStore
+	creds                *CredentialStore
+	graphClient          *GraphClient
+	ewsClient            *EWSClient
+	easClient            *EASClient
+	imapClient           *IMAPClient
+	smtpClient           *SMTPClient
+	imapOnce             sync.Once
+	imapBG               sync.WaitGroup // 发信后的后台善后（已发送副本、原邮件标记）
+	imapBGCtx            context.Context
+	imapBGCancel         context.CancelFunc
+	imapSyncMu           sync.Mutex
+	imapAccountMu        map[string]*sync.Mutex // 按账号串行化 IMAP 收件箱同步，防 IDLE 与轮询并发重入
+	aiHTTPClient         *http.Client
+	aiGuardMu            sync.Mutex
+	aiGuardedClient      *http.Client
+	aiBreakerMu          sync.Mutex // 保护下列熔断/退避状态（Issue #41）
+	aiBreaker            *aiBreaker // 决策服务「邮件智能分类」熔断器
+	aiBreakerKey         string     // aiBreaker 对应的「地址|模型」，配置变更后自动重建
+	aiLLMBreaker         *aiBreaker // 阅读与写信助手的连接类失败退避（轻量）
+	aiLLMKey             string     // aiLLMBreaker 对应的地址
+	autoDecisionMu       sync.Mutex // 单飞：同一时间只允许一个自动分流任务
+	aiDecisionSkipLogAt  time.Time  // 最近一次输出「熔断跳过自动分流」日志的时间
+	autoUnavailable      bool       // 最近一次广播的 AI 可用性状态，状态不变不重复广播
+	autoUnavailableScope string     // 最近一次广播的不可用服务（decision / llm）
+	transportMu          sync.RWMutex
+	transportState       map[string]*ewsFallbackState
+	pushMu               sync.RWMutex
+	pushWorkers          map[string]*pushWorkerHandle
+	bgStopCh             chan struct{}
+	bgStarted            bool
+	desktopReady         atomic.Bool
+	notificationClicks   notificationClickBridge
 }
 
 func newMailService() *MailService {

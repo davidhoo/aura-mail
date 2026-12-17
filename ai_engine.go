@@ -389,21 +389,18 @@ func (s *MailService) callSystemOne(
 	resp, err := s.getAIHTTPClient(cfg.IntranetOnly).Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		return systemOneResponse{}, latency, fmt.Errorf("无法连接「邮件智能分类」服务，请检查「设置 → AI 助手」中的服务地址或本机服务是否已启动：%w", err)
+		return systemOneResponse{}, latency, &aiTransportError{msg: "无法连接「邮件智能分类」服务，请检查「设置 → AI 助手」中的服务地址或本机服务是否已启动", wrap: err}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return systemOneResponse{}, latency, fmt.Errorf("读取「邮件智能分类」服务响应失败：%w", err)
+		return systemOneResponse{}, latency, &aiTransportError{msg: "读取「邮件智能分类」服务响应失败", wrap: err}
 	}
 	var parsed systemOneResponse
 	_ = json.Unmarshal(raw, &parsed)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if parsed.Error != nil && parsed.Error.Message != "" {
-			return systemOneResponse{}, latency, fmt.Errorf("「邮件智能分类」服务返回错误（HTTP %d，请检查模型名称或 API Key）：%s", resp.StatusCode, parsed.Error.Message)
-		}
-		return systemOneResponse{}, latency, fmt.Errorf("「邮件智能分类」服务返回异常状态（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return systemOneResponse{}, latency, newAIServiceError(AIModelDecision, resp.StatusCode, parsed.Error)
 	}
 	if len(parsed.Answers) == 0 {
 		return systemOneResponse{}, latency, errors.New("「邮件智能分类」服务未返回有效分类结果，请确认接口地址正确")
@@ -479,13 +476,13 @@ func (s *MailService) callChatCompletionsWithImages(
 	resp, err := s.getAIHTTPClient(cfg.IntranetOnly).Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		return "", "", latency, fmt.Errorf("无法连接「阅读与写信助手」服务，请检查「设置 → AI 助手」中的接口地址或本机服务是否已启动：%w", err)
+		return "", "", latency, &aiTransportError{msg: "无法连接「阅读与写信助手」服务，请检查「设置 → AI 助手」中的接口地址或本机服务是否已启动", wrap: err}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", "", latency, fmt.Errorf("读取「阅读与写信助手」服务响应失败：%w", err)
+		return "", "", latency, &aiTransportError{msg: "读取「阅读与写信助手」服务响应失败", wrap: err}
 	}
 	var parsed struct {
 		Model   string `json:"model"`
@@ -504,10 +501,7 @@ func (s *MailService) callChatCompletionsWithImages(
 		if len(imageDataURLs) > 0 && resp.StatusCode == http.StatusBadRequest {
 			return s.callChatCompletionsWithImages(ctx, cfg, systemPrompt, userPrompt, nil, jsonMode, maxTokens)
 		}
-		if parsed.Error != nil && parsed.Error.Message != "" {
-			return "", "", latency, fmt.Errorf("「阅读与写信助手」服务返回错误（HTTP %d，请检查模型名称或 API Key）：%s", resp.StatusCode, parsed.Error.Message)
-		}
-		return "", "", latency, fmt.Errorf("「阅读与写信助手」服务返回异常状态（HTTP %d）：%s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", "", latency, newAIServiceError(AIModelLLM, resp.StatusCode, parsed.Error)
 	}
 	if len(parsed.Choices) == 0 {
 		return "", parsed.Model, latency, errors.New("「阅读与写信助手」未返回有效内容，请检查模型名称是否正确")
@@ -572,6 +566,9 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 	if err != nil {
 		return AIConfig{}, err
 	}
+	// 用户刚改过配置（地址/模型/开关）：清空熔断与退避状态，下一次同步/手动重试立即生效
+	s.resetAIBreakers()
+	s.emitAIUnavailableState()
 	saved.DecisionHasKey = s.loadAIAPIKey(keychainAIDecisionKey) != ""
 	saved.LLMHasKey = s.loadAIAPIKey(keychainAILLMKey) != ""
 	return saved, nil
@@ -605,6 +602,9 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 		if callErr != nil {
 			return AITestResult{OK: false, Target: "decision", Model: cfg.DecisionModel, LatencyMs: latency, Message: callErr.Error()}, nil
 		}
+		// 手动「测试连接」成功即证明服务已恢复：立即清除决策熔断状态并通知前端收起提示
+		s.decisionBreaker(cfg).RecordSuccess()
+		s.emitAIUnavailableState()
 		return AITestResult{
 			OK:        true,
 			Target:    "decision",
@@ -625,6 +625,9 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 		if callErr != nil {
 			return AITestResult{OK: false, Target: "llm", Model: cfg.LLMModel, LatencyMs: latency, Message: callErr.Error()}, nil
 		}
+		// 大模型测试成功同样立即清除退避状态
+		s.llmBreaker(cfg).RecordSuccess()
+		s.emitAIUnavailableState()
 		if model == "" {
 			model = cfg.LLMModel
 		}
@@ -638,4 +641,39 @@ func (s *MailService) TestAIConnection(ctx context.Context, target string) (AITe
 	default:
 		return AITestResult{}, fmt.Errorf("未知的测试目标：%s", target)
 	}
+}
+
+// ---- 模型服务错误分类（供熔断/退避与中性提示复用）----
+
+// AIModelKind 区分两类模型服务：邮件智能分类（System 1）与阅读与写信助手（System 2）。
+type AIModelKind string
+
+const (
+	AIModelDecision AIModelKind = "decision"
+	AIModelLLM      AIModelKind = "llm"
+)
+
+// aiModelLabel 返回带中文书名号的模型服务名，用于拼装提示文案。
+func aiModelLabel(kind AIModelKind) string {
+	if kind == AIModelLLM {
+		return "阅读与写信助手"
+	}
+	return "邮件智能分类"
+}
+
+// newAIServiceError 把非 2xx 响应转换为结构化错误；是否为瞬时故障（计入熔断）由 isDecisionServiceUnavailable 判断。
+func newAIServiceError(kind AIModelKind, status int, svcErr *struct {
+	Message string `json:"message"`
+}) error {
+	detail := ""
+	if svcErr != nil {
+		detail = strings.TrimSpace(svcErr.Message)
+	}
+	if len([]rune(detail)) > 200 {
+		detail = string([]rune(detail)[:200]) + "…"
+	}
+	if detail != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound) {
+		detail += "（请检查模型名称或 API Key）"
+	}
+	return &aiServiceError{status: status, kind: kind, detail: detail}
 }

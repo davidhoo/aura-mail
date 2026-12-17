@@ -12,6 +12,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import {
+  AIUnavailableState,
   formatMailTime,
   mailClient,
   MessageSummary,
@@ -19,6 +20,7 @@ import {
   WaitingFollowUpItem,
 } from '../services/mailClient';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
+import { AIUnavailableHint } from './AIUnavailableHint';
 
 interface TodayBriefingPaneProps {
   data: TodayBriefingData | null;
@@ -26,6 +28,10 @@ interface TodayBriefingPaneProps {
   loading: boolean;
   loadError?: string | null;
   triaging: boolean;
+  /** 决策服务熔断中的中性提示状态（由 App 统一监听广播维护） */
+  aiUnavailable?: AIUnavailableState | null;
+  retryingAI?: boolean;
+  onRetryAI?: () => void;
   selectedMessageId: string | null;
   scrollToken?: string;
   onSelectMessage: (msg: MessageSummary) => void;
@@ -44,6 +50,9 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   loading,
   loadError = null,
   triaging,
+  aiUnavailable = null,
+  retryingAI = false,
+  onRetryAI,
   selectedMessageId,
   scrollToken = '',
   onSelectMessage,
@@ -168,18 +177,30 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
             ；已折叠{' '}
             <span className="font-semibold text-zinc-900">{foldedCount} 封</span> CC 与系统通知。
           </p>
-          {data && data.unanalyzedCount > 0 && (
-            <div className="mt-2 flex items-center justify-between border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
-              <span>还有 {data.unanalyzedCount} 封近期邮件待 AI 分类</span>
-              <button
-                type="button"
-                disabled={triaging}
-                onClick={() => onRunTriage(false)}
-                className="font-medium text-indigo-600 hover:underline disabled:opacity-50"
-              >
-                {triaging ? '分析中…' : '立即分析'}
-              </button>
+          {/* 决策服务不可用时只给一条中性提示 + 手动重试，不再逐封提示未分类 */}
+          {aiUnavailable?.unavailable ? (
+            <div className="mt-2 border-t border-indigo-500/10 pt-2">
+              <AIUnavailableHint
+                state={aiUnavailable}
+                retrying={retryingAI || triaging}
+                onRetry={() => onRetryAI?.()}
+              />
             </div>
+          ) : (
+            data &&
+            data.unanalyzedCount > 0 && (
+              <div className="mt-2 flex items-center justify-between border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
+                <span>还有 {data.unanalyzedCount} 封近期邮件待 AI 分类</span>
+                <button
+                  type="button"
+                  disabled={triaging}
+                  onClick={() => onRunTriage(false)}
+                  className="font-medium text-indigo-600 hover:underline disabled:opacity-50"
+                >
+                  {triaging ? '分析中…' : '立即分析'}
+                </button>
+              </div>
+            )
           )}
         </div>
 

@@ -31,6 +31,7 @@ import {
   SearchResult,
   SendMailInput,
   TodayBriefingData,
+  AIUnavailableState,
   WaitingFollowUpItem,
 } from './services/mailClient';
 import {
@@ -116,6 +117,9 @@ export function App() {
   // 同步与搜索状态
   const [syncing, setSyncing] = useState(false);
   const [aiTriaging, setAiTriaging] = useState(false);
+  // AI 服务（邮件智能分类 / 阅读与写信助手）熔断中的中性状态；恢复为 null
+  const [aiUnavailable, setAiUnavailable] = useState<AIUnavailableState | null>(null);
+  const [aiRetrying, setAiRetrying] = useState(false);
   const [aiSummarizing, setAiSummarizing] = useState(false);
   const [syncHint, setSyncHint] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -404,9 +408,17 @@ export function App() {
       void refreshMetadata();
       void refreshMessages();
     });
+    const offAIUnavailable = mailClient.onAIUnavailable((st) => {
+      setAiUnavailable(st?.unavailable ? st : null);
+      if (st?.unavailable) {
+        // 熔断开始后，今日聚焦里「还有 N 封待分类」的提示由中性状态提示取代
+        setAiTriaging(false);
+      }
+    });
     return () => {
       offProgress();
       offUpdated();
+      offAIUnavailable();
     };
   }, [refreshMessages, refreshMetadata]);
 
@@ -1160,11 +1172,53 @@ export function App() {
           : '暂无待分类邮件（如需开启自动分类，请前往「设置 → AI 助手」）'
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'AI 智能分类失败，请检查「设置 → AI 助手」');
+      // 服务不可用统一渲染为一条中性提示，不再逐封或逐次弹出底层网络错误
+      const st = await mailClient.getAIUnavailableState().catch(() => null);
+      setAiUnavailable(st?.unavailable ? st : null);
+      showToast(
+        st?.unavailable
+          ? '邮件智能分类服务暂时无法连接，已暂停自动重试，稍后自动恢复'
+          : err instanceof Error
+            ? err.message
+            : 'AI 智能分类失败，请检查「设置 → AI 助手」'
+      );
     } finally {
       setAiTriaging(false);
     }
   }, [activeAccountId, activeView, aiTriaging, messages, refreshMessages, refreshTodayBriefing, showToast]);
+
+  // 手动重试：清空后端熔断状态后立即重新分流，失败时保持中性提示
+  const handleRetryAIDecision = useCallback(async () => {
+    if (aiRetrying) return;
+    setAiRetrying(true);
+    try {
+      const res = await mailClient.retryAIDecision(activeAccountId);
+      const count = Object.keys(res || {}).length;
+      const st = await mailClient.getAIUnavailableState().catch(() => null);
+      setAiUnavailable(st?.unavailable ? st : null);
+      await refreshMessages();
+      if (activeView === 'today') await refreshTodayBriefing(activeAccountId);
+      showToast(
+        st?.unavailable
+          ? '暂时仍连不上邮件智能分类服务，已安排稍后自动重试'
+          : count > 0
+            ? `已恢复连接并完成 ${count} 封邮件智能分类`
+            : '邮件智能分类服务已恢复'
+      );
+    } catch (err) {
+      const st = await mailClient.getAIUnavailableState().catch(() => null);
+      setAiUnavailable(st?.unavailable ? st : null);
+      showToast(
+        st?.unavailable
+          ? '邮件智能分类服务暂时无法连接，已暂停自动重试，稍后自动恢复'
+          : err instanceof Error
+            ? err.message
+            : '重试邮件智能分类服务失败'
+      );
+    } finally {
+      setAiRetrying(false);
+    }
+  }, [activeAccountId, activeView, aiRetrying, refreshMessages, refreshTodayBriefing, showToast]);
 
   const handleComposeFollowUp = useCallback(
     (item: WaitingFollowUpItem) => {
@@ -2127,6 +2181,9 @@ export function App() {
               loading={briefingLoading}
               loadError={listLoadedKey === scopeKey ? null : listLoadError}
               triaging={aiTriaging}
+              aiUnavailable={aiUnavailable ?? todayBriefing?.aiUnavailable ?? null}
+              retryingAI={aiRetrying}
+              onRetryAI={() => void handleRetryAIDecision()}
               selectedMessageId={selectedMessageId}
               scrollToken={listScrollToken}
               onSelectMessage={(msg) => void loadMessageDetail(msg)}
