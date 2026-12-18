@@ -181,7 +181,7 @@ export function App() {
   const [aiSummarizing, setAiSummarizing] = useState(false);
   const [mailTranslation, setMailTranslation] = useState<MailTranslation | null>(null);
   const [translationView, setTranslationView] = useState<'original' | 'translated'>('original');
-  const [translatingMessageId, setTranslatingMessageId] = useState<string | null>(null);
+  const [translatingIds, setTranslatingIds] = useState<string[]>([]);
   const [syncHint, setSyncHint] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
@@ -206,6 +206,7 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
   const translationCacheRef = useRef(new Map<string, MailTranslation>());
+  const translatingIdsRef = useRef(new Set<string>());
   const messageDetailRef = useRef<MessageDetail | null>(null);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
@@ -1875,8 +1876,10 @@ export function App() {
 
   const handleTranslate = useCallback(
     async (messageId: string, force = false) => {
-      if (translatingMessageId) return;
-      setTranslatingMessageId(messageId);
+      // 按邮件分别记录进行中的请求。A 还在翻译时，B 的点击要发出；同一封不要重复发。
+      if (translatingIdsRef.current.has(messageId)) return;
+      translatingIdsRef.current.add(messageId);
+      setTranslatingIds(Array.from(translatingIdsRef.current));
       try {
         const result = await mailClient.translateMessage(messageId, force);
         translationCacheRef.current.set(messageId, result);
@@ -1888,10 +1891,11 @@ export function App() {
           showToast(err instanceof Error ? err.message : '翻译失败');
         }
       } finally {
-        setTranslatingMessageId((current) => (current === messageId ? null : current));
+        translatingIdsRef.current.delete(messageId);
+        setTranslatingIds(Array.from(translatingIdsRef.current));
       }
     },
-    [showToast, translatingMessageId]
+    [showToast]
   );
 
   const handleQuickReplySummary = useCallback(
@@ -2618,7 +2622,7 @@ export function App() {
             aiSummarizing={aiSummarizing}
             translation={mailTranslation}
             translationView={translationView}
-            translating={translatingMessageId === selectedSummary?.id}
+            translating={translatingIds.includes(selectedSummary?.id ?? '')}
             onTranslate={(messageId, force) => void handleTranslate(messageId, force)}
             onTranslationViewChange={setTranslationView}
             onComposeTo={(name, email) => {

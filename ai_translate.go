@@ -34,8 +34,8 @@ JSON 结构：
 }
 规则：
 1. 保留正文原有段落，段落之间用换行分隔，不要并成一段，也不要加入原文没有的标题。
-2. 数字、日期、时间、链接、邮箱、代码和专有名词保持原样，不要翻译、改写或省略。
-3. 不确定的状态必须保持不确定。原文若表示 not yet confirmed、TBD、pending、尚未确定、待定，译文要写成「尚未确定」，禁止写成「已经确定」「已确认」或其他更绝对的说法。
+2. 数字、日期、时间、链接、邮箱和代码保持原样，不要翻译、改写或省略。人名、地名和专有名词尽量保持原样。
+3. 不确定的事项保持不确定。not yet confirmed、TBD、pending 可以译成「尚未确定」「未定」「有待确定」「尚未敲定」或「待确认」。不要把原本不确定的事改写成「已经确定」或「已确认」。已经确定的事可以照实写成已确认。
 4. 不要翻译附件，不要补充原文没有的结论。`
 
 // 简体里常见、繁体正文里几乎不会出现的字。用于本地判断，避免已是简体中文时仍去请求模型。
@@ -50,22 +50,11 @@ var (
 	mailURLRE             = regexp.MustCompile(`https?://[^\s<>"'，。、；：！？）】」』]+`)
 	mailEmailRE           = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	mailTimeRE            = regexp.MustCompile(`\d{4}-\d{1,2}-\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?`)
-	mailProperNounRE      = regexp.MustCompile(`\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b`)
 	mailAnchorRE          = regexp.MustCompile(`(?is)<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>`)
 	mailBlockTagRE        = regexp.MustCompile(`(?i)<\s*/?\s*(?:p|div|h[1-6]|li|tr|blockquote|section|article|pre|table|br)\b[^>]*>`)
 	mailUncertainSourceRE = regexp.MustCompile(`(?i)(?:\bnot yet (?:confirmed|decided|determined|finalized|settled)\b|\byet to be (?:confirmed|decided|determined)\b|\bto be (?:confirmed|determined|decided)\b|\btbd\b|\bunconfirmed\b|\bundecided\b|\bpending confirmation\b|尚未确定|还未确定|仍未确定|暂未确定|尚未确认|还未确认|仍未确认|暂未确认|尚未决定|待定)`)
-	mailAbsoluteStatusRE  = regexp.MustCompile(`已经确定|已确定|已经确认|已确认|已经决定|已决定|已敲定|已经敲定`)
-	mailUncertainOutputRE = regexp.MustCompile(`尚未确定|还未确定|仍未确定|暂未确定|尚未确认|还未确认|仍未确认|暂未确认|尚未决定|还未决定|待定`)
+	mailUncertainOutputRE = regexp.MustCompile(`尚未确定|还未确定|仍未确定|暂未确定|尚未确认|还未确认|仍未确认|暂未确认|尚未决定|还未决定|有待确定|尚未敲定|待确认|待定|未定`)
 )
-
-var mailProperNounStopwords = map[string]bool{
-	"the": true, "a": true, "an": true, "and": true, "or": true, "of": true, "to": true, "for": true,
-	"in": true, "on": true, "at": true, "by": true, "with": true, "from": true, "this": true, "that": true,
-	"please": true, "dear": true, "hello": true, "hi": true, "thanks": true, "thank": true, "best": true, "regards": true,
-	"monday": true, "tuesday": true, "wednesday": true, "thursday": true, "friday": true, "saturday": true, "sunday": true,
-	"january": true, "february": true, "march": true, "april": true, "may": true, "june": true,
-	"july": true, "august": true, "september": true, "october": true, "november": true, "december": true,
-}
 
 // TranslateMessage 用当前已配置的阅读与写信助手，把主题和可读正文译成简体中文。
 // 源语言由模型判断。译文只留在本次运行的内存里，不写回服务器，也不改列表里的原主题。
@@ -342,21 +331,14 @@ func validateMailTranslation(sourceSubject, sourceBody, sourceLanguage, translat
 	if err := requirePreservedTokens("邮箱", uniqueMailTokens(mailEmailRE, source), translated); err != nil {
 		return err
 	}
-	if err := requirePreservedTokens("地点或专有名词", preservedProperNouns(source), translated); err != nil {
-		return err
-	}
 	for _, fence := range mailCodeFenceRE.FindAllString(source, -1) {
 		if !strings.Contains(translated, fence) {
 			return errors.New("译文改写了原文中的代码，已丢弃这次结果")
 		}
 	}
-	if mailUncertainSourceRE.MatchString(source) {
-		if mailAbsoluteStatusRE.MatchString(translated) {
-			return errors.New("译文把尚未确定的状态写成了更绝对的结论，已丢弃这次结果")
-		}
-		if !mailUncertainOutputRE.MatchString(translated) {
-			return errors.New("译文没有保留尚未确定的状态，已丢弃这次结果")
-		}
+	// 同一封邮件可以既有已确定的事，也有未确定的事。只要不确定的说法还在，就不要因为别处出现「已确认」而整封丢弃。
+	if mailUncertainSourceRE.MatchString(source) && !mailUncertainOutputRE.MatchString(translated) {
+		return errors.New("译文没有保留尚未确定的状态，已丢弃这次结果")
 	}
 	return nil
 }
@@ -387,34 +369,4 @@ func uniqueMailTokens(re *regexp.Regexp, text string) []string {
 		out = append(out, token)
 	}
 	return out
-}
-
-func preservedProperNouns(text string) []string {
-	found := mailProperNounRE.FindAllString(text, -1)
-	out := make([]string, 0, len(found))
-	seen := make(map[string]struct{}, len(found))
-	for _, phrase := range found {
-		if !keepProperNoun(phrase) {
-			continue
-		}
-		if _, ok := seen[phrase]; ok {
-			continue
-		}
-		seen[phrase] = struct{}{}
-		out = append(out, phrase)
-	}
-	return out
-}
-
-func keepProperNoun(phrase string) bool {
-	parts := strings.Fields(phrase)
-	if len(parts) < 2 {
-		return false
-	}
-	for _, part := range parts {
-		if mailProperNounStopwords[strings.ToLower(part)] {
-			return false
-		}
-	}
-	return true
 }

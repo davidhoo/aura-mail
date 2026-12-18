@@ -78,11 +78,13 @@ func TestTranslateMessageOffline(t *testing.T) {
 	var mu sync.Mutex
 	var requests [][]byte
 	mode := "faithful"
+	scripted := ""
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		requests = append(requests, raw)
 		current := mode
+		reply := scripted
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch current {
@@ -95,6 +97,8 @@ func TestTranslateMessageOffline(t *testing.T) {
 				"body":           "Harbor Hall 在 2026-12-18 15:00 的周五同步已经确定。\n请写信给 alex@example.com，或打开 https://example.com/schedule。",
 			})
 			_, _ = w.Write([]byte(chatCompletionJSON(string(content))))
+		case "scripted":
+			_, _ = w.Write([]byte(chatCompletionJSON(reply)))
 		default:
 			content, _ := json.Marshal(map[string]string{
 				"sourceLanguage": "英语",
@@ -251,6 +255,97 @@ func TestTranslateMessageOffline(t *testing.T) {
 		empty, _ := svc.GetCachedMailTranslation(absoluteMsg.ID)
 		if empty.TranslatedAt != 0 || empty.Body != "" {
 			t.Fatalf("失败的译文不应写入内存：%+v", empty)
+		}
+
+		mu.Lock()
+		mode = "faithful"
+		mu.Unlock()
+		kept, err := svc.TranslateMessage(ctx, absoluteMsg.ID, false)
+		if err != nil {
+			t.Fatalf("补上一次完整译文失败：%v", err)
+		}
+		onlyConfirmed, _ := json.Marshal(map[string]string{
+			"sourceLanguage": "英语",
+			"subject":        "Harbor Hall 的周五同步",
+			"body":           "Harbor Hall 在 2026-12-18 15:00 的周五同步已确认。\n请写信给 alex@example.com，或打开 https://example.com/schedule。",
+		})
+		mu.Lock()
+		mode = "scripted"
+		scripted = string(onlyConfirmed)
+		mu.Unlock()
+		rejected, rejErr := svc.TranslateMessage(ctx, absoluteMsg.ID, true)
+		if rejErr == nil || rejected.Body != "" {
+			t.Fatalf("只写成已确认时应丢弃：%+v err=%v", rejected, rejErr)
+		}
+		still, _ := svc.GetCachedMailTranslation(absoluteMsg.ID)
+		if still.Body != kept.Body || strings.Contains(still.Body, "已确认") {
+			t.Fatalf("已确认的失败结果不应覆盖完整译文：%+v", still)
+		}
+	})
+
+	t.Run("普通英文短语可以译成中文且链接仍保留", func(t *testing.T) {
+		subject := "Weekly Status Update"
+		body := "Action Required: Quarterly Business Review.\nView Details, Join Meeting and Reset Password. Good Morning. Next Steps from Human Resources: https://example.com/status"
+		accepted, _ := json.Marshal(map[string]string{
+			"sourceLanguage": "英语",
+			"subject":        "每周状态更新",
+			"body":           "需要处理：季度业务回顾。\n查看详情、加入会议并重置密码。早上好。人力资源的后续步骤：https://example.com/status",
+		})
+		mu.Lock()
+		mode = "scripted"
+		scripted = string(accepted)
+		mu.Unlock()
+		msg := seedTranslationMessage(t, store, "en-ordinary", subject, "text", "", body)
+		tr, err := svc.TranslateMessage(ctx, msg.ID, false)
+		if err != nil {
+			t.Fatalf("普通英文短语译成中文应被接受：%v", err)
+		}
+		if strings.Contains(tr.Subject, "Weekly Status Update") || strings.Contains(tr.Body, "Action Required") || strings.Contains(tr.Body, "Human Resources") {
+			t.Fatalf("普通短语应允许译成中文：%+v", tr)
+		}
+		if !strings.Contains(tr.Subject, "每周状态更新") || !strings.Contains(tr.Body, "查看详情") || !strings.Contains(tr.Body, "https://example.com/status") {
+			t.Fatalf("译文应是中文并保留链接：%+v", tr)
+		}
+
+		dropped, _ := json.Marshal(map[string]string{
+			"sourceLanguage": "英语",
+			"subject":        "每周状态更新",
+			"body":           "需要处理：季度业务回顾。\n查看详情、加入会议并重置密码。早上好。人力资源的后续步骤。",
+		})
+		mu.Lock()
+		scripted = string(dropped)
+		mu.Unlock()
+		lost, lostErr := svc.TranslateMessage(ctx, msg.ID, true)
+		if lostErr == nil || lost.Body != "" {
+			t.Fatalf("丢掉链接的译文应被拒绝：%+v err=%v", lost, lostErr)
+		}
+		cached, _ := svc.GetCachedMailTranslation(msg.ID)
+		if !strings.Contains(cached.Body, "https://example.com/status") {
+			t.Fatalf("丢掉链接后应保留上一次带链接的译文：%+v", cached)
+		}
+	})
+
+	t.Run("同一封邮件可以同时有已确认和未确定", func(t *testing.T) {
+		subject := "Room plan"
+		body := "The date 2026-12-18 is confirmed, but the room is not yet confirmed."
+		for _, phrase := range []string{"尚未确定", "未定", "有待确定", "尚未敲定", "待确认"} {
+			content, _ := json.Marshal(map[string]string{
+				"sourceLanguage": "英语",
+				"subject":        "会议室安排",
+				"body":           "日期 2026-12-18 已确认，但会议室" + phrase + "。",
+			})
+			mu.Lock()
+			mode = "scripted"
+			scripted = string(content)
+			mu.Unlock()
+			msg := seedTranslationMessage(t, store, "en-mixed-"+phrase, subject, "text", "", body)
+			tr, err := svc.TranslateMessage(ctx, msg.ID, false)
+			if err != nil {
+				t.Fatalf("译成 %s 时应接受：%v", phrase, err)
+			}
+			if !strings.Contains(tr.Body, "2026-12-18") || !strings.Contains(tr.Body, "已确认") || !strings.Contains(tr.Body, phrase) {
+				t.Fatalf("日期和两种状态都应留下：%+v", tr)
+			}
 		}
 	})
 
