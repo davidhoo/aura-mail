@@ -8,6 +8,7 @@ import (
 	"html"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -142,11 +143,11 @@ func (s *MailService) TranslateMessage(ctx context.Context, messageID string, fo
 func (s *MailService) translateHTMLMessage(ctx context.Context, messageID string, force bool, detail MessageDetail) (MailTranslation, error) {
 	subject := strings.TrimSpace(detail.Subject)
 	rawHTML := detail.BodyHTML
-	pieces, err := splitHTMLForTranslation(rawHTML)
+	doc, err := splitHTMLForTranslation(rawHTML)
 	if err != nil {
 		return MailTranslation{}, err
 	}
-	visible := visibleHTMLText(pieces)
+	visible := visibleHTMLText(doc)
 	if mailTextAlreadySimplifiedChinese(subject + "\n" + visible) {
 		tr := MailTranslation{
 			MessageID:         messageID,
@@ -159,18 +160,13 @@ func (s *MailService) translateHTMLMessage(ctx context.Context, messageID string
 		s.putMailTranslation(tr)
 		return tr, nil
 	}
-	texts, sent := htmlTextsWithinBudget(pieces)
 	if !force {
 		if cached, ok := s.cachedMailTranslation(messageID); ok && !cached.AlreadySimplified {
 			return cached, nil
 		}
 	}
-	truncated := len(sent) < countSendableHTMLPieces(pieces)
-	for _, item := range sent {
-		if item.suffix != "" {
-			truncated = true
-		}
-	}
+	texts, sent := htmlTextsWithinBudget(doc)
+	truncated := len(sent) < len(doc.segments) || (len(sent) > 0 && sent[0].text != doc.segments[0].text)
 	content, modelUsed, err := s.requestMailTranslation(ctx, mailHTMLTranslationUserPrompt(subject, texts, truncated))
 	if err != nil {
 		return MailTranslation{}, err
@@ -188,7 +184,7 @@ func (s *MailService) translateHTMLMessage(ctx context.Context, messageID string
 	if err := validateMailTranslationSegments(subject, texts, parsed.SourceLanguage, parsed.Subject, parsed.Texts); err != nil {
 		return MailTranslation{}, err
 	}
-	translatedHTML, err := applyHTMLTranslations(pieces, sent, parsed.Texts)
+	translatedHTML, err := applyHTMLTranslations(doc, sent, parsed.Texts)
 	if err != nil {
 		return MailTranslation{}, err
 	}
@@ -280,66 +276,135 @@ func mailHTMLTranslationUserPrompt(subject string, texts []string, truncated boo
 		note = "正文过长，下面只给出前面的文本段，请只翻译这些文本段。后面的文字会保持原文。\n"
 	}
 	raw, _ := json.Marshal(texts)
-	return fmt.Sprintf("%s主题：\n%s\n\n文本段：\n%s", note, subject, raw)
+	return fmt.Sprintf("%s请按顺序返回 %d 段译文，每段中的金额和数字须按原顺序原样保留。\n主题：\n%s\n\n文本段：\n%s", note, len(texts), subject, raw)
 }
 
-type htmlPiece struct {
-	raw    string
-	text   string
-	send   bool
-	suffix string
+type htmlDocument struct {
+	raw      []string
+	segments []htmlSend
 }
 
 type htmlSend struct {
-	index  int
+	text   string
+	nodes  []htmlTextNode
 	suffix string
 }
 
-func splitHTMLForTranslation(raw string) ([]htmlPiece, error) {
+// start、end 是节点在合并文本中的字节范围，index 指向原始 HTML 片段。
+type htmlTextNode struct {
+	index, start, end int
+}
+
+var (
+	htmlDisplayNoneRE = regexp.MustCompile(`(?i)(?:^|;)\s*display\s*:\s*none\s*(?:!\s*important\s*)?(?:;|$)`)
+	htmlNumberRE      = regexp.MustCompile(`(?:\p{Sc} ?)?\p{Nd}+(?:[.,]\p{Nd}+)*%?`)
+)
+
+func splitHTMLForTranslation(raw string) (htmlDocument, error) {
+	type element struct {
+		tag  string
+		skip bool
+	}
+	var doc htmlDocument
+	var stack []element
+	var text strings.Builder
+	var nodes []htmlTextNode
+	space := false
+	flush := func() {
+		if strings.IndexFunc(text.String(), unicode.IsLetter) >= 0 {
+			doc.segments = append(doc.segments, htmlSend{text: text.String(), nodes: nodes})
+		}
+		text.Reset()
+		nodes = nil
+		space = false
+	}
+
 	z := nethtml.NewTokenizer(strings.NewReader(raw))
-	pieces := make([]htmlPiece, 0, 32)
-	stack := make([]string, 0, 8)
-	var rebuilt strings.Builder
 	for {
 		tt := z.Next()
 		if tt == nethtml.ErrorToken {
 			if err := z.Err(); err != nil && !errors.Is(err, io.EOF) {
-				return nil, errors.New("译文没有保留原文结构，已丢弃这次结果")
+				return htmlDocument{}, errors.New("译文没有保留原文结构，已丢弃这次结果")
 			}
 			break
 		}
-		tokenRaw := string(z.Raw())
-		rebuilt.WriteString(tokenRaw)
+		// 在解析属性和实体之前保存原文，写回时只替换可见文本。
+		doc.raw = append(doc.raw, string(z.Raw()))
+		skip := len(stack) > 0 && stack[len(stack)-1].skip
 		switch tt {
 		case nethtml.StartTagToken, nethtml.SelfClosingTagToken:
-			name, _ := z.TagName()
-			tag := strings.ToLower(string(name))
-			pieces = append(pieces, htmlPiece{raw: tokenRaw})
-			if tt != nethtml.SelfClosingTagToken && !strings.HasSuffix(strings.TrimSpace(tokenRaw), "/>") && !isVoidHTMLTag(tag) {
-				stack = append(stack, tag)
+			token := z.Token()
+			tag := token.Data
+			if !skip {
+				if !htmlTranslationInline(tag) {
+					flush()
+				}
+				skip = htmlTranslationSkipped(token)
+				if !skip && tag == "br" {
+					space = true
+				}
+			}
+			if tt != nethtml.SelfClosingTagToken && !isVoidHTMLTag(tag) {
+				stack = append(stack, element{tag, skip})
 			}
 		case nethtml.EndTagToken:
 			name, _ := z.TagName()
-			tag := strings.ToLower(string(name))
-			pieces = append(pieces, htmlPiece{raw: tokenRaw})
+			tag := string(name)
+			if !skip && !htmlTranslationInline(tag) {
+				flush()
+			}
 			for i := len(stack) - 1; i >= 0; i-- {
-				if stack[i] == tag {
+				if stack[i].tag == tag {
 					stack = stack[:i]
 					break
 				}
 			}
 		case nethtml.TextToken:
-			text := string(z.Text())
-			send := htmlTextNeedsTranslation(text) && !htmlAncestorSkipsText(stack)
-			pieces = append(pieces, htmlPiece{raw: tokenRaw, text: text, send: send})
-		default:
-			pieces = append(pieces, htmlPiece{raw: tokenRaw})
+			if skip {
+				continue
+			}
+			value := string(z.Text())
+			fields := strings.Fields(value)
+			if len(fields) == 0 {
+				space = true
+				continue
+			}
+			if text.Len() > 0 && (space || !strings.HasPrefix(value, fields[0])) {
+				text.WriteByte(' ')
+			}
+			start := text.Len()
+			text.WriteString(strings.Join(fields, " "))
+			nodes = append(nodes, htmlTextNode{len(doc.raw) - 1, start, text.Len()})
+			space = !strings.HasSuffix(value, fields[len(fields)-1])
 		}
 	}
-	if rebuilt.String() != raw {
-		return nil, errors.New("译文没有保留原文结构，已丢弃这次结果")
+	flush()
+	if strings.Join(doc.raw, "") != raw {
+		return htmlDocument{}, errors.New("译文没有保留原文结构，已丢弃这次结果")
 	}
-	return pieces, nil
+	return doc, nil
+}
+
+// 只跨行内标签合并。进入和离开块时都结束当前段，嵌套容器不会串段。
+func htmlTranslationInline(tag string) bool {
+	switch tag {
+	case "span", "a", "b", "strong", "em", "i", "u", "small", "font", "sup", "sub", "label", "br":
+		return true
+	}
+	return false
+}
+
+func htmlTranslationSkipped(token nethtml.Token) bool {
+	switch token.Data {
+	case "script", "style", "noscript", "pre", "code", "textarea":
+		return true
+	}
+	for _, attr := range token.Attr {
+		if attr.Key == "hidden" || (attr.Key == "style" && htmlDisplayNoneRE.MatchString(attr.Val)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isVoidHTMLTag(tag string) bool {
@@ -351,97 +416,122 @@ func isVoidHTMLTag(tag string) bool {
 	}
 }
 
-func htmlAncestorSkipsText(stack []string) bool {
-	for _, tag := range stack {
-		switch tag {
-		case "script", "style", "noscript", "pre", "code", "textarea":
-			return true
-		}
-	}
-	return false
-}
-
-func htmlTextNeedsTranslation(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return false
-	}
-	return strings.IndexFunc(trimmed, unicode.IsLetter) >= 0
-}
-
-func visibleHTMLText(pieces []htmlPiece) string {
+func visibleHTMLText(doc htmlDocument) string {
 	var b strings.Builder
-	for _, piece := range pieces {
-		if piece.text == "" || !htmlTextNeedsTranslation(piece.text) {
-			continue
-		}
-		if piece.send {
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(piece.text)
-		}
+	for _, segment := range doc.segments {
+		b.WriteString(segment.text)
+		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
-func countSendableHTMLPieces(pieces []htmlPiece) int {
-	n := 0
-	for _, piece := range pieces {
-		if piece.send {
-			n++
-		}
-	}
-	return n
-}
-
-func htmlTextsWithinBudget(pieces []htmlPiece) ([]string, []htmlSend) {
+func htmlTextsWithinBudget(doc htmlDocument) ([]string, []htmlSend) {
 	remaining := mailTranslationMaxRunes
 	texts := make([]string, 0)
-	sent := make([]htmlSend, 0)
-	for i, piece := range pieces {
-		if !piece.send {
-			continue
+	var sent []htmlSend
+	for _, segment := range doc.segments {
+		n := utf8.RuneCountInString(segment.text)
+		if n > remaining {
+			if len(sent) > 0 {
+				break
+			}
+			// 只有首段本身超长才截断。未送出的节点保持原位，金额不能截半。
+			cut := len(string([]rune(segment.text)[:remaining]))
+			for i, node := range segment.nodes {
+				if node.end <= cut {
+					continue
+				}
+				if node.start >= cut || isHTMLNumber(segment.text[node.start:node.end]) {
+					segment.nodes = segment.nodes[:i]
+					cut = node.start
+				} else {
+					segment.suffix = segment.text[cut:node.end]
+					segment.nodes = segment.nodes[:i+1]
+				}
+				break
+			}
+			segment.text = strings.TrimSpace(segment.text[:cut])
+			if len(segment.nodes) == 0 {
+				break
+			}
 		}
-		n := utf8.RuneCountInString(piece.text)
-		if n <= remaining {
-			texts = append(texts, piece.text)
-			sent = append(sent, htmlSend{index: i})
-			remaining -= n
-			continue
-		}
-		if len(texts) > 0 || remaining == 0 {
+		texts = append(texts, segment.text)
+		sent = append(sent, segment)
+		remaining -= n
+		if remaining <= 0 {
 			break
 		}
-		rs := []rune(piece.text)
-		texts = append(texts, string(rs[:remaining]))
-		sent = append(sent, htmlSend{index: i, suffix: string(rs[remaining:])})
-		break
 	}
 	return texts, sent
 }
 
-func applyHTMLTranslations(pieces []htmlPiece, sent []htmlSend, translated []string) (string, error) {
+func isHTMLNumber(text string) bool {
+	match := htmlNumberRE.FindStringIndex(text)
+	return match != nil && match[0] == 0 && match[1] == len(text)
+}
+
+func applyHTMLTranslations(doc htmlDocument, sent []htmlSend, translated []string) (string, error) {
 	if len(translated) != len(sent) {
 		return "", errors.New("译文文本段数量与原文不一致，已丢弃这次结果")
 	}
-	replacements := make(map[int]string, len(sent))
-	for i, item := range sent {
+	raw := slices.Clone(doc.raw)
+	for i, segment := range sent {
 		text := translated[i]
 		if strings.TrimSpace(text) == "" {
 			return "", errors.New("AI 翻译结果不完整，已丢弃这次结果")
 		}
-		replacements[item.index] = html.EscapeString(text) + html.EscapeString(item.suffix)
+		if err := segment.replace(raw, text); err != nil {
+			return "", err
+		}
 	}
-	var b strings.Builder
-	for i, piece := range pieces {
-		if replaced, ok := replacements[i]; ok {
-			b.WriteString(replaced)
+	return strings.Join(raw, ""), nil
+}
+
+// 数字本身就是占位，按原顺序核对完整数值，避免把 $5000 误认成 $500。
+func (segment htmlSend) replace(raw []string, translated string) error {
+	original := htmlNumberRE.FindAllStringIndex(segment.text, -1)
+	matches := htmlNumberRE.FindAllStringIndex(translated, -1)
+	if len(original) != len(matches) {
+		return errors.New("译文改写了原文中的数字，已丢弃这次结果")
+	}
+	first, offset, next := 0, 0, 0
+	for i, pos := range original {
+		match := matches[i]
+		if segment.text[pos[0]:pos[1]] != translated[match[0]:match[1]] {
+			return errors.New("译文改写了原文中的数字，已丢弃这次结果")
+		}
+		// 只有独占节点的金额或数字需要原位保留。
+		for next < len(segment.nodes) && segment.nodes[next].end <= pos[0] {
+			next++
+		}
+		node := segment.nodes[next]
+		if node.start != pos[0] || node.end != pos[1] {
 			continue
 		}
-		b.WriteString(piece.raw)
+		before := translated[offset:match[0]]
+		if first < next {
+			replaceHTMLSide(raw, segment.nodes[first:next], before)
+		} else {
+			raw[node.index] = html.EscapeString(before) + raw[node.index]
+		}
+		first, offset = next+1, match[1]
 	}
-	return b.String(), nil
+	if first < len(segment.nodes) {
+		replaceHTMLSide(raw, segment.nodes[first:], translated[offset:])
+	} else if first > 0 {
+		raw[segment.nodes[first-1].index] += html.EscapeString(translated[offset:])
+	}
+	if segment.suffix != "" {
+		raw[segment.nodes[len(segment.nodes)-1].index] += html.EscapeString(segment.suffix)
+	}
+	return nil
+}
+
+func replaceHTMLSide(raw []string, nodes []htmlTextNode, text string) {
+	raw[nodes[0].index] = html.EscapeString(strings.TrimSpace(text))
+	for _, node := range nodes[1:] {
+		raw[node.index] = ""
+	}
 }
 
 func validateMailTranslationSegments(sourceSubject string, sources []string, sourceLanguage, translatedSubject string, translated []string) error {

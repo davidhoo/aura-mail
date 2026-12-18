@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -140,24 +141,19 @@ func TestTranslateMessageOffline(t *testing.T) {
 	t.Run("非中文会请求并保留时间地点和未确定状态", func(t *testing.T) {
 		subject := "Friday sync at Harbor Hall"
 		htmlBody := `<html><body><p>The Friday sync at Harbor Hall on 2026-12-18 15:00 is not yet confirmed.</p><p>Please write to <a href="https://example.com/schedule">alex@example.com</a>.</p></body></html>`
-		mu.Lock()
-		mode = "scripted"
-		scripted = htmlScriptedReply(t, htmlBody, "Harbor Hall 的周五同步", func(text string) string {
+		full := htmlScriptedReply(t, htmlBody, "Harbor Hall 的周五同步", func(text string) string {
 			switch strings.TrimSpace(text) {
 			case "The Friday sync at Harbor Hall on 2026-12-18 15:00 is not yet confirmed.":
 				return "Harbor Hall 在 2026-12-18 15:00 的周五同步尚未确定。"
-			case "Please write to":
-				if strings.HasSuffix(text, " ") {
-					return "请写信给 "
-				}
-				return "请写信给"
-			case "alex@example.com":
-				return text
+			case "Please write to alex@example.com.":
+				return "请写信给 alex@example.com。"
 			default:
 				t.Fatalf("未预期的文本段：%q", text)
 				return text
 			}
 		})
+		mu.Lock()
+		mode, scripted = "scripted", full
 		mu.Unlock()
 		before := translationRequestCount(&mu, &requests)
 		msg := seedTranslationMessage(t, store, "en-html", subject, "html", htmlBody, "flattened preview without the line break")
@@ -375,13 +371,8 @@ func TestTranslateMessageOffline(t *testing.T) {
 			switch strings.TrimSpace(text) {
 			case "Weekly Status Update":
 				return "每周状态更新"
-			case "Please":
-				if strings.HasSuffix(text, " ") {
-					return "请 "
-				}
-				return "请"
-			case "View Details":
-				return "查看详情"
+			case "Please View Details.":
+				return "请查看详情。"
 			default:
 				t.Fatalf("未预期的文本段：%q", text)
 				return text
@@ -471,6 +462,51 @@ func TestTranslateMessageOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("营销邮件按整句翻译且失败时保留上次完整译文", func(t *testing.T) {
+		const preview = `<div style="display:none">Preview text about the offer and the product name.</div>`
+		const start = preview + `<table><tr><td class="offer" style="color:blue">
+`
+		const end = `</td><td><button>Get started</button></td></tr></table><img src="https://example.com/banner.png">`
+		const body = start + `<span>Claim</span> <span>up to</span> <span>$500</span> <span>in credits for</span>
+<a href="https://example.com/product">Example API</a>` + end
+		msg := seedTranslationMessage(t, store, "offer", "Offer", "html", body, "")
+		reply := func(texts ...string) (MailTranslation, error) {
+			data, _ := json.Marshal(map[string]any{"sourceLanguage": "英语", "subject": "优惠", "texts": texts})
+			mu.Lock()
+			mode, scripted = "scripted", string(data)
+			mu.Unlock()
+			return svc.TranslateMessage(ctx, msg.ID, true)
+		}
+		const offer = "领取最高 $500 的 Example API 额度"
+		tr, err := reply(offer, "开始使用")
+		var payload struct {
+			MaxTokens int `json:"max_tokens"`
+			Messages  []struct{ Content string }
+		}
+		if e := json.Unmarshal(latestTranslationRequest(&mu, &requests), &payload); e != nil || len(payload.Messages) < 2 || payload.MaxTokens != 4096 {
+			t.Fatalf("模型请求或输出上限异常：%+v，%v", payload, e)
+		}
+		prompt := payload.Messages[1].Content
+		_, raw, ok := strings.Cut(prompt, "文本段：\n")
+		var got []string
+		if !ok || json.Unmarshal([]byte(raw), &got) != nil || !slices.Equal(got, []string{"Claim up to $500 in credits for Example API", "Get started"}) || strings.Contains(prompt, "Preview") {
+			t.Fatalf("请求应只含两段可见文字：%s", prompt)
+		}
+		want := start + `<span>领取最高</span> <span></span> <span>$500</span> <span>的 Example API 额度</span>
+<a href="https://example.com/product"></a>` + strings.Replace(end, "Get started", "开始使用", 1)
+		if err != nil || tr.Body != want {
+			t.Fatalf("应保留原有标签、金额和隐藏预览：%q，%v", tr.Body, err)
+		}
+		for _, bad := range [][]string{{offer}, {offer, " "}, {"领取最高 $5000 的额度", "开始"}, {"领取额度", "开始"}, {"领取 $500 和 $500", "开始"}} {
+			if partial, err := reply(bad...); err == nil || partial != (MailTranslation{}) {
+				t.Fatalf("无效译文应整封丢弃：%v，%+v，%v", bad, partial, err)
+			}
+			if cached, _ := svc.GetCachedMailTranslation(msg.ID); cached != tr {
+				t.Fatalf("失败结果覆盖了完整译文：%+v", cached)
+			}
+		}
+	})
+
 	t.Run("正文过长时尾部文字和标签留在原处", func(t *testing.T) {
 		subject := "Long note"
 		head := strings.Repeat("Hello ", 1000)
@@ -550,6 +586,64 @@ func TestTranslateMessageOffline(t *testing.T) {
 			t.Fatalf("未配置大模型不应发请求")
 		}
 	})
+}
+
+func TestHTMLTranslationBoundaries(t *testing.T) {
+	for _, tag := range []string{"p", "td", "th", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "figcaption", "dt", "dd", "caption", "button", "div"} {
+		t.Run(tag, func(t *testing.T) {
+			wrap := func(text string) string { return "<" + tag + ">" + text + "</" + tag + ">" }
+			doc, err := splitHTMLForTranslation("<div>" + wrap(`<b>First</b><br><em>offer</em>`) + wrap(`Second <a href="https://example.com">offer</a>`) + "</div>")
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts, _ := htmlTextsWithinBudget(doc)
+			if !slices.Equal(texts, []string{"First offer", "Second offer"}) {
+				t.Fatalf("相邻块应各自成段：%q", texts)
+			}
+		})
+	}
+}
+
+func TestHTMLTranslationHiddenAndNumbers(t *testing.T) {
+	const hidden = `<div STYLE="color:red; DiSpLaY : NoNe !important; width:0"><p>Preview</p></div><div HIDDEN="hidden"><span>Secret</span></div><noscript>Fallback</noscript><textarea>Input</textarea><pre>Sample</pre><code>Code</code><script>Script</script><style>Style</style>`
+	const body = `<p><label>Use</label> <sup>30</sup> <u>days</u> <small>for</small> <strong>&#36;1,500.00</strong> <i>per</i> <sub>team</sub><span hidden>Skip</span></p>`
+	doc, err := splitHTMLForTranslation(hidden + body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts, sent := htmlTextsWithinBudget(doc)
+	if !slices.Equal(texts, []string{"Use 30 days for $1,500.00 per team"}) {
+		t.Fatalf("只应发送合并后的可见文字：%q", texts)
+	}
+	got, err := applyHTMLTranslations(doc, sent, []string{"使用 30 天收费 $1,500.00 每个<团队>"})
+	want := hidden + `<p><label>使用</label> <sup>30</sup> <u>天收费</u> <small></small> <strong>&#36;1,500.00</strong> <i>每个&lt;团队&gt;</i> <sub></sub><span hidden>Skip</span></p>`
+	if err != nil || got != want {
+		t.Fatalf("隐藏节点、数字或转义结果异常：%s，%v", got, err)
+	}
+	if got, err := applyHTMLTranslations(doc, sent, []string{"使用 31 天收费 $1,500.00 每个团队"}); err == nil || got != "" {
+		t.Fatalf("不应接受被改写的纯数字：%s，%v", got, err)
+	}
+}
+
+func TestHTMLTranslationBudget(t *testing.T) {
+	head := strings.Repeat("A", mailTranslationMaxRunes-2)
+	for _, tc := range []struct{ body, sent, want string }{
+		{`<b>$500</b> left`, head, `<b>$500</b> left`},
+		{`<b>日本語</b> left`, head + "日本", `<b>語</b> left`},
+	} {
+		doc, err := splitHTMLForTranslation("<p>" + head + tc.body + "</p>")
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts, sent := htmlTextsWithinBudget(doc)
+		if !slices.Equal(texts, []string{tc.sent}) {
+			t.Fatal("截断位置不正确")
+		}
+		got, err := applyHTMLTranslations(doc, sent, []string{"译文"})
+		if err != nil || got != "<p>译文"+tc.want+"</p>" {
+			t.Fatalf("截断后原文应留在原节点：%s，%v", got, err)
+		}
+	}
 }
 
 func htmlScriptedReply(t *testing.T, rawHTML, subject string, translate func(string) string) string {
