@@ -39,6 +39,11 @@ import {
 import { ShortcutHint } from './ShortcutHint';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { closeAllFloatingLayers } from './FloatingLayer';
+import {
+  accountStatusBadge,
+  folderTreeContainsId,
+  splitFolderRoots,
+} from '../services/progressiveDisclosure';
 
 export type SidebarView =
   | 'today'
@@ -157,6 +162,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
   onToggleAccountPaused,
 }) => {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
+  const [customFoldersExpanded, setCustomFoldersExpanded] = useState(false);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const composingRef = useRef(false);
   const [folderMenu, setFolderMenu] = useState<{
@@ -209,6 +215,24 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
   }, [folderOwnerAccountId, folders]);
 
   const folderTree = useMemo(() => buildFolderTree(scopedFolders), [scopedFolders]);
+  const { system: systemFolderRoots, custom: customFolderRoots } = useMemo(
+    () => splitFolderRoots(folderTree),
+    [folderTree]
+  );
+  const activeInCustomFolders = useMemo(
+    () =>
+      activeView === 'folder' &&
+      folderTreeContainsId(customFolderRoots, activeFolderId),
+    [activeView, customFolderRoots, activeFolderId]
+  );
+
+  // 切换账号时「更多文件夹」恢复默认折叠；选中自定义文件夹（或其子孙节点）时自动展开
+  useEffect(() => {
+    setCustomFoldersExpanded(false);
+  }, [folderOwnerAccountId]);
+  useEffect(() => {
+    if (activeInCustomFolders) setCustomFoldersExpanded(true);
+  }, [activeInCustomFolders, activeFolderId]);
 
   const toggleExpand = (folderId: string, defaultExpanded: boolean) => {
     setCollapsedMap((prev) => {
@@ -607,6 +631,15 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           ) : (
             accounts.map((acc) => {
               const selected = activeAccountId === acc.id;
+              const badge = accountStatusBadge(acc);
+              const providerLabel =
+                acc.provider === 'imap'
+                  ? 'IMAP'
+                  : acc.provider === 'exchange-graph'
+                    ? 'Graph'
+                    : acc.provider === 'exchange-eas'
+                      ? 'EAS'
+                      : 'EWS';
               return (
                 <button
                   key={acc.id}
@@ -627,9 +660,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                         ? `${acc.email} · 双通道已启用（内网 EWS / 外网免 VPN EAS），当前走 ${
                             acc.activeTransport === 'eas' ? 'EAS 免 VPN' : 'EWS 内网'
                           }`
-                        : acc.provider === 'imap'
-                          ? `${acc.email} · IMAP 按需同步`
-                          : `${acc.email} · 最近 ${acc.syncWindowDays} 天按需同步`
+                        : `${acc.email} · ${providerLabel} · 最近 ${acc.syncWindowDays} 天按需同步`
                   }
                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
                     acc.paused
@@ -653,31 +684,19 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                     />
                     <span className="truncate">{acc.label}</span>
                   </span>
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
-                      acc.paused
-                        ? 'bg-zinc-500/12 text-zinc-500'
-                        : acc.easFallbackEndpoint && acc.activeTransport === 'eas'
-                          ? 'bg-teal-500/12 text-teal-700'
-                          : acc.easFallbackEndpoint
-                            ? 'bg-blue-500/10 text-blue-700'
-                            : 'bg-black/[0.045] text-zinc-500'
-                    }`}
-                  >
-                    {acc.paused
-                      ? '已暂停'
-                      : acc.provider === 'imap'
-                        ? 'IMAP'
-                        : acc.provider === 'exchange-graph'
-                          ? 'Graph'
-                          : acc.provider === 'exchange-eas'
-                            ? 'EAS'
-                            : acc.easFallbackEndpoint
-                              ? acc.activeTransport === 'eas'
-                                ? '免VPN'
-                                : 'EWS+'
-                              : 'EWS'}
-                  </span>
+                  {badge && (
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
+                        badge.tone === 'paused'
+                          ? 'bg-zinc-500/12 text-zinc-500'
+                          : badge.tone === 'error'
+                            ? 'bg-rose-500/12 text-rose-700'
+                            : 'bg-teal-500/12 text-teal-700'
+                      }`}
+                    >
+                      {badge.label}
+                    </span>
+                  )}
                 </button>
               );
             })
@@ -701,7 +720,36 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
               </button>
             </div>
             <div className="space-y-0.5">
-              {folderTree.map((node) => renderFolderNode(node, 0))}
+              {systemFolderRoots.map((node) => renderFolderNode(node, 0))}
+              {customFolderRoots.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    aria-expanded={customFoldersExpanded}
+                    aria-controls="sidebar-custom-folders"
+                    onClick={() => setCustomFoldersExpanded((v) => !v)}
+                    title={
+                      customFoldersExpanded ? '收起自定义文件夹' : '展开自定义文件夹'
+                    }
+                    className="flex w-full items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-[12px] font-medium text-zinc-500 transition hover:bg-black/[0.04] hover:text-zinc-800"
+                  >
+                    {customFoldersExpanded ? (
+                      <ChevronDown className="h-3 w-3 shrink-0 text-zinc-400" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                    )}
+                    <FolderIcon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    <span className="truncate">
+                      更多文件夹 ({customFolderRoots.length})
+                    </span>
+                  </button>
+                  {customFoldersExpanded && (
+                    <div id="sidebar-custom-folders" className="space-y-0.5">
+                      {customFolderRoots.map((node) => renderFolderNode(node, 0))}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
         )}

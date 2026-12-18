@@ -27,6 +27,7 @@ import {
   MailOpen,
   MapPin,
   MessageSquare,
+  MoreHorizontal,
   Paperclip,
   PenLine,
   Phone,
@@ -86,6 +87,12 @@ import {
 } from './FloatingLayer';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  aiSummaryMetaText,
+  attachmentToggleLabel,
+  hasExpandableAiDetails,
+  visibleAttachmentCount,
+} from '../services/progressiveDisclosure';
 
 interface MailDetailPaneProps {
   selectedSummary: MessageSummary | null;
@@ -553,6 +560,11 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const [recipientsExpanded, setRecipientsExpanded] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [categoryMenuOpen, setCategoryMenuOpen] = useState(false);
+  // 展开状态记录归属邮件 id，从 A 切到 B 首帧即自动恢复收起，不依赖 effect 时序
+  const [aiDetailExpandedFor, setAiDetailExpandedFor] = useState<string | null>(null);
+  const [attachmentsExpandedFor, setAttachmentsExpandedFor] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [moreMenuActiveIndex, setMoreMenuActiveIndex] = useState(-1);
   const [detailContextMenu, setDetailContextMenu] = useState<{
     x: number;
     y: number;
@@ -563,7 +575,13 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     y: number;
     att: AttachmentMeta;
   } | null>(null);
-  const categoryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuItemsRef = useRef<ContextMenuItem[]>([]);
+  const moreMenuActiveIndexRef = useRef(-1);
+  moreMenuActiveIndexRef.current = moreMenuActiveIndex;
+  const aiCardRef = useRef<HTMLDivElement | null>(null);
+  const aiDetailButtonRef = useRef<HTMLButtonElement | null>(null);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [savingCategories, setSavingCategories] = useState(false);
   const [meetingResponding, setMeetingResponding] = useState<'accept' | 'tentative' | 'decline' | null>(null);
@@ -584,6 +602,10 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     setOpenAddressKey(null);
     setRecipientsExpanded(false);
     setCategoryMenuOpen(false);
+    setAiDetailExpandedFor(null);
+    setAttachmentsExpandedFor(null);
+    setMoreMenuOpen(false);
+    setMoreMenuActiveIndex(-1);
     setDetailContextMenu(null);
     setAttachmentMenu(null);
     setNewCategoryName('');
@@ -714,6 +736,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     const closeFloating = () => {
       setOpenAddressKey(null);
       setCategoryMenuOpen(false);
+      setMoreMenuOpen(false);
+      setMoreMenuActiveIndex(-1);
       setDetailContextMenu(null);
       setAttachmentMenu(null);
     };
@@ -721,12 +745,131 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     return () => window.removeEventListener(CLOSE_FLOATING_EVENT, closeFloating);
   }, []);
 
-  // 分类标签浮层同样通过 Portal 固定定位，避免被工具栏/阅读器容器裁剪或层叠上下文遮挡
-  const categoryMenuStyle = useAnchoredLayerStyle(categoryMenuOpen, categoryButtonRef, {
+  // 分类标签浮层与「⋯ 更多」菜单共用 Portal + 固定定位锚点，兼容 --aura-ui-zoom 与窄窗口钳制
+  const categoryMenuStyle = useAnchoredLayerStyle(categoryMenuOpen, moreButtonRef, {
     width: 240,
     offset: 6,
     maxHeight: 380,
+    align: 'end',
   });
+  const moreMenuStyle = useAnchoredLayerStyle(moreMenuOpen, moreButtonRef, {
+    width: 220,
+    offset: 6,
+    maxHeight: 420,
+    align: 'end',
+  });
+  const moreMenuPositioned = moreMenuStyle !== null;
+
+  // 浮层定位样式就绪后再把焦点交给菜单容器（键盘 ↑/↓/Enter/Esc 由下方捕获监听处理）
+  useEffect(() => {
+    if (moreMenuOpen && moreMenuPositioned) {
+      moreMenuRef.current?.focus({ preventScroll: true });
+    }
+  }, [moreMenuOpen, moreMenuPositioned]);
+
+  const activateMoreMenuItem = useCallback((item: ContextMenuItem) => {
+    if (item.separator || item.disabled) return;
+    setMoreMenuOpen(false);
+    setMoreMenuActiveIndex(-1);
+    void item.onSelect?.();
+    // 仅在执行本地动作且焦点未被新弹层接管时把焦点还给「⋯ 更多」按钮
+    if (item.id !== 'more-categories' && item.id !== 'more-move' && item.id !== 'more-delete') {
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) {
+          moreButtonRef.current?.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, []);
+
+  // 「⋯ 更多」菜单：↑/↓ 移动高亮、Enter/Space 执行、Esc/点击外部关闭并归还焦点；
+  // 捕获阶段拦截单键快捷键，避免菜单打开时误触 J/K/E/L/S 等全局操作。
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (moreMenuRef.current?.contains(target) || moreButtonRef.current?.contains(target)) return;
+      setMoreMenuOpen(false);
+      setMoreMenuActiveIndex(-1);
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body || !document.activeElement) {
+          moreButtonRef.current?.focus({ preventScroll: true });
+        }
+      });
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey || e.altKey) && e.key !== 'Escape') return;
+      if (e.key === 'Tab') {
+        setMoreMenuOpen(false);
+        setMoreMenuActiveIndex(-1);
+        return;
+      }
+      const handledKey =
+        e.key === 'Escape' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'Enter' ||
+        e.key === ' ';
+      if (handledKey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (e.key === 'Escape') {
+          setMoreMenuOpen(false);
+          setMoreMenuActiveIndex(-1);
+          requestAnimationFrame(() => moreButtonRef.current?.focus({ preventScroll: true }));
+          return;
+        }
+        const list = moreMenuItemsRef.current;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (list.length === 0) return;
+          setMoreMenuActiveIndex((prev) => {
+            const step = e.key === 'ArrowDown' ? 1 : -1;
+            let next = prev < 0 && step < 0 ? list.length : prev;
+            for (let i = 0; i < list.length; i++) {
+              next = (next + step + list.length) % list.length;
+              const candidate = list[next];
+              if (candidate && !candidate.separator && !candidate.disabled) return next;
+            }
+            return prev;
+          });
+          return;
+        }
+        const currentItem = list[moreMenuActiveIndexRef.current];
+        if (currentItem && !currentItem.separator && !currentItem.disabled) {
+          activateMoreMenuItem(currentItem);
+        }
+        return;
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.stopImmediatePropagation();
+      }
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && moreMenuRef.current?.contains(target)) return;
+      setMoreMenuOpen(false);
+      setMoreMenuActiveIndex(-1);
+    };
+    const close = () => {
+      setMoreMenuOpen(false);
+      setMoreMenuActiveIndex(-1);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('blur', close);
+    window.addEventListener(CLOSE_FLOATING_EVENT, close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener(CLOSE_FLOATING_EVENT, close);
+    };
+  }, [moreMenuOpen, activateMoreMenuItem]);
 
   const handleCopyAddress = useCallback(
     (text: string, toastMsg: string) => {
@@ -1011,184 +1154,136 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     },
   ];
 
+  // P1-2 顶部操作栏收口：「⋯ 更多」菜单保留全部低频操作与权限规则
+  const moreMenuItems: ContextMenuItem[] = [];
+  moreMenuItems.push(
+    {
+      id: 'more-toggle-read',
+      label: current.isRead ? '标为未读' : '标为已读',
+      icon: current.isRead ? (
+        <MailOpen className="h-3.5 w-3.5" />
+      ) : (
+        <Mail className="h-3.5 w-3.5" />
+      ),
+      disabled: accountServerWriteBlocked,
+      onSelect: () => onToggleRead(current.id, !current.isRead),
+    },
+    {
+      id: 'more-toggle-star',
+      label: current.localStarred ? '取消星标' : '加星标',
+      icon: (
+        <Star
+          className={`h-3.5 w-3.5 ${current.localStarred ? 'fill-amber-400 text-amber-400' : ''}`}
+        />
+      ),
+      shortcut: 'S',
+      onSelect: () => onToggleStar(current.id),
+    }
+  );
+  if (onUpdateCategories) {
+    moreMenuItems.push({
+      id: 'more-categories',
+      label: '管理分类标签…',
+      icon: <Tag className="h-3.5 w-3.5" />,
+      disabled: accountServerWriteBlocked,
+      onSelect: () => {
+        closeAllFloatingLayers();
+        setMoreMenuOpen(false);
+        setMoreMenuActiveIndex(-1);
+        setCategoryMenuOpen(true);
+      },
+    });
+  }
+  moreMenuItems.push(
+    {
+      id: 'more-snooze',
+      label: '稍后处理',
+      icon: <Clock className="h-3.5 w-3.5" />,
+      shortcut: 'L',
+      onSelect: () => onSnoozeLocal(current.id),
+    },
+    {
+      id: 'more-archive',
+      label: current.localArchived ? '取消本地归档' : '归档（仅本地）',
+      icon: <Archive className="h-3.5 w-3.5 text-emerald-600" />,
+      shortcut: 'E',
+      onSelect: () => onArchiveLocal(current.id, !current.localArchived),
+    },
+    { id: 'more-sep-1', separator: true },
+    {
+      id: 'more-move',
+      label: '移动到文件夹…',
+      icon: <FolderInput className="h-3.5 w-3.5" />,
+      disabled: accountServerWriteBlocked,
+      onSelect: () => onRequestMove(current),
+    }
+  );
+  if (detail?.bodyType === 'html') {
+    moreMenuItems.push({
+      id: 'more-view-mode',
+      label: viewMode === 'rich' ? '切换为纯文本视图' : '切换为富文本视图',
+      icon: <Code2 className="h-3.5 w-3.5" />,
+      onSelect: () => setViewMode((m) => (m === 'rich' ? 'plain' : 'rich')),
+    });
+  } else if (!detail) {
+    moreMenuItems.push({
+      id: 'more-view-mode',
+      label: '切换纯文本 / 富文本视图',
+      icon: <Code2 className="h-3.5 w-3.5" />,
+      disabled: true,
+    });
+  }
+  moreMenuItems.push(
+    {
+      id: 'more-print',
+      label: '打印…',
+      icon: <Printer className="h-3.5 w-3.5" />,
+      shortcut: '⌘P',
+      disabled: !detail,
+      onSelect: handlePrint,
+    },
+    {
+      id: 'more-export-pdf',
+      label: exportingPdf ? '正在导出 PDF…' : '导出为 A4 PDF…',
+      icon: exportingPdf ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      ) : (
+        <FileDown className="h-3.5 w-3.5" />
+      ),
+      disabled: !detail || exportingPdf,
+      onSelect: () => void handleExportPDF(),
+    },
+    { id: 'more-sep-2', separator: true },
+    {
+      id: 'more-delete',
+      label: '删除（移入「已删除邮件」）…',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      disabled: accountServerWriteBlocked,
+      onSelect: () => onRequestDelete(current),
+    }
+  );
+  moreMenuItemsRef.current = moreMenuItems;
+
   const toolbar = (
     <>
-      {/* 顶部原生拖拽标题栏 + 阅读操作工具条 */}
-      <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between border-b border-black/[0.05] px-4">
-        <div className="app-no-drag flex items-center gap-1">
-          <button
-            onClick={() => onToggleStar(current.id)}
-            title="星标邮件"
-            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-amber-500"
-          >
-            <Star
-              className={`h-4 w-4 ${
-                current.localStarred ? 'fill-amber-400 text-amber-400' : ''
-              }`}
-            />
-            <ShortcutHint keys="S" visible={showShortcutHints} placement="bottom-corner" />
-          </button>
-          {onUpdateCategories && (
-            <div className="relative" onClick={(e) => e.stopPropagation()}>
-              <button
-                ref={categoryButtonRef}
-                type="button"
-                onClick={() => setCategoryMenuOpen((v) => !v)}
-                title="管理分类标签（同步 Exchange Categories）"
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  categoryMenuOpen || (current.categories && current.categories.length > 0)
-                    ? 'bg-blue-500/10 text-blue-600'
-                    : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
-                }`}
-              >
-                <Tag className="h-3.5 w-3.5" />
-              </button>
-              {categoryMenuOpen && categoryMenuStyle && (
-                <Portal>
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    style={categoryMenuStyle}
-                    className="overflow-y-auto rounded-xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl"
-                  >
-                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-zinc-500">
-                    <span>Exchange 分类标签</span>
-                    {savingCategories && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
-                  </div>
-                  <div className="max-h-44 space-y-0.5 overflow-y-auto">
-                    {(() => {
-                      const currentCats = current.categories || [];
-                      const allNames = Array.from(
-                        new Set([
-                          ...categoryPresets.map((p) => p.name),
-                          ...currentCats,
-                          '红色类别',
-                          '橙色类别',
-                          '黄色类别',
-                          '绿色类别',
-                          '蓝色类别',
-                          '紫色类别',
-                        ])
-                      );
-                      return allNames.map((name) => {
-                        const checked = currentCats.includes(name);
-                        const st = getCategoryChipStyle(name, categoryColorMap);
-                        return (
-                          <button
-                            key={name}
-                            type="button"
-                            disabled={savingCategories}
-                            onClick={async () => {
-                              const next = checked
-                                ? currentCats.filter((c) => c !== name)
-                                : [...currentCats, name];
-                              setSavingCategories(true);
-                              try {
-                                await onUpdateCategories(current.id, next);
-                              } finally {
-                                setSavingCategories(false);
-                              }
-                            }}
-                            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-black/[0.045]"
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} />
-                              <span className="truncate">{name}</span>
-                            </span>
-                            {checked && <Check className="h-3.5 w-3.5 shrink-0 text-blue-600" />}
-                          </button>
-                        );
-                      });
-                    })()}
-                  </div>
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      const trimmed = newCategoryName.trim();
-                      if (!trimmed || savingCategories) return;
-                      const currentCats = current.categories || [];
-                      if (currentCats.includes(trimmed)) {
-                        setNewCategoryName('');
-                        return;
-                      }
-                      setSavingCategories(true);
-                      try {
-                        await onUpdateCategories(current.id, [...currentCats, trimmed]);
-                        setNewCategoryName('');
-                      } finally {
-                        setSavingCategories(false);
-                      }
-                    }}
-                    className="mt-2 flex items-center gap-1 border-t border-black/[0.06] pt-2"
-                  >
-                    <input
-                      type="text"
-                      value={newCategoryName}
-                      onChange={(e) => setNewCategoryName(e.target.value)}
-                      placeholder="新建自定义标签…"
-                      className="min-w-0 flex-1 rounded-lg border border-black/[0.08] bg-zinc-50 px-2 py-1 text-[11.5px] text-zinc-800 outline-none focus:border-blue-500/40 focus:bg-white"
-                    />
-                    <button
-                      type="submit"
-                      disabled={!newCategoryName.trim() || savingCategories}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white transition hover:bg-blue-700 disabled:opacity-40"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                  </form>
-                  </div>
-                </Portal>
-              )}
-            </div>
-          )}
-          <button
-            onClick={() => onToggleRead(current.id, !current.isRead)}
-            title={current.isRead ? '标为未读' : '标为已读'}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
-          >
-            <MailOpen className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => onSnoozeLocal(current.id)}
-            title="本地延后处理"
-            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
-          >
-            <Clock className="h-4 w-4" />
-            <ShortcutHint keys="L" visible={showShortcutHints} placement="bottom-corner" />
-          </button>
-          <button
-            onClick={() => onArchiveLocal(current.id, !current.localArchived)}
-            title={current.localArchived ? '取消本地归档' : '仅本地归档'}
-            className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-emerald-600"
-          >
-            <Archive className="h-4 w-4" />
-            <ShortcutHint keys="E" visible={showShortcutHints} placement="bottom-corner" />
-          </button>
-          <button
-            onClick={() => onRequestMove(current)}
-            title="移动到文件夹…"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-blue-600"
-          >
-            <FolderInput className="h-4 w-4" />
-          </button>
-          <button
-            onClick={() => onRequestDelete(current)}
-            title="删除（移入服务器「已删除邮件」）"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-rose-50 hover:text-rose-600"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
+      {/* 顶部原生拖拽标题栏 + 阅读操作工具条（主栏只留高频主路径，低频操作收进「⋯ 更多」） */}
+      <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.05] px-4">
+        <div className="app-no-drag flex min-w-0 items-center gap-1">
           {detail && (
             <>
               <button
+                type="button"
                 onClick={() => onReply(detail, false)}
                 title="回复发件人"
-                className="relative ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
+                className="relative inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
               >
                 <Reply className="h-3.5 w-3.5" />
                 <span>回复</span>
                 <ShortcutHint keys="R" visible={showShortcutHints} placement="bottom-corner" />
               </button>
               <button
+                type="button"
                 onClick={() => onReply(detail, true)}
                 title="回复全部收件人与抄送"
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
@@ -1197,6 +1292,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 <span>回复全部</span>
               </button>
               <button
+                type="button"
                 onClick={() => onForward(detail)}
                 title="转发邮件（保留原正文与原附件）"
                 className="relative inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-black/[0.07] bg-white px-2.5 text-[12px] font-medium whitespace-nowrap text-zinc-700 transition hover:bg-zinc-50"
@@ -1233,73 +1329,235 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           )}
         </div>
 
-        <div className="app-no-drag flex items-center gap-1.5">
+        <div className="app-no-drag flex shrink-0 items-center gap-1.5">
           {detail && (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] whitespace-nowrap text-zinc-500">
+            <span
+              title={detail.fetchedFromRemote ? '刚按需拉取并缓存' : '本地已缓存'}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[10.5px] whitespace-nowrap text-zinc-500"
+            >
               {detail.fetchedFromRemote ? (
                 <>
                   <CloudDownload className="h-3 w-3 text-blue-500" />
-                  <span>刚按需拉取并缓存</span>
+                  <span className="hidden min-[680px]:inline">刚按需拉取并缓存</span>
                 </>
               ) : (
                 <>
                   <HardDrive className="h-3 w-3 text-emerald-600" />
-                  <span>本地已缓存</span>
+                  <span className="hidden min-[680px]:inline">本地已缓存</span>
                 </>
               )}
             </span>
           )}
           {detail && (
-            <>
-              <button
-                type="button"
-                onClick={() => (findOpen ? (setFindOpen(false), setFindQuery('')) : openFindBar())}
-                title="正文内查找"
-                className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                  findOpen
-                    ? 'bg-blue-500/12 text-blue-600'
-                    : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
-                }`}
-              >
-                <Search className="h-3.5 w-3.5" />
-                <ShortcutHint keys="⌘F" visible={showShortcutHints} placement="bottom-corner" />
-              </button>
-              <button
-                type="button"
-                onClick={handlePrint}
-                title="打印邮件"
-                className="relative flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
-              >
-                <Printer className="h-3.5 w-3.5" />
-                <ShortcutHint keys="⌘P" visible={showShortcutHints} placement="bottom-corner" />
-              </button>
-              <button
-                type="button"
-                disabled={exportingPdf}
-                onClick={() => void handleExportPDF()}
-                title="一键导出为 A4 PDF"
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900 disabled:opacity-45"
-              >
-                {exportingPdf ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
-                ) : (
-                  <FileDown className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </>
-          )}
-          {detail?.bodyType === 'html' && (
             <button
-              onClick={() => setViewMode((m) => (m === 'rich' ? 'plain' : 'rich'))}
-              title="切换富文本 / 纯文本视图"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] whitespace-nowrap text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-900"
+              type="button"
+              onClick={() => (findOpen ? (setFindOpen(false), setFindQuery('')) : openFindBar())}
+              title="正文内查找"
+              className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                findOpen
+                  ? 'bg-blue-500/12 text-blue-600'
+                  : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
+              }`}
             >
-              <Code2 className="h-3.5 w-3.5" />
-              <span>{viewMode === 'rich' ? '纯文本' : '富文本'}</span>
+              <Search className="h-3.5 w-3.5" />
+              <ShortcutHint keys="⌘F" visible={showShortcutHints} placement="bottom-corner" />
             </button>
           )}
+          <button
+            ref={moreButtonRef}
+            type="button"
+            onClick={() => {
+              setMoreMenuActiveIndex(-1);
+              if (moreMenuOpen) {
+                setMoreMenuOpen(false);
+                return;
+              }
+              closeAllFloatingLayers();
+              setCategoryMenuOpen(false);
+              setOpenAddressKey(null);
+              setMoreMenuOpen(true);
+            }}
+            title="更多操作"
+            aria-label="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            aria-controls={moreMenuOpen ? 'detail-more-menu' : undefined}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition ${
+              moreMenuOpen
+                ? 'bg-black/[0.06] text-zinc-900'
+                : 'text-zinc-500 hover:bg-black/[0.05] hover:text-zinc-900'
+            }`}
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </button>
         </div>
       </div>
+
+      {/* 分类标签浮层（从「⋯ 更多」进入，Portal + useAnchoredLayerStyle 固定定位） */}
+      {onUpdateCategories && categoryMenuOpen && categoryMenuStyle && (
+        <Portal>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={categoryMenuStyle}
+            role="dialog"
+            aria-label="管理分类标签"
+            className="overflow-y-auto rounded-xl border border-black/[0.09] bg-white/96 p-2.5 shadow-[0_14px_36px_rgba(15,23,42,0.16)] backdrop-blur-xl"
+          >
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-zinc-500">
+              <span>Exchange 分类标签</span>
+              {savingCategories && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
+            </div>
+            <div className="max-h-44 space-y-0.5 overflow-y-auto">
+              {(() => {
+                const currentCats = current.categories || [];
+                const allNames = Array.from(
+                  new Set([
+                    ...categoryPresets.map((p) => p.name),
+                    ...currentCats,
+                    '红色类别',
+                    '橙色类别',
+                    '黄色类别',
+                    '绿色类别',
+                    '蓝色类别',
+                    '紫色类别',
+                  ])
+                );
+                return allNames.map((name) => {
+                  const checked = currentCats.includes(name);
+                  const st = getCategoryChipStyle(name, categoryColorMap);
+                  return (
+                    <button
+                      key={name}
+                      type="button"
+                      disabled={savingCategories || accountServerWriteBlocked}
+                      onClick={async () => {
+                        const next = checked
+                          ? currentCats.filter((c) => c !== name)
+                          : [...currentCats, name];
+                        setSavingCategories(true);
+                        try {
+                          await onUpdateCategories(current.id, next);
+                        } finally {
+                          setSavingCategories(false);
+                        }
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] text-zinc-700 transition hover:bg-black/[0.045] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} />
+                        <span className="truncate">{name}</span>
+                      </span>
+                      {checked && <Check className="h-3.5 w-3.5 shrink-0 text-blue-600" />}
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const trimmed = newCategoryName.trim();
+                if (!trimmed || savingCategories || accountServerWriteBlocked) return;
+                const currentCats = current.categories || [];
+                if (currentCats.includes(trimmed)) {
+                  setNewCategoryName('');
+                  return;
+                }
+                setSavingCategories(true);
+                try {
+                  await onUpdateCategories(current.id, [...currentCats, trimmed]);
+                  setNewCategoryName('');
+                } finally {
+                  setSavingCategories(false);
+                }
+              }}
+              className="mt-2 flex items-center gap-1 border-t border-black/[0.06] pt-2"
+            >
+              <input
+                type="text"
+                value={newCategoryName}
+                disabled={accountServerWriteBlocked}
+                onChange={(e) => setNewCategoryName(e.target.value)}
+                placeholder="新建自定义标签…"
+                className="min-w-0 flex-1 rounded-lg border border-black/[0.08] bg-zinc-50 px-2 py-1 text-[11.5px] text-zinc-800 outline-none focus:border-blue-500/40 focus:bg-white disabled:opacity-45"
+              />
+              <button
+                type="submit"
+                disabled={!newCategoryName.trim() || savingCategories || accountServerWriteBlocked}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white transition hover:bg-blue-700 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </div>
+        </Portal>
+      )}
+
+      {/* P1-2 「⋯ 更多」下拉菜单（Portal + Z_LAYER.dropdown + useAnchoredLayerStyle） */}
+      {moreMenuOpen && moreMenuStyle && (
+        <Portal>
+          <div
+            ref={moreMenuRef}
+            id="detail-more-menu"
+            role="menu"
+            aria-label="更多操作"
+            tabIndex={-1}
+            style={moreMenuStyle}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className="glass-capsule overflow-y-auto rounded-xl border border-black/[0.08] p-1 text-[12.5px] text-zinc-800 shadow-lg outline-none"
+          >
+            {moreMenuItems.map((item, idx) =>
+              item.separator ? (
+                <div
+                  key={item.id}
+                  role="separator"
+                  className="my-1 border-t border-black/[0.06]"
+                />
+              ) : (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onMouseEnter={() => {
+                    if (!item.disabled) setMoreMenuActiveIndex(idx);
+                  }}
+                  onClick={() => activateMoreMenuItem(item)}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+                    item.disabled
+                      ? 'cursor-default text-zinc-400 opacity-50'
+                      : item.danger
+                        ? moreMenuActiveIndex === idx
+                          ? 'bg-rose-50 text-rose-700'
+                          : 'text-rose-600 hover:bg-rose-50'
+                        : moreMenuActiveIndex === idx
+                          ? 'bg-black/[0.06]'
+                          : 'hover:bg-black/[0.05]'
+                  }`}
+                >
+                  <span
+                    className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center ${
+                      item.danger ? '' : 'text-zinc-500'
+                    }`}
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  {item.shortcut && (
+                    <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-zinc-400">
+                      {item.shortcut}
+                    </span>
+                  )}
+                </button>
+              )
+            )}
+          </div>
+        </Portal>
+      )}
     </>
   );
 
@@ -1315,12 +1573,22 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   ! 重要
                 </span>
               )}
+              {current.localStarred && (
+                <span
+                  title="已加星标"
+                  aria-label="已加星标"
+                  className="inline-flex shrink-0 items-center justify-center text-amber-500"
+                >
+                  <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                </span>
+              )}
               <h2 className="text-[17px] leading-snug font-semibold text-zinc-950">
                 {current.subject}
               </h2>
             </div>
             {(current.lastVerb ||
               current.flagStatus === 'complete' ||
+              current.localArchived ||
               (current.categories && current.categories.length > 0)) && (
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                 {current.lastVerb === 'replied' && (
@@ -1347,6 +1615,12 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                     <span>旗标已完成</span>
                   </span>
                 )}
+                {current.localArchived && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                    <Archive className="h-3 w-3" />
+                    <span>已本地归档</span>
+                  </span>
+                )}
                 {(current.categories || []).map((cat) => {
                   const st = getCategoryChipStyle(cat, categoryColorMap);
                   return (
@@ -1356,7 +1630,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                     >
                       <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} />
                       <span>{cat}</span>
-                      {onUpdateCategories && (
+                      {onUpdateCategories && !accountServerWriteBlocked && (
                         <button
                           type="button"
                           onClick={() =>
@@ -1513,90 +1787,145 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           </div>
         </div>
 
-        {/* System 2 (DeepSeek) AI 深度摘要与一键意图草稿卡片（Draft-Only，点击胶囊仅填草稿） */}
-        {current.ai?.oneLineAsk && (
-          <div className="mt-3 rounded-2xl border border-indigo-500/15 bg-gradient-to-br from-indigo-50/70 via-white/95 to-blue-50/50 p-3 shadow-[0_1px_4px_rgba(79,70,229,0.06)]">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900">
-                <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
-                <span className="truncate">{current.ai.oneLineAsk}</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {current.ai.summarizedAt ? (
-                  <span
-                    title={`摘要生成于 ${formatFullDateTime(current.ai.summarizedAt)}${current.ai.summaryModel ? ` · 模型：${current.ai.summaryModel}` : ''}`}
-                    className="text-[10.5px] tabular-nums text-zinc-400"
-                  >
-                    {formatMailTime(current.ai.summarizedAt)} 生成
-                  </span>
-                ) : null}
-                {current.ai.deadline && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-700">
-                    <Clock className="h-3 w-3" />
-                    <span>截止：{current.ai.deadline}</span>
-                  </span>
-                )}
-                {current.ai.intentLabel && (
-                  <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700">
-                    {current.ai.intentLabel}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {current.ai.summaryPoints && current.ai.summaryPoints.length > 0 && (
-              <ul className="mt-2 space-y-1 text-[12px] leading-relaxed text-zinc-700">
-                {current.ai.summaryPoints.map((pt, i) => (
-                  <li key={i} className="flex items-start gap-1.5">
-                    <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-indigo-400" />
-                    <span>{pt}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {current.ai.extractedAction?.label && (
-              <div className="mt-2 rounded-xl bg-white/80 px-2.5 py-1.5 text-[11.5px] text-zinc-700 ring-1 ring-black/[0.04]">
-                <div className="flex items-start gap-1.5">
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-                      <span className="shrink-0 whitespace-nowrap font-medium text-zinc-900">建议行动</span>
-                      <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-600/12 px-2 py-0.5 font-medium text-emerald-700">
-                        {current.ai.extractedAction.label}
+        {/* P1-1 System 2 (DeepSeek) AI 摘要卡：默认只留「一句话诉求 + 建议行动」，其余按需展开（Draft-Only） */}
+        {current.ai?.oneLineAsk &&
+          (() => {
+            const ai = current.ai;
+            const hasDetails = hasExpandableAiDetails(ai, Boolean(detail));
+            const expanded = hasDetails && aiDetailExpandedFor === current.id;
+            const metaText = aiSummaryMetaText({
+              timeLabel: ai.summarizedAt ? formatFullDateTime(ai.summarizedAt) : '',
+              summaryModel: ai.summaryModel,
+            });
+            const detailsId = `ai-summary-details-${current.id}`;
+            return (
+              <div
+                ref={aiCardRef}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Escape' || !expanded) return;
+                  const active = document.activeElement as HTMLElement | null;
+                  if (!active || !aiCardRef.current?.contains(active)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAiDetailExpandedFor(null);
+                  aiDetailButtonRef.current?.focus({ preventScroll: true });
+                }}
+                className="mt-3 rounded-2xl border border-indigo-500/15 bg-gradient-to-br from-indigo-50/70 via-white/95 to-blue-50/50 p-3 shadow-[0_1px_4px_rgba(79,70,229,0.06)]"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-start gap-1.5 text-[12.5px] font-semibold text-zinc-900">
+                    <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                    <span className="min-w-0 line-clamp-2 leading-snug break-words [overflow-wrap:anywhere]">
+                      {ai.oneLineAsk}
+                    </span>
+                  </div>
+                  <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5">
+                    {ai.deadline && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium text-rose-700">
+                        <Clock className="h-3 w-3" />
+                        <span>截止：{ai.deadline}</span>
                       </span>
-                    </div>
-                    {current.ai.extractedAction.detail && (
-                      <div className="mt-1 leading-relaxed text-zinc-500">
-                        {current.ai.extractedAction.detail}
-                      </div>
+                    )}
+                    {ai.intentLabel && (
+                      <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700">
+                        {ai.intentLabel}
+                      </span>
+                    )}
+                    {hasDetails && (
+                      <button
+                        ref={aiDetailButtonRef}
+                        type="button"
+                        aria-expanded={expanded}
+                        aria-controls={expanded ? detailsId : undefined}
+                        onClick={() =>
+                          setAiDetailExpandedFor((prev) =>
+                            prev === current.id ? null : current.id
+                          )
+                        }
+                        title={expanded ? '收起摘要详情' : '展开要点、一键拟稿与生成信息'}
+                        className="inline-flex items-center gap-0.5 rounded-lg px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/10"
+                      >
+                        <span>{expanded ? '收起' : '详情'}</span>
+                        {expanded ? (
+                          <ChevronUp className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                      </button>
                     )}
                   </div>
                 </div>
-              </div>
-            )}
 
-            {detail && current.ai.intentReplies && current.ai.intentReplies.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-indigo-500/10 pt-2">
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500">
-                  <Wand2 className="h-3 w-3 text-indigo-500" />
-                  一键拟稿：
-                </span>
-                {current.ai.intentReplies.map((r) => (
-                  <button
-                    key={r.id || r.label}
-                    type="button"
-                    onClick={() => onReply(detail, false, r.draftBody)}
-                    title="填入回复草稿窗口（不会自动发送）"
-                    className="inline-flex items-center gap-1 rounded-full border border-indigo-500/20 bg-white/95 px-2.5 py-1 text-[11.5px] font-medium text-indigo-700 shadow-2xs transition hover:border-indigo-500/40 hover:bg-indigo-600 hover:text-white"
-                  >
-                    <span>{r.label}</span>
-                  </button>
-                ))}
+                {ai.extractedAction?.label && (
+                  <div className="mt-2 rounded-xl bg-white/80 px-2.5 py-1.5 text-[11.5px] text-zinc-700 ring-1 ring-black/[0.04]">
+                    <div className="flex items-start gap-1.5">
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="shrink-0 whitespace-nowrap font-medium text-zinc-900">
+                            建议行动
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap rounded-full bg-emerald-600/12 px-2 py-0.5 font-medium text-emerald-700">
+                            {ai.extractedAction.label}
+                          </span>
+                        </div>
+                        {ai.extractedAction.detail && (
+                          <div
+                            className={`mt-1 leading-relaxed text-zinc-500 ${
+                              expanded ? '' : 'line-clamp-1'
+                            }`}
+                          >
+                            {ai.extractedAction.detail}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {expanded && (
+                  <div id={detailsId}>
+                    {ai.summaryPoints && ai.summaryPoints.length > 0 && (
+                      <ul className="mt-2 space-y-1 text-[12px] leading-relaxed text-zinc-700">
+                        {ai.summaryPoints.map((pt, i) => (
+                          <li key={i} className="flex items-start gap-1.5">
+                            <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-indigo-400" />
+                            <span>{pt}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {detail && ai.intentReplies && ai.intentReplies.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-indigo-500/10 pt-2">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500">
+                          <Wand2 className="h-3 w-3 text-indigo-500" />
+                          一键拟稿：
+                        </span>
+                        {ai.intentReplies.map((r) => (
+                          <button
+                            key={r.id || r.label}
+                            type="button"
+                            onClick={() => onReply(detail, false, r.draftBody)}
+                            title="填入回复草稿窗口（不会自动发送）"
+                            className="inline-flex items-center gap-1 rounded-full border border-indigo-500/20 bg-white/95 px-2.5 py-1 text-[11.5px] font-medium text-indigo-700 shadow-2xs transition hover:border-indigo-500/40 hover:bg-indigo-600 hover:text-white"
+                          >
+                            <span>{r.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {metaText && (
+                      <div className="mt-2 flex justify-end text-[10.5px] tabular-nums text-zinc-400">
+                        <span>{metaText}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        )}
+            );
+          })()}
 
         {/* 结构化会议邀请卡片（对齐 Exchange MeetingRequest / MeetingResponse） */}
         {current.meeting && (
@@ -1819,15 +2148,26 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         )}
       </header>
 
-      {/* L3 附件按需下载条 */}
-      {visibleAttachments.length > 0 && (
+      {/* P1-3 L3 附件按需下载条：4 个以内全量展示，超过 4 个默认只显示前 4 个 */}
+      {visibleAttachments.length > 0 && (() => {
+        const attachmentsExpanded = attachmentsExpandedFor === current.id;
+        const shownCount = visibleAttachmentCount(
+          visibleAttachments.length,
+          attachmentsExpanded
+        );
+        const toggleLabel = attachmentToggleLabel(
+          visibleAttachments.length,
+          attachmentsExpanded
+        );
+        const shownAttachments = visibleAttachments.slice(0, shownCount);
+        return (
         <div className="shrink-0 border-b border-black/[0.05] bg-zinc-50/60 px-6 py-2.5">
           <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
             <Paperclip className="h-3 w-3" />
             <span>附件 ({visibleAttachments.length}) · 仅在点击时按需下载</span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {visibleAttachments.map((att) => {
+          <div id="detail-attachments-list" className="flex flex-wrap gap-2">
+            {shownAttachments.map((att) => {
               const busy = downloadingAttachmentId === att.id;
               return (
                 <div
@@ -1871,9 +2211,35 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 </div>
               );
             })}
+            {toggleLabel && (
+              <button
+                type="button"
+                aria-expanded={attachmentsExpanded}
+                aria-controls="detail-attachments-list"
+                onClick={() =>
+                  setAttachmentsExpandedFor((prev) =>
+                    prev === current.id ? null : current.id
+                  )
+                }
+                title={
+                  attachmentsExpanded
+                    ? '收起并只显示前 4 个附件'
+                    : `展开查看全部 ${visibleAttachments.length} 个附件`
+                }
+                className="inline-flex items-center gap-1 rounded-xl border border-dashed border-indigo-500/25 bg-white/80 px-2.5 py-1.5 text-[11.5px] font-medium text-indigo-700 transition hover:bg-indigo-50"
+              >
+                {attachmentsExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+                <span>{toggleLabel}</span>
+              </button>
+            )}
           </div>
         </div>
-      )}
+        );
+      })()}
     </>
   );
 
