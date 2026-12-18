@@ -32,6 +32,7 @@ import {
   InlineAttachmentInput,
   LocalDraft,
   MailService,
+  MailTranslation,
   MeetingInfo,
   MessageLocation,
   MessageAIMeta,
@@ -90,6 +91,7 @@ export type {
   GraphTokenConnectInput,
   InlineAttachmentInput,
   LocalDraft,
+  MailTranslation,
   MeetingInfo,
   MessageLocation,
   MessageAIMeta,
@@ -421,6 +423,18 @@ export const mailClient = {
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 摘要');
     return MailService.summarizeMessageWithAI(messageId, force);
+  },
+
+  /** 把当前邮件主题和可读正文译成简体中文。未配置大模型时与 AI 摘要返回同一句提示，不会发请求。 */
+  async translateMessage(messageId: string, force = false): Promise<MailTranslation> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中翻译邮件');
+    return MailService.translateMessage(messageId, force);
+  },
+
+  /** 读取本次运行里已经译过的结果。没有记录时返回空对象，不会调用模型。 */
+  async getCachedMailTranslation(messageId: string): Promise<MailTranslation> {
+    if (!isMyGo()) return { messageId: '' };
+    return MailService.getCachedMailTranslation(messageId);
   },
 
   async draftWithAI(input: AIDraftInput): Promise<string> {

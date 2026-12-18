@@ -22,6 +22,7 @@ import {
   Forward,
   HardDrive,
   Image as ImageIcon,
+  Languages,
   Loader2,
   Mail,
   MailOpen,
@@ -56,6 +57,7 @@ import {
   isDesktopRuntime,
   LocalDraft,
   mailClient,
+  MailTranslation,
   MessageDetail,
   MessageSummary,
 } from '../services/mailClient';
@@ -114,6 +116,11 @@ interface MailDetailPaneProps {
   onForward: (detail: MessageDetail) => void;
   onSummarizeAI?: (messageId: string, force?: boolean) => Promise<void>;
   aiSummarizing?: boolean;
+  translation?: MailTranslation | null;
+  translationView?: 'original' | 'translated';
+  translating?: boolean;
+  onTranslate?: (messageId: string, force?: boolean) => void;
+  onTranslationViewChange?: (view: 'original' | 'translated') => void;
   onComposeTo?: (name: string, email: string) => void;
   onRequestMove: (msg: MessageSummary) => void;
   onRequestDelete: (msg: MessageSummary) => void;
@@ -507,6 +514,87 @@ function buildSafeIframeDoc(
 </html>`;
 }
 
+/** 收到时间右侧的翻译入口。译文只改阅读区，不进入顶部回复工具条。 */
+const MailTranslationControl: React.FC<{
+  messageId: string;
+  translation: MailTranslation | null;
+  view: 'original' | 'translated';
+  translating: boolean;
+  onTranslate: (messageId: string, force?: boolean) => void;
+  onViewChange: (view: 'original' | 'translated') => void;
+}> = ({ messageId, translation, view, translating, onTranslate, onViewChange }) => {
+  if (translation?.alreadySimplified) {
+    return (
+      <button
+        type="button"
+        disabled
+        title="这封邮件已是简体中文，正文保持原文"
+        className="inline-flex h-5 cursor-default items-center rounded-md px-1.5 text-[11.5px] font-medium whitespace-nowrap text-zinc-400"
+      >
+        已是简体中文
+      </button>
+    );
+  }
+
+  if (translation?.translatedAt) {
+    const toggleClass = (active: boolean) =>
+      `h-4 rounded px-1.5 text-[11px] font-medium whitespace-nowrap ${
+        active ? 'bg-white text-zinc-800 shadow-2xs' : 'text-zinc-500 hover:text-zinc-800'
+      }`;
+    return (
+      <div className="flex items-center gap-1.5 whitespace-nowrap">
+        {translation.sourceLanguage ? (
+          <span className="text-[11px] text-zinc-500">{translation.sourceLanguage}</span>
+        ) : null}
+        <div className="inline-flex h-5 items-center rounded-md bg-black/[0.04] p-px">
+          <button
+            type="button"
+            aria-pressed={view === 'original'}
+            onClick={() => onViewChange('original')}
+            className={toggleClass(view === 'original')}
+          >
+            原文
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'translated'}
+            onClick={() => onViewChange('translated')}
+            className={toggleClass(view === 'translated')}
+          >
+            译文
+          </button>
+        </div>
+        <button
+          type="button"
+          disabled={translating}
+          onClick={() => onTranslate(messageId, true)}
+          className="inline-flex h-5 items-center gap-1 rounded-md px-1 text-[11.5px] font-medium whitespace-nowrap text-blue-600 transition hover:bg-blue-500/10 disabled:opacity-50"
+        >
+          {translating ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+          <span>重新翻译</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={translating}
+      title="识别语言并译为简体中文"
+      onClick={() => onTranslate(messageId, false)}
+      className="inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium whitespace-nowrap text-blue-600 transition hover:bg-blue-500/10 disabled:opacity-50"
+    >
+      {translating ? (
+        <Loader2 className="h-3 w-3 animate-spin" />
+      ) : (
+        <Languages className="h-3 w-3" />
+      )}
+      <span>翻译</span>
+    </button>
+  );
+};
+
 export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   selectedSummary,
   detail,
@@ -531,6 +619,11 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onForward,
   onSummarizeAI,
   aiSummarizing = false,
+  translation = null,
+  translationView = 'original',
+  translating = false,
+  onTranslate,
+  onTranslationViewChange,
   onComposeTo,
   onRequestMove,
   onRequestDelete,
@@ -808,7 +901,16 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     return /<img[^>]+src=["']https?:\/\//i.test(detail.bodyHtml);
   }, [detail?.bodyHtml]);
 
-  const isRichView = Boolean(detail?.bodyType === 'html' && viewMode === 'rich' && detail?.bodyHtml);
+  const openMessageId = selectedSummary?.id || '';
+  const translationForMessage =
+    translation && openMessageId && translation.messageId === openMessageId ? translation : null;
+  const showingTranslation = Boolean(
+    translationForMessage &&
+      !translationForMessage.alreadySimplified &&
+      translationView === 'translated'
+  );
+  const isRichView =
+    !showingTranslation && Boolean(detail?.bodyType === 'html' && viewMode === 'rich' && detail?.bodyHtml);
   const activeFindQuery = findOpen ? findQuery.trim() : '';
 
   const richFindResult = useMemo(() => {
@@ -818,10 +920,10 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     return highlightHtmlForFind(sanitized, activeFindQuery, findIndex);
   }, [isRichView, detail?.bodyHtml, activeFindQuery, findIndex]);
 
-  const plainTextContent = useMemo(
-    () => detail?.bodyText || detail?.bodyPreview || '（此邮件无正文内容）',
-    [detail?.bodyText, detail?.bodyPreview]
-  );
+  const plainTextContent = useMemo(() => {
+    if (showingTranslation && translationForMessage?.body) return translationForMessage.body;
+    return detail?.bodyText || detail?.bodyPreview || '（此邮件无正文内容）';
+  }, [showingTranslation, translationForMessage?.body, detail?.bodyText, detail?.bodyPreview]);
 
   const plainParts = useMemo(() => {
     if (isRichView || !activeFindQuery) return { parts: [plainTextContent], count: 0 };
@@ -1316,7 +1418,9 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 </span>
               )}
               <h2 className="text-[17px] leading-snug font-semibold text-zinc-950">
-                {current.subject}
+                {showingTranslation && translationForMessage?.subject
+                  ? translationForMessage.subject
+                  : current.subject}
               </h2>
             </div>
             {(current.lastVerb ||
@@ -1508,8 +1612,20 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
               })()}
             </div>
           </div>
-          <div className="mt-0.5 shrink-0 text-[11.5px] tabular-nums text-zinc-400">
-            {formatFullDateTime(current.receivedAt)}
+          <div className="mt-0.5 flex shrink-0 items-center gap-2">
+            <span className="text-[11.5px] tabular-nums whitespace-nowrap text-zinc-400">
+              {formatFullDateTime(current.receivedAt)}
+            </span>
+            {onTranslate && onTranslationViewChange && (
+              <MailTranslationControl
+                messageId={current.id}
+                translation={translationForMessage}
+                view={translationView}
+                translating={translating}
+                onTranslate={onTranslate}
+                onViewChange={onTranslationViewChange}
+              />
+            )}
           </div>
         </div>
 

@@ -25,6 +25,7 @@ import {
   isDesktopRuntime,
   mailClient,
   MailDragPayload,
+  MailTranslation,
   MessageDetail,
   MessageSummary,
   ReplyMailInput,
@@ -178,6 +179,9 @@ export function App() {
   const [aiUnavailable, setAiUnavailable] = useState<AIUnavailableState | null>(null);
   const [aiRetrying, setAiRetrying] = useState(false);
   const [aiSummarizing, setAiSummarizing] = useState(false);
+  const [mailTranslation, setMailTranslation] = useState<MailTranslation | null>(null);
+  const [translationView, setTranslationView] = useState<'original' | 'translated'>('original');
+  const [translatingMessageId, setTranslatingMessageId] = useState<string | null>(null);
   const [syncHint, setSyncHint] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
@@ -201,6 +205,7 @@ export function App() {
   const openRowLikeClickRef = useRef<(id: string) => void>(() => {});
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
+  const translationCacheRef = useRef(new Map<string, MailTranslation>());
   const messageDetailRef = useRef<MessageDetail | null>(null);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
@@ -223,6 +228,41 @@ export function App() {
   draftsRef.current = drafts;
   serverDraftsRef.current = serverDrafts;
   metadataReadyRef.current = metadataReady;
+
+  // 再次打开同一封邮件时直接显示这次运行里的译文，不自动发起新的翻译。
+  useEffect(() => {
+    const id = selectedSummary?.id;
+    if (!id) {
+      setMailTranslation(null);
+      setTranslationView('original');
+      return;
+    }
+    const local = translationCacheRef.current.get(id);
+    if (local?.translatedAt) {
+      setMailTranslation(local);
+      setTranslationView(local.alreadySimplified ? 'original' : 'translated');
+    } else {
+      setMailTranslation(null);
+      setTranslationView('original');
+    }
+    if (!isDesktopRuntime()) return;
+    let cancelled = false;
+    void mailClient.getCachedMailTranslation(id).then((cached) => {
+      if (cancelled) return;
+      if (cached?.translatedAt && cached.messageId === id) {
+        translationCacheRef.current.set(id, cached);
+        setMailTranslation(cached);
+        setTranslationView(cached.alreadySimplified ? 'original' : 'translated');
+        return;
+      }
+      if (translationCacheRef.current.get(id)?.translatedAt) return;
+      setMailTranslation(null);
+      setTranslationView('original');
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSummary?.id]);
 
   const scopeKey = listSelectionKey({
     accountId: activeAccountId,
@@ -1833,6 +1873,27 @@ export function App() {
     [aiSummarizing, showToast]
   );
 
+  const handleTranslate = useCallback(
+    async (messageId: string, force = false) => {
+      if (translatingMessageId) return;
+      setTranslatingMessageId(messageId);
+      try {
+        const result = await mailClient.translateMessage(messageId, force);
+        translationCacheRef.current.set(messageId, result);
+        if (selectedSummaryRef.current?.id !== messageId) return;
+        setMailTranslation(result);
+        setTranslationView(result.alreadySimplified ? 'original' : 'translated');
+      } catch (err) {
+        if (selectedSummaryRef.current?.id === messageId) {
+          showToast(err instanceof Error ? err.message : '翻译失败');
+        }
+      } finally {
+        setTranslatingMessageId((current) => (current === messageId ? null : current));
+      }
+    },
+    [showToast, translatingMessageId]
+  );
+
   const handleQuickReplySummary = useCallback(
     async (summary: MessageSummary, replyAll: boolean) => {
       try {
@@ -2555,6 +2616,11 @@ export function App() {
             onForward={(detail) => handleOpenForward(detail)}
             onSummarizeAI={handleSummarizeAI}
             aiSummarizing={aiSummarizing}
+            translation={mailTranslation}
+            translationView={translationView}
+            translating={translatingMessageId === selectedSummary?.id}
+            onTranslate={(messageId, force) => void handleTranslate(messageId, force)}
+            onTranslationViewChange={setTranslationView}
             onComposeTo={(name, email) => {
               const targetAccId =
                 selectedSummary?.accountId ||

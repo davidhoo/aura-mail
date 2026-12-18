@@ -63,13 +63,15 @@ type MailService struct {
 	aiBreakerKey         string     // aiBreaker 对应的「地址|模型」，配置变更后自动重建
 	aiLLMBreaker         *aiBreaker // 阅读与写信助手的连接类失败退避（轻量）
 	aiLLMKey             string     // aiLLMBreaker 对应的地址
-	autoDecisionMu       sync.Mutex // 单飞：同一时间只允许一个自动分流任务
-	aiDecisionSkipLogAt  time.Time  // 最近一次输出「熔断跳过自动分流」日志的时间
-	autoUnavailable      bool       // 最近一次广播的 AI 可用性状态，状态不变不重复广播
-	autoUnavailableScope string     // 最近一次广播的不可用服务（decision / llm）
+	mailTranslationMu    sync.Mutex
+	mailTranslations     map[string]MailTranslation // 本次运行的阅读译文，不落库、不写回服务器
+	autoDecisionMu       sync.Mutex                 // 单飞：同一时间只允许一个自动分流任务
+	aiDecisionSkipLogAt  time.Time                  // 最近一次输出「熔断跳过自动分流」日志的时间
+	autoUnavailable      bool                       // 最近一次广播的 AI 可用性状态，状态不变不重复广播
+	autoUnavailableScope string                     // 最近一次广播的不可用服务（decision / llm）
 	transportMu          sync.RWMutex
 	transportState       map[string]*ewsFallbackState
-	easFolderSyncMu                      sync.Mutex // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
+	easFolderSyncMu      sync.Mutex // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
 	pushMu               sync.RWMutex
 	pushWorkers          map[string]*pushWorkerHandle
 	bgStopCh             chan struct{}
