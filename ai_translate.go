@@ -470,6 +470,157 @@ func isHTMLNumber(text string) bool {
 	return match != nil && match[0] == 0 && match[1] == len(text)
 }
 
+func htmlContentNumberSpans(text string) [][]int {
+	urls := mailURLRE.FindAllStringIndex(text, -1)
+	emails := mailEmailRE.FindAllStringIndex(text, -1)
+	locs := htmlNumberRE.FindAllStringIndex(text, -1)
+	out := make([][]int, 0, len(locs))
+	for _, loc := range locs {
+		if spanOverlaps(loc, urls) || spanOverlaps(loc, emails) {
+			continue
+		}
+		out = append(out, loc)
+	}
+	return out
+}
+
+func sameHTMLNumberSequence(a, b string) bool {
+	as := htmlContentNumberSpans(a)
+	bs := htmlContentNumberSpans(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	for i := range as {
+		if a[as[i][0]:as[i][1]] != b[bs[i][0]:bs[i][1]] {
+			return false
+		}
+	}
+	return true
+}
+
+func spanOverlaps(loc []int, spans [][]int) bool {
+	for _, span := range spans {
+		if loc[0] < span[1] && span[0] < loc[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func restoreHTMLNumbers(original, translated string) string {
+	originals := htmlContentNumberSpans(original)
+	if len(originals) == 0 {
+		return translated
+	}
+	type amount struct {
+		text string
+		key  string
+		used bool
+	}
+	items := make([]amount, len(originals))
+	for i, span := range originals {
+		text := original[span[0]:span[1]]
+		key, _ := htmlNumberValue(text)
+		items[i] = amount{text: text, key: key}
+	}
+	locs := htmlContentNumberSpans(translated)
+	b := make([]byte, 0, len(translated)+len(original))
+	prev := 0
+	for _, loc := range locs {
+		b = append(b, translated[prev:loc[0]]...)
+		token := translated[loc[0]:loc[1]]
+		key, ok := htmlNumberValue(token)
+		if ok {
+			for i := range items {
+				if !items[i].used && items[i].key == key {
+					b = append(b, items[i].text...)
+					items[i].used = true
+					break
+				}
+			}
+		}
+		prev = loc[1]
+	}
+	b = append(b, translated[prev:]...)
+	for _, item := range items {
+		if item.used {
+			continue
+		}
+		if len(b) > 0 && b[len(b)-1] != ' ' {
+			b = append(b, ' ')
+		}
+		b = append(b, item.text...)
+	}
+	return string(b)
+}
+
+func htmlNumberValue(raw string) (string, bool) {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.Is(unicode.Sc, r) || unicode.IsSpace(r) || r == '%' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	text := b.String()
+	if text == "" {
+		return "", false
+	}
+	if strings.Contains(text, ",") && strings.Contains(text, ".") {
+		if strings.LastIndex(text, ".") > strings.LastIndex(text, ",") {
+			text = strings.ReplaceAll(text, ",", "")
+		} else {
+			text = strings.ReplaceAll(text, ".", "")
+			text = strings.ReplaceAll(text, ",", ".")
+		}
+	} else if strings.Contains(text, ",") {
+		parts := strings.Split(text, ",")
+		thousands := len(parts) > 1
+		for _, part := range parts[1:] {
+			if len(part) != 3 {
+				thousands = false
+			}
+		}
+		if thousands {
+			text = strings.ReplaceAll(text, ",", "")
+		} else {
+			text = strings.ReplaceAll(text, ",", ".")
+		}
+	}
+	neg := strings.HasPrefix(text, "-")
+	if neg {
+		text = text[1:]
+	}
+	intPart, frac, hasFrac := strings.Cut(text, ".")
+	if intPart == "" {
+		intPart = "0"
+	}
+	for _, r := range intPart {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	intPart = strings.TrimLeft(intPart, "0")
+	if intPart == "" {
+		intPart = "0"
+	}
+	if hasFrac {
+		for _, r := range frac {
+			if r < '0' || r > '9' {
+				return "", false
+			}
+		}
+		frac = strings.TrimRight(frac, "0")
+	}
+	if frac != "" {
+		intPart += "." + frac
+	}
+	if neg && intPart != "0" {
+		intPart = "-" + intPart
+	}
+	return intPart, true
+}
+
 func applyHTMLTranslations(doc htmlDocument, sent []htmlSend, translated []string) (string, error) {
 	if len(translated) != len(sent) {
 		return "", errors.New("译文文本段数量与原文不一致，已丢弃这次结果")
@@ -487,22 +638,37 @@ func applyHTMLTranslations(doc htmlDocument, sent []htmlSend, translated []strin
 	return strings.Join(raw, ""), nil
 }
 
-// 数字本身就是占位，按原顺序核对完整数值，避免把 $5000 误认成 $500。
+// 模型常把 $1,200 写成 1,200、1200 或汉字。按数值把原文数字写回去，不再因此丢弃整封译文。
+// 链接和邮箱里的数字不参与。顺序对不上时，整段放进第一个文本节点。
 func (segment htmlSend) replace(raw []string, translated string) error {
-	original := htmlNumberRE.FindAllStringIndex(segment.text, -1)
-	matches := htmlNumberRE.FindAllStringIndex(translated, -1)
-	if len(original) != len(matches) {
-		return errors.New("译文改写了原文中的数字，已丢弃这次结果")
+	translated = restoreHTMLNumbers(segment.text, translated)
+	if !sameHTMLNumberSequence(segment.text, translated) {
+		if len(segment.nodes) > 0 {
+			replaceHTMLSide(raw, segment.nodes, translated)
+			if segment.suffix != "" {
+				raw[segment.nodes[len(segment.nodes)-1].index] += html.EscapeString(segment.suffix)
+			}
+		}
+		return nil
 	}
+	original := htmlContentNumberSpans(segment.text)
+	matches := htmlContentNumberSpans(translated)
 	first, offset, next := 0, 0, 0
 	for i, pos := range original {
 		match := matches[i]
 		if segment.text[pos[0]:pos[1]] != translated[match[0]:match[1]] {
-			return errors.New("译文改写了原文中的数字，已丢弃这次结果")
+			if len(segment.nodes) > 0 {
+				replaceHTMLSide(raw, segment.nodes, translated)
+			}
+			return nil
 		}
 		// 只有独占节点的金额或数字需要原位保留。
 		for next < len(segment.nodes) && segment.nodes[next].end <= pos[0] {
 			next++
+		}
+		if next >= len(segment.nodes) {
+			replaceHTMLSide(raw, segment.nodes, translated)
+			return nil
 		}
 		node := segment.nodes[next]
 		if node.start != pos[0] || node.end != pos[1] {

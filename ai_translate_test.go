@@ -497,13 +497,27 @@ func TestTranslateMessageOffline(t *testing.T) {
 		if err != nil || tr.Body != want {
 			t.Fatalf("应保留原有标签、金额和隐藏预览：%q，%v", tr.Body, err)
 		}
-		for _, bad := range [][]string{{offer}, {offer, " "}, {"领取最高 $5000 的额度", "开始"}, {"领取额度", "开始"}, {"领取 $500 和 $500", "开始"}} {
+		for _, bad := range [][]string{{offer}, {offer, " "}} {
 			if partial, err := reply(bad...); err == nil || partial != (MailTranslation{}) {
 				t.Fatalf("无效译文应整封丢弃：%v，%+v，%v", bad, partial, err)
 			}
 			if cached, _ := svc.GetCachedMailTranslation(msg.ID); cached != tr {
 				t.Fatalf("失败结果覆盖了完整译文：%+v", cached)
 			}
+		}
+		for _, rewritten := range []string{"领取最高 1,200 美元额度", "领取最高 1200 美元额度", "领取最高一千二百美元额度"} {
+			normalized, err := reply(rewritten, "开始")
+			if err != nil || !strings.Contains(normalized.Body, "$500") || strings.Contains(normalized.Body, "1200") || strings.Contains(normalized.Body, "1,200") {
+				t.Fatalf("改写金额应写回原文 $500：%q，%v，%s", rewritten, err, normalized.Body)
+			}
+		}
+		extra, err := reply("领取最高 5000 美元额度", "开始")
+		if err != nil || strings.Count(extra.Body, "$500") != 1 || strings.Contains(extra.Body, "5000") {
+			t.Fatalf("对不上的金额应丢掉并补回原文：%v，%s", err, extra.Body)
+		}
+		dup, err := reply("领取 $500 和 $500", "开始")
+		if err != nil || strings.Count(dup.Body, "$500") != 1 {
+			t.Fatalf("多出来的相同金额不应再写一份：%v，%s", err, dup.Body)
 		}
 	})
 
@@ -620,8 +634,15 @@ func TestHTMLTranslationHiddenAndNumbers(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("隐藏节点、数字或转义结果异常：%s，%v", got, err)
 	}
-	if got, err := applyHTMLTranslations(doc, sent, []string{"使用 31 天收费 $1,500.00 每个团队"}); err == nil || got != "" {
-		t.Fatalf("不应接受被改写的纯数字：%s，%v", got, err)
+	got, err = applyHTMLTranslations(doc, sent, []string{"使用 30 天收费 1500 每个团队"})
+	want = hidden + `<p><label>使用</label> <sup>30</sup> <u>天收费</u> <small></small> <strong>&#36;1,500.00</strong> <i>每个团队</i> <sub></sub><span hidden>Skip</span></p>`
+	if err != nil || got != want {
+		t.Fatalf("只改金额写法时应按原节点写回：%s，%v", got, err)
+	}
+	got, err = applyHTMLTranslations(doc, sent, []string{"使用 31 天收费 1500 每个团队"})
+	want = hidden + `<p><label>使用  天收费 $1,500.00 每个团队 30</label> <sup></sup> <u></u> <small></small> <strong></strong> <i></i> <sub></sub><span hidden>Skip</span></p>`
+	if err != nil || got != want {
+		t.Fatalf("对不上的数字应丢弃，缺的原文数字补在段末：%s，%v", got, err)
 	}
 }
 
