@@ -2719,6 +2719,10 @@ export function App() {
           setSettingsSection('accounts');
           setSettingsOpen(true);
         }}
+        onOpenAISettings={() => {
+          setSettingsSection('ai-roadmap');
+          setSettingsOpen(true);
+        }}
       />
 
       {/* 安全软删除二次确认弹窗（支持单封与批量） */}

@@ -143,6 +143,31 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
+/* 今日聚焦待分类进行中的 2px 不确定进度条 */
+@keyframes aura-triage-progress {
+  0% {
+    transform: translateX(-110%);
+  }
+  50% {
+    transform: translateX(110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+.aura-triage-progress {
+  animation: aura-triage-progress 1.25s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aura-triage-progress {
+    animation: none;
+    width: 100%;
+    opacity: 0.65;
+  }
+}
+
 /* 精致的 macOS 风格细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

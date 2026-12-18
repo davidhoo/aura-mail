@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   BellOff,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Loader2,
   RefreshCw,
@@ -21,6 +22,12 @@ import {
 } from '../services/mailClient';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 import { AIUnavailableHint } from './AIUnavailableHint';
+import {
+  followUpToggleLabel,
+  shouldAutoExpandFollowUps,
+  todayTriageBarState,
+  visibleFollowUpCount,
+} from '../services/progressiveDisclosure';
 
 interface TodayBriefingPaneProps {
   data: TodayBriefingData | null;
@@ -67,6 +74,11 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [digests, setDigests] = useState<Record<string, string>>({});
   const [digestLoading, setDigestLoading] = useState<string | null>(null);
+  const [waitingExpanded, setWaitingExpanded] = useState(false);
+  const triageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const triageProgressRef = useRef<HTMLDivElement | null>(null);
+  const triageTriggeredRef = useRef(false);
+  const triageFocusOwnedRef = useRef(false);
   // 折叠组缓存的键加入账号维度，避免在「全部账号」生成总结后切到账号 B 仍显示旧总结（跨账号串号）
   const groupKey = (groupId: string) => `${accountId}::${groupId}`;
 
@@ -74,6 +86,19 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   const waitingItems = data?.waitingItems || [];
   const noiseGroups = data?.noiseGroups || [];
   const foldedCount = noiseGroups.reduce((sum, g) => sum + g.count, 0);
+  const triageState = todayTriageBarState({
+    triaging,
+    aiUnavailable: Boolean(aiUnavailable?.unavailable),
+    hasData: Boolean(data),
+    unanalyzedCount: data?.unanalyzedCount,
+  });
+  const visibleWaitingCount = visibleFollowUpCount(waitingItems.length, waitingExpanded);
+  const waitingToggleLabel = followUpToggleLabel(waitingItems.length, waitingExpanded);
+
+  // 切换账号时恢复跟进雷达默认折叠态
+  useEffect(() => {
+    setWaitingExpanded(false);
+  }, [accountId]);
 
   // 恢复选中时展开所在噪音组，并把该行滚入可视区
   useEffect(() => {
@@ -84,6 +109,32 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
     setExpandedGroups((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   }, [selectedMessageId, data, accountId]);
 
+  // 恢复选中的邮件位于第 4 条及以后时自动展开跟进雷达，确保能滚入可视区
+  useEffect(() => {
+    if (shouldAutoExpandFollowUps(selectedMessageId, waitingItems)) {
+      setWaitingExpanded(true);
+    }
+  }, [selectedMessageId, waitingItems]);
+
+  // 触发分类后按钮进入 disabled/进度态时，把焦点交给进度状态条，避免焦点掉回 document.body
+  useEffect(() => {
+    if (triaging) {
+      if (triageTriggeredRef.current) {
+        triageTriggeredRef.current = false;
+        requestAnimationFrame(() => {
+          const el = triageProgressRef.current;
+          if (el) {
+            el.focus({ preventScroll: true });
+            triageFocusOwnedRef.current = true;
+          }
+        });
+      }
+    } else if (triageFocusOwnedRef.current) {
+      triageFocusOwnedRef.current = false;
+      requestAnimationFrame(() => triageButtonRef.current?.focus({ preventScroll: true }));
+    }
+  }, [triaging]);
+
   const selectedGroupId =
     data?.noiseGroups.find((group) => group.messages.some((message) => message.id === selectedMessageId))
       ?.id ?? '';
@@ -92,7 +143,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
     : false;
   useScrollSelectedMessage(
     selectedMessageId,
-    `${scrollToken}:${selectedGroupId}:${selectedGroupOpen ? 1 : 0}`
+    `${scrollToken}:${selectedGroupId}:${selectedGroupOpen ? 1 : 0}:${waitingExpanded ? 1 : 0}`
   );
 
   const handleGenerateDigest = async (groupId: string, messageIds: string[]) => {
@@ -177,8 +228,29 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
             ；已折叠{' '}
             <span className="font-semibold text-zinc-900">{foldedCount} 封</span> CC 与系统通知。
           </p>
-          {/* 决策服务不可用时只给一条中性提示 + 手动重试，不再逐封提示未分类 */}
-          {aiUnavailable?.unavailable ? (
+          {/* P1-5 待分类渐进操作条：进行中进度 > 服务不可用中性提示 > 空闲单行操作 > 全部完成即隐藏 */}
+          {triageState === 'progress' && (
+            <div className="mt-2 border-t border-indigo-500/10 pt-2" aria-live="polite">
+              <div
+                ref={triageProgressRef}
+                role="status"
+                tabIndex={-1}
+                onBlur={() => {
+                  triageFocusOwnedRef.current = false;
+                }}
+                className="flex items-center gap-1.5 text-[11px] text-indigo-700 outline-none"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-600" />
+                <span>
+                  正在智能分类近期邮件…（剩余约 {Math.max(0, data?.unanalyzedCount ?? 0)} 封）
+                </span>
+              </div>
+              <div className="mt-1.5 h-0.5 w-full overflow-hidden rounded-full bg-indigo-500/15">
+                <div className="aura-triage-progress h-full w-1/3 rounded-full bg-indigo-500" />
+              </div>
+            </div>
+          )}
+          {triageState === 'unavailable' && (
             <div className="mt-2 border-t border-indigo-500/10 pt-2">
               <AIUnavailableHint
                 state={aiUnavailable}
@@ -186,21 +258,23 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                 onRetry={() => onRetryAI?.()}
               />
             </div>
-          ) : (
-            data &&
-            data.unanalyzedCount > 0 && (
-              <div className="mt-2 flex items-center justify-between border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
-                <span>还有 {data.unanalyzedCount} 封近期邮件待 AI 分类</span>
-                <button
-                  type="button"
-                  disabled={triaging}
-                  onClick={() => onRunTriage(false)}
-                  className="font-medium text-indigo-600 hover:underline disabled:opacity-50"
-                >
-                  {triaging ? '分析中…' : '立即分析'}
-                </button>
-              </div>
-            )
+          )}
+          {triageState === 'pending' && (
+            <div className="mt-2 flex items-center justify-between gap-2 border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
+              <span>还有 {data?.unanalyzedCount ?? 0} 封近期邮件待 AI 分类</span>
+              <button
+                ref={triageButtonRef}
+                type="button"
+                disabled={triaging}
+                onClick={() => {
+                  triageTriggeredRef.current = true;
+                  onRunTriage(false);
+                }}
+                className="shrink-0 rounded-lg px-2 py-0.5 font-medium text-indigo-600 transition hover:bg-indigo-500/10 hover:underline disabled:opacity-50"
+              >
+                立即分类
+              </button>
+            </div>
           )}
         </div>
 
@@ -307,7 +381,8 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {waitingItems.map((item) => (
+              <div id="briefing-follow-up-list" className="space-y-1.5">
+                {waitingItems.slice(0, visibleWaitingCount).map((item) => (
                 <div
                   key={item.message.id}
                   data-msg-id={item.message.id}
@@ -340,7 +415,24 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                ))}
+              </div>
+              {waitingToggleLabel && (
+                <button
+                  type="button"
+                  aria-expanded={waitingExpanded}
+                  aria-controls="briefing-follow-up-list"
+                  onClick={() => setWaitingExpanded((v) => !v)}
+                  className="flex w-full items-center justify-center gap-1 rounded-xl border border-black/[0.06] bg-white/70 py-1.5 text-[11px] font-medium text-zinc-600 transition hover:bg-white hover:text-zinc-900"
+                >
+                  {waitingExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                  )}
+                  <span>{waitingToggleLabel}</span>
+                </button>
+              )}
             </div>
           )}
         </div>

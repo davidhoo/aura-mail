@@ -78,6 +78,7 @@ interface ComposeDraftModalProps {
   onReplyMail: (input: ReplyMailInput) => Promise<void>;
   onForwardMail: (input: ForwardMailInput) => Promise<void>;
   onOpenAccountSettings: () => void;
+  onOpenAISettings?: () => void;
 }
 
 type EditorViewMode = 'write' | 'split' | 'preview';
@@ -116,6 +117,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   onReplyMail,
   onForwardMail,
   onOpenAccountSettings,
+  onOpenAISettings,
 }) => {
   const [draftId, setDraftId] = useState('');
   const [remoteId, setRemoteId] = useState('');
@@ -131,6 +133,8 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   const [aiBarOpen, setAiBarOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiDrafting, setAiDrafting] = useState(false);
+  const [aiInlineError, setAiInlineError] = useState<string | null>(null);
+  const [aiConfigured, setAiConfigured] = useState(true);
   const [editorMode, setEditorMode] = useState<EditorViewMode>('write');
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([]);
   // 续写服务器草稿时保留的附件引用（展示用，发送时由后端按需取回字节）
@@ -148,6 +152,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   const [includeRichSignature, setIncludeRichSignature] = useState(true);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const aiPromptInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const lastSavedSnapshotRef = useRef<string>('');
   const draftIdRef = useRef<string>('');
@@ -232,6 +237,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setHighImportance(false);
     setAiBarOpen(false);
     setAiPrompt('');
+    setAiInlineError(null);
     // 新会话开始时重置 AI 生成 loading，避免旧会话请求因会话校验而不再回调 setAiDrafting(false) 导致卡住
     setAiDrafting(false);
     setQuotedMessage(composeCtx?.quotedMessage ?? null);
@@ -246,6 +252,27 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       initBody
     );
   }, [open, composeCtx]);
+
+  // 打开撰写弹窗时读取一次 AI 配置，供辅助条判断是否展示「未配置」引导（失败时不误报，退化为按需报错）
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setAiConfigured(true);
+    void mailClient
+      .getAIConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setAiConfigured(
+          Boolean(cfg.enabled && cfg.llmEndpoint.trim() && cfg.llmModel.trim())
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setAiConfigured(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   // 若回复/转发草稿未预先附带原邮件正文，打开弹窗时按需补拉一次以便展示原文与原附件清单
   useEffect(() => {
@@ -488,6 +515,26 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     }
   };
 
+  const openAiBarWithFocus = () => {
+    setAiBarOpen(true);
+    requestAnimationFrame(() => aiPromptInputRef.current?.focus());
+  };
+
+  const toggleAiBar = () => {
+    if (aiBarOpen) {
+      setAiBarOpen(false);
+      return;
+    }
+    openAiBarWithFocus();
+  };
+
+  const closeAiBar = (returnFocusToEditor = false) => {
+    setAiBarOpen(false);
+    if (returnFocusToEditor) {
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  };
+
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey) {
       const k = e.key.toLowerCase();
@@ -497,6 +544,9 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       } else if (k === 'i') {
         e.preventDefault();
         applyMarkdownWrap('*', '*', '斜体文字');
+      } else if (k === 'j') {
+        e.preventDefault();
+        toggleAiBar();
       }
     }
   };
@@ -770,7 +820,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     const requestSession = composeSessionRef.current;
     const requestBody = body;
     setAiDrafting(true);
-    setErrorMsg(null);
+    setAiInlineError(null);
     try {
       const generated = await mailClient.draftWithAI({
         mode: draftMode,
@@ -790,7 +840,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     } catch (err) {
       // 仅在仍处于同一撰写会话时才把错误展示给用户，避免旧草稿的报错污染新草稿
       if (composeSessionRef.current === requestSession) {
-        setErrorMsg(err instanceof Error ? err.message : 'AI 生成草稿失败');
+        setAiInlineError(err instanceof Error ? err.message : 'AI 生成草稿失败');
       }
     } finally {
       if (composeSessionRef.current === requestSession) {
@@ -1021,24 +1071,6 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
                 <span className="mx-1 h-3.5 w-px bg-black/[0.08]" />
                 <button
                   type="button"
-                  disabled={aiDrafting}
-                  onClick={() => setAiBarOpen((v) => !v)}
-                  title="用 DeepSeek 按一句话意图扩写或润色当前正文（仅填草稿）"
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    aiBarOpen
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-indigo-600 hover:bg-indigo-500/10'
-                  }`}
-                >
-                  {aiDrafting ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3 w-3" />
-                  )}
-                  <span>AI 撰稿</span>
-                </button>
-                <button
-                  type="button"
                   disabled={editorMode === 'preview'}
                   onClick={() => applyMarkdownWrap('[', '](https://)', '链接文字')}
                   title="插入链接"
@@ -1071,8 +1103,30 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
                 />
               </div>
 
-              {/* 右侧编写 / 分栏 / 预览切换 */}
-              <div className="inline-flex items-center rounded-lg bg-black/[0.05] p-0.5 text-[11px]">
+              {/* 右侧：统一 AI 辅助入口 + 编写 / 分栏 / 预览切换 */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={aiDrafting}
+                  aria-expanded={aiBarOpen}
+                  aria-controls="compose-ai-bar"
+                  onClick={toggleAiBar}
+                  title="打开 AI 辅助条：按一句话意图扩写或润色当前正文（仅填草稿，不会自动发送；⌘J）"
+                  className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition disabled:opacity-50 ${
+                    aiBarOpen
+                      ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                      : 'text-indigo-600 hover:bg-indigo-500/10'
+                  }`}
+                >
+                  {aiDrafting ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  <span>AI 辅助</span>
+                </button>
+                <span className="h-3.5 w-px bg-black/[0.08]" aria-hidden="true" />
+                <div className="inline-flex items-center rounded-lg bg-black/[0.05] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setEditorMode('write')}
@@ -1109,16 +1163,26 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
                   <Eye className="h-3 w-3" />
                   <span>预览</span>
                 </button>
+                </div>
               </div>
             </div>
 
             {aiBarOpen && (
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-indigo-500/15 bg-indigo-50/55 px-2.5 py-2">
+              <div id="compose-ai-bar" className="border-b border-indigo-500/15 bg-indigo-50/55 px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                 <Wand2 className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
                 <input
+                  ref={aiPromptInputRef}
                   value={aiPrompt}
                   onChange={(e) => setAiPrompt(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      closeAiBar(true);
+                      return;
+                    }
                     if (e.key === 'Enter' && aiPrompt.trim() && !aiDrafting) {
                       e.preventDefault();
                       void handleRunAIDraft('expand');
@@ -1144,6 +1208,52 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
                 >
                   <span>润色正文</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => closeAiBar(true)}
+                  title="收起 AI 辅助 (Esc)"
+                  aria-label="收起 AI 辅助"
+                  className="ml-auto rounded-md p-1 text-indigo-500/70 transition hover:bg-indigo-500/10 hover:text-indigo-700 disabled:opacity-40"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+                </div>
+                {!aiConfigured && (
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/20 bg-amber-50/75 px-2.5 py-1.5 text-[11px] text-amber-900">
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      <Sparkles className="h-3 w-3 shrink-0 text-amber-600" />
+                      <span>AI 助手尚未配置或未启用，配置后即可一键扩写与润色；手动写信不受影响。</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSafeClose();
+                        (onOpenAISettings ?? onOpenAccountSettings)();
+                      }}
+                      className="shrink-0 font-medium text-blue-700 hover:underline"
+                    >
+                      前往 AI 设置
+                    </button>
+                  </div>
+                )}
+                {aiInlineError && (
+                  <div
+                    role="alert"
+                    className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/20 bg-rose-50/75 px-2.5 py-1.5 text-[11px] text-rose-700"
+                  >
+                    <span className="min-w-0">{aiInlineError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSafeClose();
+                        (onOpenAISettings ?? onOpenAccountSettings)();
+                      }}
+                      className="shrink-0 font-medium text-blue-700 hover:underline"
+                    >
+                      前往 AI 设置
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

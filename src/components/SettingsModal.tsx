@@ -76,6 +76,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [remoteImages, updateRemoteImages] = useRemoteImageSettings();
   const [adding, setAdding] = useState(false);
+  const [addStep, setAddStep] = useState<'pick' | 'form'>('pick');
   const [connectMode, setConnectMode] = useState<ConnectMode>('eas');
   const [showAdvancedConnect, setShowAdvancedConnect] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -138,6 +139,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open) {
       setSection(initialSection);
       setErrorMsg(null);
+      setAddStep('pick');
+      setShowAdvancedConnect(false);
       if (accounts.length === 0 && initialSection === 'accounts') {
         setAdding(true);
       }
@@ -361,6 +364,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'updates', label: '软件更新', icon: <Download className="h-4 w-4" /> },
   ];
 
+  const connectModeOptions: {
+    id: ConnectMode;
+    title: string;
+    sub: string;
+    icon: React.ReactNode;
+  }[] = [
+    {
+      id: 'eas',
+      title: '公司邮箱（免 VPN 随时收发）',
+      sub: '推荐 · 手机能配就能用（ActiveSync）',
+      icon: <Smartphone className="h-3.5 w-3.5 text-teal-600" />,
+    },
+    {
+      id: 'ews',
+      title: '公司邮箱（内网 / VPN 直连）',
+      sub: '高速直连 Exchange，支持绑定免 VPN 备用',
+      icon: <Server className="h-3.5 w-3.5 text-indigo-600" />,
+    },
+    {
+      id: 'graph-oauth',
+      title: 'Outlook / Microsoft 365',
+      sub: '通过微软网页安全授权登录（自动续期）',
+      icon: <KeyRound className="h-3.5 w-3.5 text-blue-600" />,
+    },
+    {
+      id: 'graph-token',
+      title: 'Outlook 临时令牌速测',
+      sub: '适合开发者粘贴临时 Token 快速体验',
+      icon: <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" />,
+    },
+    {
+      id: 'imap',
+      title: '通用邮箱 (IMAP / SMTP)',
+      sub: '密码、授权码或网页授权 · 仅加密连接',
+      icon: <Inbox className="h-3.5 w-3.5 text-amber-600" />,
+    },
+  ];
+
   return (
     <Portal>
       <div
@@ -462,83 +503,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {adding ? (
                   <div className="rounded-2xl border border-blue-500/25 bg-blue-50/30 p-4">
-                    <div className="mb-3 flex items-center justify-between">
-                      <div>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
                         <span className="text-[13.5px] font-semibold text-zinc-900">
                           添加邮箱账号
                         </span>
-                        <span className="ml-2 text-[11.5px] text-zinc-500">
-                          第 1 步选邮箱类型 → 第 2 步填必填项即可连接
-                        </span>
+                        {addStep === 'pick' ? (
+                          <span className="ml-2 text-[11.5px] text-zinc-500">
+                            第 1 步：选择邮箱类型 → 第 2 步填必填项即可连接
+                          </span>
+                        ) : (
+                          <span className="ml-2 inline-flex items-center rounded-full border border-blue-500/20 bg-white px-2 py-0.5 text-[11px] font-medium text-blue-700">
+                            {connectModeOptions.find((m) => m.id === connectMode)?.title}
+                          </span>
+                        )}
                       </div>
-                      {accounts.length > 0 && (
-                        <button
-                          onClick={() => setAdding(false)}
-                          className="text-[12px] text-zinc-500 hover:text-zinc-800"
-                        >
-                          收起
-                        </button>
-                      )}
+                      <div className="flex shrink-0 items-center gap-2">
+                        {addStep === 'form' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddStep('pick');
+                              setShowAdvancedConnect(false);
+                              setErrorMsg(null);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[12px] font-medium text-blue-600 transition hover:bg-blue-500/10"
+                          >
+                            ← 更换邮箱类型
+                          </button>
+                        )}
+                        {accounts.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAdding(false)}
+                            className="text-[12px] text-zinc-500 hover:text-zinc-800"
+                          >
+                            收起
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="mb-3 grid grid-cols-2 gap-2">
-                      {(
-                        [
-                          {
-                            id: 'eas',
-                            title: '公司邮箱（免 VPN 随时收发）',
-                            sub: '推荐 · 手机能配就能用（ActiveSync）',
-                            icon: <Smartphone className="h-3.5 w-3.5 text-teal-600" />,
-                          },
-                          {
-                            id: 'ews',
-                            title: '公司邮箱（内网 / VPN 直连）',
-                            sub: '高速直连 Exchange，支持绑定免 VPN 备用',
-                            icon: <Server className="h-3.5 w-3.5 text-indigo-600" />,
-                          },
-                          {
-                            id: 'graph-oauth',
-                            title: 'Outlook / Microsoft 365',
-                            sub: '通过微软网页安全授权登录（自动续期）',
-                            icon: <KeyRound className="h-3.5 w-3.5 text-blue-600" />,
-                          },
-                          {
-                            id: 'graph-token',
-                            title: 'Outlook 临时令牌速测',
-                            sub: '适合开发者粘贴临时 Token 快速体验',
-                            icon: <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" />,
-                          },
-                          {
-                            id: 'imap',
-                            title: '通用邮箱 (IMAP / SMTP)',
-                            sub: '密码、授权码或网页授权 · 仅加密连接',
-                            icon: <Inbox className="h-3.5 w-3.5 text-amber-600" />,
-                          },
-                        ] as const
-                      ).map((m) => (
-                        <button
-                          key={m.id}
-                          onClick={() => {
-                            setConnectMode(m.id);
-                            setShowAdvancedConnect(false);
-                            setErrorMsg(null);
-                          }}
-                          className={`rounded-xl border p-2.5 text-left transition ${
-                            m.id === 'imap' ? 'col-span-2' : ''
-                          } ${
-                            connectMode === m.id
-                              ? 'border-blue-500 bg-white shadow-xs'
-                              : 'border-black/[0.06] bg-white/70 hover:bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-900">
-                            {m.icon}
-                            <span>{m.title}</span>
-                          </div>
-                          <div className="mt-0.5 text-[10.5px] text-zinc-500">{m.sub}</div>
-                        </button>
-                      ))}
-                    </div>
+                    {addStep === 'pick' && (
+                      <div className="mb-3 grid grid-cols-2 gap-2">
+                        {connectModeOptions.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setConnectMode(m.id);
+                              setShowAdvancedConnect(false);
+                              setErrorMsg(null);
+                              setAddStep('form');
+                            }}
+                            className={`rounded-xl border border-black/[0.06] bg-white/70 p-2.5 text-left transition hover:border-blue-500/40 hover:bg-white ${
+                              m.id === 'imap' ? 'col-span-2' : ''
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-900">
+                              {m.icon}
+                              <span>{m.title}</span>
+                            </div>
+                            <div className="mt-0.5 text-[10.5px] text-zinc-500">{m.sub}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {addStep === 'form' && (
+                      <>
 
                     {connectMode === 'eas' && (
                       <div className="space-y-2.5">
@@ -612,7 +645,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ) : (
                             <ChevronRight className="h-3.5 w-3.5" />
                           )}
-                          <span>更多选项（可选：登录用户名、发件人姓名、同步天数）</span>
+                          <span>高级选项（可选：登录用户名、发件人姓名、同步天数）</span>
                         </button>
 
                         {showAdvancedConnect && (
@@ -717,7 +750,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ) : (
                             <ChevronRight className="h-3.5 w-3.5" />
                           )}
-                          <span>更多选项（可选：组织 Tenant ID、别名、同步天数）</span>
+                          <span>高级选项（可选：组织 Tenant ID、别名、同步天数）</span>
                         </button>
 
                         {showAdvancedConnect && (
@@ -817,7 +850,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ) : (
                             <ChevronRight className="h-3.5 w-3.5" />
                           )}
-                          <span>更多选项（可选：别名、自定义接口地址、指定邮箱）</span>
+                          <span>高级选项（可选：别名、自定义接口地址、指定邮箱）</span>
                         </button>
 
                         {showAdvancedConnect && (
@@ -942,7 +975,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ) : (
                             <ChevronRight className="h-3.5 w-3.5" />
                           )}
-                          <span>更多选项（可选：认证方式、域账号、发件人姓名、同步天数）</span>
+                          <span>高级选项（可选：认证方式、域账号、发件人姓名、同步天数）</span>
                         </button>
 
                         {showAdvancedConnect && (
@@ -1195,8 +1228,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           )}
                           <span>
                             {imapAuthKind === 'oauth'
-                              ? '更多选项（可选：邮箱地址、别名、发件人姓名）'
-                              : '更多选项（可选：登录用户名、别名、发件人姓名）'}
+                              ? '高级选项（可选：邮箱地址、别名、发件人姓名）'
+                              : '高级选项（可选：登录用户名、别名、发件人姓名）'}
                           </span>
                         </button>
 
@@ -1274,6 +1307,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     )}
 
+                      </>
+                    )}
+
                     {errorMsg && (
                       <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-500/20 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
                         <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1283,7 +1319,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ) : (
                   <button
-                    onClick={() => setAdding(true)}
+                    onClick={() => {
+                      setAdding(true);
+                      setAddStep('pick');
+                      setShowAdvancedConnect(false);
+                      setErrorMsg(null);
+                    }}
                     className="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-dashed border-zinc-300 py-3 text-[12.5px] font-medium text-zinc-600 transition hover:border-blue-400 hover:bg-blue-50/30 hover:text-blue-700"
                   >
                     <Plus className="h-4 w-4" />
