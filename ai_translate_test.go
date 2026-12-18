@@ -138,12 +138,28 @@ func TestTranslateMessageOffline(t *testing.T) {
 	})
 
 	t.Run("非中文会请求并保留时间地点和未确定状态", func(t *testing.T) {
-		mu.Lock()
-		mode = "faithful"
-		mu.Unlock()
-		before := translationRequestCount(&mu, &requests)
 		subject := "Friday sync at Harbor Hall"
 		htmlBody := `<html><body><p>The Friday sync at Harbor Hall on 2026-12-18 15:00 is not yet confirmed.</p><p>Please write to <a href="https://example.com/schedule">alex@example.com</a>.</p></body></html>`
+		mu.Lock()
+		mode = "scripted"
+		scripted = htmlScriptedReply(t, htmlBody, "Harbor Hall 的周五同步", func(text string) string {
+			switch strings.TrimSpace(text) {
+			case "The Friday sync at Harbor Hall on 2026-12-18 15:00 is not yet confirmed.":
+				return "Harbor Hall 在 2026-12-18 15:00 的周五同步尚未确定。"
+			case "Please write to":
+				if strings.HasSuffix(text, " ") {
+					return "请写信给 "
+				}
+				return "请写信给"
+			case "alex@example.com":
+				return text
+			default:
+				t.Fatalf("未预期的文本段：%q", text)
+				return text
+			}
+		})
+		mu.Unlock()
+		before := translationRequestCount(&mu, &requests)
 		msg := seedTranslationMessage(t, store, "en-html", subject, "html", htmlBody, "flattened preview without the line break")
 		tr, err := svc.TranslateMessage(ctx, msg.ID, false)
 		if err != nil {
@@ -155,10 +171,13 @@ func TestTranslateMessageOffline(t *testing.T) {
 		if tr.Subject != "Harbor Hall 的周五同步" {
 			t.Fatalf("译后主题不符合预期：%q", tr.Subject)
 		}
-		for _, token := range []string{"Harbor Hall", "2026-12-18", "15:00", "尚未确定", "alex@example.com", "https://example.com/schedule", "\n"} {
+		for _, token := range []string{"Harbor Hall", "2026-12-18", "15:00", "尚未确定", "alex@example.com", "https://example.com/schedule", "<p", `href="https://example.com/schedule"`} {
 			if !strings.Contains(tr.Subject+"\n"+tr.Body, token) {
 				t.Fatalf("译文丢失 %q：%+v", token, tr)
 			}
+		}
+		if !strings.Contains(tr.Body, "</a>") || strings.Contains(tr.Body, "The Friday sync") {
+			t.Fatalf("富文本译文应保留标签，并替换可见文字：%s", tr.Body)
 		}
 		if strings.Contains(tr.Body, "已经确定") {
 			t.Fatalf("译文把未确定写成了已确定：%q", tr.Body)
@@ -349,6 +368,158 @@ func TestTranslateMessageOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("富文本译文保留样式链接和图片地址", func(t *testing.T) {
+		subject := "Weekly Status Update"
+		htmlBody := `<div style="color:#155;font-family:Georgia,serif"><p style="color:#1a73e8">Weekly Status Update</p><p>Please <a href="https://example.com/status" style="color:blue">View Details</a>.</p><img src="https://example.com/banner.png" alt="Banner" style="width:120px"><pre><code>keep this code</code></pre><script>alert(1)</script><style>.x{color:red}</style></div>`
+		full := htmlScriptedReply(t, htmlBody, "每周状态更新", func(text string) string {
+			switch strings.TrimSpace(text) {
+			case "Weekly Status Update":
+				return "每周状态更新"
+			case "Please":
+				if strings.HasSuffix(text, " ") {
+					return "请 "
+				}
+				return "请"
+			case "View Details":
+				return "查看详情"
+			default:
+				t.Fatalf("未预期的文本段：%q", text)
+				return text
+			}
+		})
+		mu.Lock()
+		mode = "scripted"
+		scripted = full
+		mu.Unlock()
+		msg := seedTranslationMessage(t, store, "en-layout", subject, "html", htmlBody, "plain fallback")
+		tr, err := svc.TranslateMessage(ctx, msg.ID, false)
+		if err != nil {
+			t.Fatalf("带样式的 HTML 应能翻译：%v", err)
+		}
+		for _, token := range []string{
+			`style="color:#155;font-family:Georgia,serif"`,
+			`style="color:#1a73e8"`,
+			`href="https://example.com/status"`,
+			`style="color:blue"`,
+			`src="https://example.com/banner.png"`,
+			`style="width:120px"`,
+			"<pre>", "<code>", "keep this code", "</code>",
+			"<script>", "alert(1)", "</script>",
+			"<style>", ".x{color:red}", "</style>",
+			"<img", "<a ", "</a>",
+			"每周状态更新", "查看详情",
+		} {
+			if !strings.Contains(tr.Body, token) {
+				t.Fatalf("译文应保留原有标签和地址，实际缺少 %q：%s", token, tr.Body)
+			}
+		}
+		if strings.Contains(tr.Body, "Weekly Status Update") || strings.Contains(tr.Body, "View Details") {
+			t.Fatalf("可见文字应换成简体中文：%s", tr.Body)
+		}
+		raw := latestTranslationRequest(&mu, &requests)
+		var payload struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil || len(payload.Messages) < 2 {
+			t.Fatalf("无法解析模型请求：%v", err)
+		}
+		userPrompt := payload.Messages[1].Content
+		for _, hidden := range []string{"<p", "<a ", "<img", "<style", "<script", "alert(1)", "keep this code", "banner.png", "color:#1a73e8"} {
+			if strings.Contains(userPrompt, hidden) {
+				t.Fatalf("不应把标签、代码、脚本或图片地址交给模型：%s", userPrompt)
+			}
+		}
+		if !strings.Contains(userPrompt, "View Details") || !strings.Contains(userPrompt, "https://example.com/status") && !strings.Contains(tr.Body, "https://example.com/status") {
+			t.Fatalf("链接应被保留：prompt=%s body=%s", userPrompt, tr.Body)
+		}
+
+		shortPieces, splitErr := splitHTMLForTranslation(htmlBody)
+		if splitErr != nil {
+			t.Fatal(splitErr)
+		}
+		shortTexts, _ := htmlTextsWithinBudget(shortPieces)
+		if len(shortTexts) < 2 {
+			t.Fatalf("样式邮件至少应有两段可见文字：%v", shortTexts)
+		}
+		shortPayload, _ := json.Marshal(map[string]any{
+			"sourceLanguage": "英语",
+			"subject":        "每周状态更新",
+			"texts":          shortTexts[:len(shortTexts)-1],
+		})
+		mu.Lock()
+		scripted = string(shortPayload)
+		mu.Unlock()
+		lost, lostErr := svc.TranslateMessage(ctx, msg.ID, true)
+		if lostErr == nil || lost.Body != "" || strings.Contains(lost.Body, "<") {
+			t.Fatalf("少返回一段文本时不应留下半截 HTML：%+v err=%v", lost, lostErr)
+		}
+		cached, _ := svc.GetCachedMailTranslation(msg.ID)
+		if cached.Body != tr.Body || !strings.Contains(cached.Body, `src="https://example.com/banner.png"`) || !strings.Contains(cached.Body, "查看详情") {
+			t.Fatalf("失败后应保留上一份完整 HTML 译文：%s", cached.Body)
+		}
+
+		fresh := seedTranslationMessage(t, store, "en-layout-short", subject, "html", htmlBody, "plain fallback")
+		rejected, rejErr := svc.TranslateMessage(ctx, fresh.ID, false)
+		if rejErr == nil || rejected.Body != "" {
+			t.Fatalf("没有旧译文时，少一段文本也不应写入半截 HTML：%+v err=%v", rejected, rejErr)
+		}
+		empty, _ := svc.GetCachedMailTranslation(fresh.ID)
+		if empty.TranslatedAt != 0 || empty.Body != "" {
+			t.Fatalf("失败的 HTML 译文不应写入内存：%+v", empty)
+		}
+	})
+
+	t.Run("正文过长时尾部文字和标签留在原处", func(t *testing.T) {
+		subject := "Long note"
+		head := strings.Repeat("Hello ", 1000)
+		tail := `Keep this tail https://example.com/tail`
+		htmlBody := `<div style="margin:8px"><p>` + head + `</p><p style="color:#123">` + tail + `</p><img src="https://example.com/banner.png" alt="Banner"></div>`
+		pieces, err := splitHTMLForTranslation(htmlBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts, _ := htmlTextsWithinBudget(pieces)
+		if len(texts) != 1 || strings.Contains(texts[0], "Keep this tail") {
+			t.Fatalf("超长正文只应送出前面的文本段：%d %q", len(texts), texts)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"sourceLanguage": "英语",
+			"subject":        "长邮件",
+			"texts":          []string{"你好"},
+		})
+		mu.Lock()
+		mode = "scripted"
+		scripted = string(payload)
+		mu.Unlock()
+		msg := seedTranslationMessage(t, store, "en-long-html", subject, "html", htmlBody, "plain")
+		tr, err := svc.TranslateMessage(ctx, msg.ID, false)
+		if err != nil {
+			t.Fatalf("超长 HTML 翻译失败：%v", err)
+		}
+		for _, token := range []string{
+			`style="margin:8px"`,
+			`style="color:#123"`,
+			tail,
+			`src="https://example.com/banner.png"`,
+			"<img",
+			"</p>",
+			"你好",
+		} {
+			if !strings.Contains(tr.Body, token) {
+				t.Fatalf("尾部原文或标签丢失 %q：%s", token, tr.Body)
+			}
+		}
+		if !strings.Contains(tr.Body, "</div>") || strings.Count(tr.Body, "<p") != 2 {
+			t.Fatalf("不应为了截断删掉后半封邮件的标签：%s", tr.Body)
+		}
+		raw := latestTranslationRequest(&mu, &requests)
+		if strings.Contains(string(raw), "Keep this tail") || strings.Contains(string(raw), "banner.png") || strings.Contains(string(raw), "<p") {
+			t.Fatalf("请求不应包含未送出的尾部或标签：%s", raw)
+		}
+	})
+
 	t.Run("未配置大模型不发请求", func(t *testing.T) {
 		before := translationRequestCount(&mu, &requests)
 		disabled := &MailService{
@@ -379,6 +550,31 @@ func TestTranslateMessageOffline(t *testing.T) {
 			t.Fatalf("未配置大模型不应发请求")
 		}
 	})
+}
+
+func htmlScriptedReply(t *testing.T, rawHTML, subject string, translate func(string) string) string {
+	t.Helper()
+	pieces, err := splitHTMLForTranslation(rawHTML)
+	if err != nil {
+		t.Fatalf("拆分 HTML 失败：%v", err)
+	}
+	texts, _ := htmlTextsWithinBudget(pieces)
+	out := make([]string, len(texts))
+	for i, text := range texts {
+		out[i] = translate(text)
+		if strings.TrimSpace(out[i]) == "" {
+			t.Fatalf("测试译文为空：%q", text)
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"sourceLanguage": "英语",
+		"subject":        subject,
+		"texts":          out,
+	})
+	if err != nil {
+		t.Fatalf("构造译文失败：%v", err)
+	}
+	return string(payload)
 }
 
 func chatCompletionJSON(content string) string {

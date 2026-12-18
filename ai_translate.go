@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
+
+	nethtml "golang.org/x/net/html"
 )
 
 const mailTranslationMaxRunes = 6000
@@ -26,14 +30,20 @@ type MailTranslation struct {
 }
 
 const mailTranslationSystemPrompt = `你是 Aura Mail 的邮件翻译助手。请把用户给出的邮件主题和正文翻译成简体中文。源语言由你判断，目标语言固定为简体中文。只返回一个合法 JSON 对象，不要输出 Markdown 围栏或解释。
-JSON 结构：
+用户给出一整段正文时，返回：
 {
   "sourceLanguage": "源语言的简体中文名称，例如英语、日语、法语、繁体中文",
   "subject": "译后主题",
   "body": "译后正文"
 }
+用户给出文本段 JSON 数组时，返回：
+{
+  "sourceLanguage": "源语言的简体中文名称",
+  "subject": "译后主题",
+  "texts": ["与文本段一一对应的译文"]
+}
 规则：
-1. 保留正文原有段落，段落之间用换行分隔，不要并成一段，也不要加入原文没有的标题。
+1. 保留正文原有段落，段落之间用换行分隔，不要并成一段，也不要加入原文没有的标题。文本段必须按原顺序返回同样数量的字符串，不要合并、拆分、增删，也不要返回 HTML。
 2. 数字、日期、时间、链接、邮箱和代码保持原样，不要翻译、改写或省略。人名、地名和专有名词尽量保持原样。
 3. 不确定的事项保持不确定。not yet confirmed、TBD、pending 可以译成「尚未确定」「未定」「有待确定」「尚未敲定」或「待确认」。不要把原本不确定的事改写成「已经确定」或「已确认」。已经确定的事可以照实写成已确认。
 4. 不要翻译附件，不要补充原文没有的结论。`
@@ -59,6 +69,7 @@ var (
 // TranslateMessage 用当前已配置的阅读与写信助手，把主题和可读正文译成简体中文。
 // 源语言由模型判断。译文只留在本次运行的内存里，不写回服务器，也不改列表里的原主题。
 // 已经是简体中文时不请求模型。force 为 true 时忽略旧译文并重新翻译；失败不会覆盖上一次完整译文。
+// 富文本只翻译可见文本节点，再填回原来的 HTML，不把整封 HTML 交给模型重写。
 func (s *MailService) TranslateMessage(ctx context.Context, messageID string, force bool) (MailTranslation, error) {
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" {
@@ -70,6 +81,9 @@ func (s *MailService) TranslateMessage(ctx context.Context, messageID string, fo
 	detail, err := s.GetMessageDetail(ctx, messageID)
 	if err != nil {
 		return MailTranslation{}, fmt.Errorf("读取邮件内容失败：%w", err)
+	}
+	if strings.TrimSpace(detail.BodyHTML) != "" && !strings.EqualFold(strings.TrimSpace(detail.BodyType), "text") {
+		return s.translateHTMLMessage(ctx, messageID, force, detail)
 	}
 
 	subject := strings.TrimSpace(detail.Subject)
@@ -94,35 +108,10 @@ func (s *MailService) TranslateMessage(ctx context.Context, messageID string, fo
 		}
 	}
 
-	cfg, err := s.GetAIConfig()
+	content, modelUsed, err := s.requestMailTranslation(ctx, mailTranslationUserPrompt(subject, body, truncated))
 	if err != nil {
 		return MailTranslation{}, err
 	}
-	if !cfg.Enabled {
-		return MailTranslation{}, errors.New("AI 引擎当前已关闭，请在「设置 → AI 引擎」中开启")
-	}
-	if err := s.allowLLMCall(cfg); err != nil {
-		return MailTranslation{}, err
-	}
-
-	llmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	content, modelUsed, _, err := s.callChatCompletions(
-		llmCtx,
-		cfg,
-		mailTranslationSystemPrompt,
-		mailTranslationUserPrompt(subject, body, truncated),
-		true,
-		4096,
-	)
-	if err != nil {
-		return MailTranslation{}, s.recordLLMCallFailure(cfg, err)
-	}
-	s.recordLLMCallSuccess()
-	if modelUsed == "" {
-		modelUsed = cfg.LLMModel
-	}
-
 	var parsed struct {
 		SourceLanguage string `json:"sourceLanguage"`
 		Subject        string `json:"subject"`
@@ -148,6 +137,102 @@ func (s *MailService) TranslateMessage(ctx context.Context, messageID string, fo
 	}
 	s.putMailTranslation(tr)
 	return tr, nil
+}
+
+func (s *MailService) translateHTMLMessage(ctx context.Context, messageID string, force bool, detail MessageDetail) (MailTranslation, error) {
+	subject := strings.TrimSpace(detail.Subject)
+	rawHTML := detail.BodyHTML
+	pieces, err := splitHTMLForTranslation(rawHTML)
+	if err != nil {
+		return MailTranslation{}, err
+	}
+	visible := visibleHTMLText(pieces)
+	if mailTextAlreadySimplifiedChinese(subject + "\n" + visible) {
+		tr := MailTranslation{
+			MessageID:         messageID,
+			SourceLanguage:    "简体中文",
+			AlreadySimplified: true,
+			Subject:           subject,
+			Body:              rawHTML,
+			TranslatedAt:      time.Now().UnixMilli(),
+		}
+		s.putMailTranslation(tr)
+		return tr, nil
+	}
+	texts, sent := htmlTextsWithinBudget(pieces)
+	if !force {
+		if cached, ok := s.cachedMailTranslation(messageID); ok && !cached.AlreadySimplified {
+			return cached, nil
+		}
+	}
+	truncated := len(sent) < countSendableHTMLPieces(pieces)
+	for _, item := range sent {
+		if item.suffix != "" {
+			truncated = true
+		}
+	}
+	content, modelUsed, err := s.requestMailTranslation(ctx, mailHTMLTranslationUserPrompt(subject, texts, truncated))
+	if err != nil {
+		return MailTranslation{}, err
+	}
+	var parsed struct {
+		SourceLanguage string   `json:"sourceLanguage"`
+		Subject        string   `json:"subject"`
+		Texts          []string `json:"texts"`
+	}
+	if err := json.Unmarshal([]byte(extractJSONObject(content)), &parsed); err != nil {
+		return MailTranslation{}, errors.New("AI 翻译结果格式解析失败，请稍后重试")
+	}
+	parsed.SourceLanguage = strings.TrimSpace(parsed.SourceLanguage)
+	parsed.Subject = strings.TrimSpace(parsed.Subject)
+	if err := validateMailTranslationSegments(subject, texts, parsed.SourceLanguage, parsed.Subject, parsed.Texts); err != nil {
+		return MailTranslation{}, err
+	}
+	translatedHTML, err := applyHTMLTranslations(pieces, sent, parsed.Texts)
+	if err != nil {
+		return MailTranslation{}, err
+	}
+	tr := MailTranslation{
+		MessageID:      messageID,
+		SourceLanguage: parsed.SourceLanguage,
+		Subject:        parsed.Subject,
+		Body:           translatedHTML,
+		TranslatedAt:   time.Now().UnixMilli(),
+		Model:          modelUsed,
+	}
+	s.putMailTranslation(tr)
+	return tr, nil
+}
+
+func (s *MailService) requestMailTranslation(ctx context.Context, userPrompt string) (string, string, error) {
+	cfg, err := s.GetAIConfig()
+	if err != nil {
+		return "", "", err
+	}
+	if !cfg.Enabled {
+		return "", "", errors.New("AI 引擎当前已关闭，请在「设置 → AI 引擎」中开启")
+	}
+	if err := s.allowLLMCall(cfg); err != nil {
+		return "", "", err
+	}
+	llmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	content, modelUsed, _, err := s.callChatCompletions(
+		llmCtx,
+		cfg,
+		mailTranslationSystemPrompt,
+		userPrompt,
+		true,
+		4096,
+	)
+	if err != nil {
+		return "", "", s.recordLLMCallFailure(cfg, err)
+	}
+	s.recordLLMCallSuccess()
+	if modelUsed == "" {
+		modelUsed = cfg.LLMModel
+	}
+	return content, modelUsed, nil
 }
 
 // GetCachedMailTranslation 返回本次运行里已经得到的译文。没有记录时返回空结果，绝不调用模型。
@@ -187,6 +272,191 @@ func mailTranslationUserPrompt(subject, body string, truncated bool) string {
 		note = "正文过长，下面只给出前一部分，请只翻译这一部分。\n"
 	}
 	return fmt.Sprintf("%s主题：\n%s\n\n正文：\n%s", note, subject, body)
+}
+
+func mailHTMLTranslationUserPrompt(subject string, texts []string, truncated bool) string {
+	note := ""
+	if truncated {
+		note = "正文过长，下面只给出前面的文本段，请只翻译这些文本段。后面的文字会保持原文。\n"
+	}
+	raw, _ := json.Marshal(texts)
+	return fmt.Sprintf("%s主题：\n%s\n\n文本段：\n%s", note, subject, raw)
+}
+
+type htmlPiece struct {
+	raw    string
+	text   string
+	send   bool
+	suffix string
+}
+
+type htmlSend struct {
+	index  int
+	suffix string
+}
+
+func splitHTMLForTranslation(raw string) ([]htmlPiece, error) {
+	z := nethtml.NewTokenizer(strings.NewReader(raw))
+	pieces := make([]htmlPiece, 0, 32)
+	stack := make([]string, 0, 8)
+	var rebuilt strings.Builder
+	for {
+		tt := z.Next()
+		if tt == nethtml.ErrorToken {
+			if err := z.Err(); err != nil && !errors.Is(err, io.EOF) {
+				return nil, errors.New("译文没有保留原文结构，已丢弃这次结果")
+			}
+			break
+		}
+		tokenRaw := string(z.Raw())
+		rebuilt.WriteString(tokenRaw)
+		switch tt {
+		case nethtml.StartTagToken, nethtml.SelfClosingTagToken:
+			name, _ := z.TagName()
+			tag := strings.ToLower(string(name))
+			pieces = append(pieces, htmlPiece{raw: tokenRaw})
+			if tt != nethtml.SelfClosingTagToken && !strings.HasSuffix(strings.TrimSpace(tokenRaw), "/>") && !isVoidHTMLTag(tag) {
+				stack = append(stack, tag)
+			}
+		case nethtml.EndTagToken:
+			name, _ := z.TagName()
+			tag := strings.ToLower(string(name))
+			pieces = append(pieces, htmlPiece{raw: tokenRaw})
+			for i := len(stack) - 1; i >= 0; i-- {
+				if stack[i] == tag {
+					stack = stack[:i]
+					break
+				}
+			}
+		case nethtml.TextToken:
+			text := string(z.Text())
+			send := htmlTextNeedsTranslation(text) && !htmlAncestorSkipsText(stack)
+			pieces = append(pieces, htmlPiece{raw: tokenRaw, text: text, send: send})
+		default:
+			pieces = append(pieces, htmlPiece{raw: tokenRaw})
+		}
+	}
+	if rebuilt.String() != raw {
+		return nil, errors.New("译文没有保留原文结构，已丢弃这次结果")
+	}
+	return pieces, nil
+}
+
+func isVoidHTMLTag(tag string) bool {
+	switch tag {
+	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
+		return true
+	default:
+		return false
+	}
+}
+
+func htmlAncestorSkipsText(stack []string) bool {
+	for _, tag := range stack {
+		switch tag {
+		case "script", "style", "noscript", "pre", "code", "textarea":
+			return true
+		}
+	}
+	return false
+}
+
+func htmlTextNeedsTranslation(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	return strings.IndexFunc(trimmed, unicode.IsLetter) >= 0
+}
+
+func visibleHTMLText(pieces []htmlPiece) string {
+	var b strings.Builder
+	for _, piece := range pieces {
+		if piece.text == "" || !htmlTextNeedsTranslation(piece.text) {
+			continue
+		}
+		if piece.send {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(piece.text)
+		}
+	}
+	return b.String()
+}
+
+func countSendableHTMLPieces(pieces []htmlPiece) int {
+	n := 0
+	for _, piece := range pieces {
+		if piece.send {
+			n++
+		}
+	}
+	return n
+}
+
+func htmlTextsWithinBudget(pieces []htmlPiece) ([]string, []htmlSend) {
+	remaining := mailTranslationMaxRunes
+	texts := make([]string, 0)
+	sent := make([]htmlSend, 0)
+	for i, piece := range pieces {
+		if !piece.send {
+			continue
+		}
+		n := utf8.RuneCountInString(piece.text)
+		if n <= remaining {
+			texts = append(texts, piece.text)
+			sent = append(sent, htmlSend{index: i})
+			remaining -= n
+			continue
+		}
+		if len(texts) > 0 || remaining == 0 {
+			break
+		}
+		rs := []rune(piece.text)
+		texts = append(texts, string(rs[:remaining]))
+		sent = append(sent, htmlSend{index: i, suffix: string(rs[remaining:])})
+		break
+	}
+	return texts, sent
+}
+
+func applyHTMLTranslations(pieces []htmlPiece, sent []htmlSend, translated []string) (string, error) {
+	if len(translated) != len(sent) {
+		return "", errors.New("译文文本段数量与原文不一致，已丢弃这次结果")
+	}
+	replacements := make(map[int]string, len(sent))
+	for i, item := range sent {
+		text := translated[i]
+		if strings.TrimSpace(text) == "" {
+			return "", errors.New("AI 翻译结果不完整，已丢弃这次结果")
+		}
+		replacements[item.index] = html.EscapeString(text) + html.EscapeString(item.suffix)
+	}
+	var b strings.Builder
+	for i, piece := range pieces {
+		if replaced, ok := replacements[i]; ok {
+			b.WriteString(replaced)
+			continue
+		}
+		b.WriteString(piece.raw)
+	}
+	return b.String(), nil
+}
+
+func validateMailTranslationSegments(sourceSubject string, sources []string, sourceLanguage, translatedSubject string, translated []string) error {
+	if len(sources) != len(translated) {
+		return errors.New("译文文本段数量与原文不一致，已丢弃这次结果")
+	}
+	for i := range sources {
+		if strings.TrimSpace(sources[i]) != "" && strings.TrimSpace(translated[i]) == "" {
+			return errors.New("AI 翻译结果不完整，已丢弃这次结果")
+		}
+		if strings.Contains(sources[i], "\n") && !strings.Contains(translated[i], "\n") {
+			return errors.New("译文没有保留原文段落，已丢弃这次结果")
+		}
+	}
+	return validateMailTranslation(sourceSubject, strings.Join(sources, "\n"), sourceLanguage, translatedSubject, strings.Join(translated, "\n"))
 }
 
 // readableMailBody 取当前可读正文。富文本先按段落拆开，不把 HTML 原样交给模型。
