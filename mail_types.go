@@ -150,6 +150,7 @@ type AttachmentMeta struct {
 type MessageDetail struct {
 	MessageSummary
 	RecipientWarning  string           `json:"recipientWarning,omitempty"`
+	SyncedSiblingIDs  []string         `json:"syncedSiblingIds,omitempty"`
 	BodyType          string           `json:"bodyType"` // html | text
 	BodyHTML          string           `json:"bodyHtml,omitempty"`
 	BodyText          string           `json:"bodyText,omitempty"`

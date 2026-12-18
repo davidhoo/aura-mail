@@ -12,6 +12,8 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -268,18 +270,40 @@ func (c *SMTPClient) Send(ctx context.Context, auth SMTPAuth, from string, recip
 	return nil
 }
 
-// isValidSMTPEnvelopeAddress 拒绝包含空白、尖括号、任意 ASCII 控制字符或缺少 @ 的地址，防止 SMTP 命令注入。
-func isValidSMTPEnvelopeAddress(addr string) bool {
-	if addr == "" || !strings.Contains(addr, "@") {
-		return false
+// hasDisallowedAddressRune 检测非法 UTF-8、C0/C1 控制字符（含 U+0085）与 Unicode 格式/零宽字符（含 U+FEFF）。
+func hasDisallowedAddressRune(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
 	}
-	for i := 0; i < len(addr); i++ {
-		b := addr[i]
-		if b <= 0x20 || b == 0x7f || b == '<' || b == '>' {
-			return false
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// isValidSMTPEnvelopeAddress 拒绝所有 Unicode 空白、控制字符、格式/零宽字符、尖括号、冒号、/o= 目录路由及缺少有效本地部/域名或含多个 @ 的地址。
+func isValidSMTPEnvelopeAddress(addr string) bool {
+	if addr == "" || hasDisallowedAddressRune(addr) {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(addr), "/o=") {
+		return false
+	}
+	at := -1
+	for i, r := range addr {
+		if unicode.IsSpace(r) || r == '<' || r == '>' || r == ':' {
+			return false
+		}
+		if r == '@' {
+			if at >= 0 {
+				return false
+			}
+			at = i
+		}
+	}
+	return at > 0 && at < len(addr)-1
 }
 
 // rawContainsBccHeader 扫描报文头区域（首个空行前）是否包含 Bcc 头，作为外发防密送泄露的底层护栏。
