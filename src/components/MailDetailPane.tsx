@@ -22,6 +22,7 @@ import {
   Forward,
   HardDrive,
   Image as ImageIcon,
+  Languages,
   Loader2,
   Mail,
   MailOpen,
@@ -56,6 +57,7 @@ import {
   isDesktopRuntime,
   LocalDraft,
   mailClient,
+  MailTranslation,
   MessageDetail,
   MessageSummary,
 } from '../services/mailClient';
@@ -114,6 +116,11 @@ interface MailDetailPaneProps {
   onForward: (detail: MessageDetail) => void;
   onSummarizeAI?: (messageId: string, force?: boolean) => Promise<void>;
   aiSummarizing?: boolean;
+  translation?: MailTranslation | null;
+  translationView?: 'original' | 'translated';
+  translating?: boolean;
+  onTranslate?: (messageId: string, force?: boolean) => void;
+  onTranslationViewChange?: (view: 'original' | 'translated') => void;
   onComposeTo?: (name: string, email: string) => void;
   onRequestMove: (msg: MessageSummary) => void;
   onRequestDelete: (msg: MessageSummary) => void;
@@ -507,6 +514,100 @@ function buildSafeIframeDoc(
 </html>`;
 }
 
+/** 收到时间下方、与最下面一行地址对齐的翻译入口。译文只改阅读区，不进入顶部回复工具条。 */
+
+function visibleTextFromHtml(raw: string): string {
+  if (typeof DOMParser === 'undefined') return raw;
+  const doc = new DOMParser().parseFromString(raw, 'text/html');
+  doc.querySelectorAll('script,style,noscript').forEach((node) => node.remove());
+  doc.body?.querySelectorAll('p,div,li,tr,h1,h2,h3,h4,h5,h6,blockquote,pre').forEach((node) => {
+    node.appendChild(doc.createTextNode('\n'));
+  });
+  return (doc.body?.textContent || '')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+const MailTranslationControl: React.FC<{
+  messageId: string;
+  translation: MailTranslation | null;
+  view: 'original' | 'translated';
+  translating: boolean;
+  onTranslate: (messageId: string, force?: boolean) => void;
+  onViewChange: (view: 'original' | 'translated') => void;
+}> = ({ messageId, translation, view, translating, onTranslate, onViewChange }) => {
+  if (translation?.alreadySimplified) {
+    return (
+      <button
+        type="button"
+        disabled
+        title="这封邮件已是简体中文，正文保持原文"
+        className="inline-flex h-5 cursor-default items-center rounded-md px-1.5 text-[11.5px] font-medium whitespace-nowrap text-zinc-400"
+      >
+        已是简体中文
+      </button>
+    );
+  }
+
+  if (translation?.translatedAt) {
+    const toggleClass = (active: boolean) =>
+      `h-4 rounded px-1.5 text-[11px] font-medium whitespace-nowrap ${
+        active ? 'bg-white text-zinc-800 shadow-2xs' : 'text-zinc-500 hover:text-zinc-800'
+      }`;
+    return (
+      <div className="flex items-center gap-1.5 whitespace-nowrap">
+        {translation.sourceLanguage ? (
+          <span className="text-[11px] text-zinc-500">{translation.sourceLanguage}</span>
+        ) : null}
+        <div className="inline-flex h-5 items-center rounded-md bg-black/[0.04] p-px">
+          <button
+            type="button"
+            aria-pressed={view === 'original'}
+            onClick={() => onViewChange('original')}
+            className={toggleClass(view === 'original')}
+          >
+            原文
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'translated'}
+            onClick={() => onViewChange('translated')}
+            className={toggleClass(view === 'translated')}
+          >
+            译文
+          </button>
+        </div>
+        <button
+          type="button"
+          disabled={translating}
+          onClick={() => onTranslate(messageId, true)}
+          className="inline-flex h-5 items-center gap-1 rounded-md px-1 text-[11.5px] font-medium whitespace-nowrap text-blue-600 transition hover:bg-blue-500/10 disabled:opacity-50"
+        >
+          {translating ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+          <span>重新翻译</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={translating}
+      title="识别语言并译为简体中文"
+      onClick={() => onTranslate(messageId, false)}
+      className="inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium whitespace-nowrap text-blue-600 transition hover:bg-blue-500/10 disabled:opacity-50"
+    >
+      {translating ? (
+        <Loader2 className="h-3 w-3 animate-spin" />
+      ) : (
+        <Languages className="h-3 w-3" />
+      )}
+      <span>翻译</span>
+    </button>
+  );
+};
+
 export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   selectedSummary,
   detail,
@@ -531,6 +632,11 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onForward,
   onSummarizeAI,
   aiSummarizing = false,
+  translation = null,
+  translationView = 'original',
+  translating = false,
+  onTranslate,
+  onTranslationViewChange,
   onComposeTo,
   onRequestMove,
   onRequestDelete,
@@ -808,20 +914,46 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     return /<img[^>]+src=["']https?:\/\//i.test(detail.bodyHtml);
   }, [detail?.bodyHtml]);
 
-  const isRichView = Boolean(detail?.bodyType === 'html' && viewMode === 'rich' && detail?.bodyHtml);
+  const openMessageId = selectedSummary?.id || '';
+  const translationForMessage =
+    translation && openMessageId && translation.messageId === openMessageId ? translation : null;
+  const showingTranslation = Boolean(
+    translationForMessage &&
+      !translationForMessage.alreadySimplified &&
+      translationView === 'translated'
+  );
+  // 富文本译文仍走原来的 iframe，只换可见文字，不把 HTML 拆成纯文本。
+  const translatedRichHtml =
+    showingTranslation && detail?.bodyType === 'html' && detail.bodyHtml && translationForMessage?.body
+      ? translationForMessage.body
+      : '';
+  const isRichView = Boolean(
+    detail?.bodyType === 'html' && viewMode === 'rich' && (translatedRichHtml || detail.bodyHtml)
+  );
   const activeFindQuery = findOpen ? findQuery.trim() : '';
 
   const richFindResult = useMemo(() => {
-    if (!isRichView || !detail?.bodyHtml) return { html: '', count: 0 };
-    const sanitized = sanitizeMailHtml(detail.bodyHtml);
+    const richHtml = translatedRichHtml || detail?.bodyHtml || '';
+    if (!isRichView || !richHtml) return { html: '', count: 0 };
+    const sanitized = sanitizeMailHtml(richHtml);
     if (!activeFindQuery) return { html: sanitized, count: 0 };
     return highlightHtmlForFind(sanitized, activeFindQuery, findIndex);
-  }, [isRichView, detail?.bodyHtml, activeFindQuery, findIndex]);
+  }, [isRichView, translatedRichHtml, detail?.bodyHtml, activeFindQuery, findIndex]);
 
-  const plainTextContent = useMemo(
-    () => detail?.bodyText || detail?.bodyPreview || '（此邮件无正文内容）',
-    [detail?.bodyText, detail?.bodyPreview]
-  );
+  const plainTextContent = useMemo(() => {
+    if (showingTranslation && translationForMessage?.body) {
+      if (detail?.bodyType === 'html' && translatedRichHtml) return visibleTextFromHtml(translatedRichHtml);
+      return translationForMessage.body;
+    }
+    return detail?.bodyText || detail?.bodyPreview || '（此邮件无正文内容）';
+  }, [
+    showingTranslation,
+    translationForMessage?.body,
+    translatedRichHtml,
+    detail?.bodyType,
+    detail?.bodyText,
+    detail?.bodyPreview,
+  ]);
 
   const plainParts = useMemo(() => {
     if (isRichView || !activeFindQuery) return { parts: [plainTextContent], count: 0 };
@@ -1316,7 +1448,9 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                 </span>
               )}
               <h2 className="text-[17px] leading-snug font-semibold text-zinc-950">
-                {current.subject}
+                {showingTranslation && translationForMessage?.subject
+                  ? translationForMessage.subject
+                  : current.subject}
               </h2>
             </div>
             {(current.lastVerb ||
@@ -1385,132 +1519,152 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
           )}
         </div>
 
-        <div className="mt-3 flex items-start justify-between gap-3 text-[12.5px]">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            {(() => {
-              const senderProf = contactProfiles[(current.senderEmail || '').trim().toLowerCase()];
+        <div className="mt-3 grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-1 text-[12.5px]">
+          {(() => {
+            const senderProf = contactProfiles[(current.senderEmail || '').trim().toLowerCase()];
+            return (
+              <div className="col-start-1 row-start-1 mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-blue-500/12 text-[12px] font-semibold text-blue-700 ring-1 ring-black/[0.04]">
+                {senderProf?.hasPhoto && senderProf.avatarDataUrl ? (
+                  <img
+                    src={senderProf.avatarDataUrl}
+                    alt={current.senderName || current.senderEmail}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  (current.senderName || current.senderEmail || '?').slice(0, 1).toUpperCase()
+                )}
+              </div>
+            );
+          })()}
+          {/* 发件人与收到时间同一行。翻译按钮不跟时间挤在这一行。 */}
+          <div className="col-start-2 row-start-1 flex min-w-0 flex-wrap items-center gap-1.5">
+            <AddressPopoverChip
+              name={current.senderName}
+              email={current.senderEmail}
+              chipKey="sender"
+              openKey={openAddressKey}
+              profile={contactProfiles[(current.senderEmail || '').trim().toLowerCase()]}
+              accountId={current.accountId}
+              onToggle={setOpenAddressKey}
+              emphasize
+              onCopy={handleCopyAddress}
+              onComposeTo={onComposeTo}
+              onSearchContact={onSearchSender}
+            />
+            {current.senderEmail &&
+              current.senderName &&
+              current.senderName.toLowerCase() !== current.senderEmail.toLowerCase() && (
+                <span className="truncate text-[12px] tracking-[-0.005em] text-zinc-400 select-text">
+                  {current.senderEmail}
+                </span>
+              )}
+          </div>
+          <div className="col-start-3 row-start-1 mt-0.5 justify-self-end">
+            <span className="text-[11.5px] tabular-nums whitespace-nowrap text-zinc-400">
+              {formatFullDateTime(current.receivedAt)}
+            </span>
+          </div>
+          {(() => {
+            const toList: EmailAddress[] = current.to || [];
+            const ccList: EmailAddress[] = current.cc || [];
+            const maxInline = recipientsExpanded ? 999 : 5;
+            const emptyAddressHint = recipientHint(loading, error, detail);
+            const renderGroup = (label: string, prefix: string, list: EmailAddress[]) => {
+              if (list.length === 0) return null;
+              const visible = list.slice(0, maxInline);
+              const hiddenCount = list.length - visible.length;
+              const allEmails = list.map((r) => recipientAddress(r.email)).filter(Boolean);
               return (
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-blue-500/12 text-[12px] font-semibold text-blue-700 ring-1 ring-black/[0.04]">
-                  {senderProf?.hasPhoto && senderProf.avatarDataUrl ? (
-                    <img
-                      src={senderProf.avatarDataUrl}
-                      alt={current.senderName || current.senderEmail}
-                      className="h-full w-full object-cover"
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] leading-snug text-zinc-500">
+                  <span className="shrink-0 text-zinc-400">{label}：</span>
+                  {visible.map((r, idx) => (
+                    <AddressPopoverChip
+                      key={`${prefix}-${idx}-${r.email || r.name}`}
+                      name={r.name}
+                      email={recipientAddress(r.email)}
+                      chipKey={`${prefix}-${idx}`}
+                      openKey={openAddressKey}
+                      profile={contactProfiles[(r.email || '').trim().toLowerCase()]}
+                      accountId={current.accountId}
+                      onToggle={setOpenAddressKey}
+                      onCopy={handleCopyAddress}
+                      onComposeTo={onComposeTo}
+                      emptyAddressHint={emptyAddressHint}
+                      onSearchContact={onSearchSender}
                     />
-                  ) : (
-                    (current.senderName || current.senderEmail || '?').slice(0, 1).toUpperCase()
+                  ))}
+                  {hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRecipientsExpanded(true)}
+                      className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-blue-500/10 hover:text-blue-700"
+                    >
+                      +{hiddenCount} 人
+                    </button>
+                  )}
+                  {recipientsExpanded && list.length > 5 && (
+                    <button
+                      type="button"
+                      onClick={() => setRecipientsExpanded(false)}
+                      className="rounded-md px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-black/[0.045] hover:text-zinc-700"
+                    >
+                      收起
+                    </button>
+                  )}
+                  {list.length > 1 && allEmails.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyAddress(allEmails.join(', '), `已复制 ${allEmails.length} 个${label}邮箱`)
+                      }
+                      title={`复制 ${allEmails.length} 个${label}邮箱`}
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-zinc-400 transition hover:bg-black/[0.05] hover:text-zinc-700"
+                    >
+                      <Copy className="h-2.5 w-2.5" />
+                    </button>
                   )}
                 </div>
               );
-            })()}
-            <div className="min-w-0 flex-1 space-y-1">
-              {/* 发件人：点击胶囊展示同事名片并复制完整邮箱地址 */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <AddressPopoverChip
-                  name={current.senderName}
-                  email={current.senderEmail}
-                  chipKey="sender"
-                  openKey={openAddressKey}
-                  profile={contactProfiles[(current.senderEmail || '').trim().toLowerCase()]}
-                  accountId={current.accountId}
-                  onToggle={setOpenAddressKey}
-                  emphasize
-                  onCopy={handleCopyAddress}
-                  onComposeTo={onComposeTo}
-                  onSearchContact={onSearchSender}
-                />
-                {current.senderEmail &&
-                  current.senderName &&
-                  current.senderName.toLowerCase() !== current.senderEmail.toLowerCase() && (
-                    <span className="truncate text-[12px] tracking-[-0.005em] text-zinc-400 select-text">
-                      {current.senderEmail}
-                    </span>
-                  )}
-              </div>
-
-              {/* 收件人与抄送人：Apple Mail 胶囊列表，点击任意胶囊展示/复制邮箱，超过 5 人支持一键展开与整行复制 */}
-              {(() => {
-                const toList: EmailAddress[] = current.to || [];
-                const ccList: EmailAddress[] = current.cc || [];
-                const maxInline = recipientsExpanded ? 999 : 5;
-                const emptyAddressHint = recipientHint(loading, error, detail);
-                const renderGroup = (label: string, prefix: string, list: EmailAddress[]) => {
-                  if (list.length === 0) return null;
-                  const visible = list.slice(0, maxInline);
-                  const hiddenCount = list.length - visible.length;
-                  const allEmails = list.map((r) => recipientAddress(r.email)).filter(Boolean);
-                  return (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] leading-snug text-zinc-500">
-                      <span className="shrink-0 text-zinc-400">{label}：</span>
-                      {visible.map((r, idx) => (
-                        <AddressPopoverChip
-                          key={`${prefix}-${idx}-${r.email || r.name}`}
-                          name={r.name}
-                          email={recipientAddress(r.email)}
-                          chipKey={`${prefix}-${idx}`}
-                          openKey={openAddressKey}
-                          profile={contactProfiles[(r.email || '').trim().toLowerCase()]}
-                          accountId={current.accountId}
-                          onToggle={setOpenAddressKey}
-                          onCopy={handleCopyAddress}
-                          onComposeTo={onComposeTo}
-                          emptyAddressHint={emptyAddressHint}
-                          onSearchContact={onSearchSender}
-                        />
-                      ))}
-                      {hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setRecipientsExpanded(true)}
-                          className="rounded-md bg-black/[0.045] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-blue-500/10 hover:text-blue-700"
-                        >
-                          +{hiddenCount} 人
-                        </button>
-                      )}
-                      {recipientsExpanded && list.length > 5 && (
-                        <button
-                          type="button"
-                          onClick={() => setRecipientsExpanded(false)}
-                          className="rounded-md px-1.5 py-0.5 text-[10.5px] text-zinc-400 hover:bg-black/[0.045] hover:text-zinc-700"
-                        >
-                          收起
-                        </button>
-                      )}
-                      {list.length > 1 && allEmails.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleCopyAddress(allEmails.join(', '), `已复制 ${allEmails.length} 个${label}邮箱`)
-                          }
-                          title={`复制 ${allEmails.length} 个${label}邮箱`}
-                          className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-zinc-400 transition hover:bg-black/[0.05] hover:text-zinc-700"
-                        >
-                          <Copy className="h-2.5 w-2.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                };
-                return (
-                  <div className="space-y-0.5">
-                    {renderGroup('收件人', 'to', toList)}
-                    {renderGroup('抄送', 'cc', ccList)}
-                    {detail?.recipientWarning && (
-                      <div role="status" className="flex items-center gap-2 text-[11px] text-zinc-500">
-                        {detail.recipientWarning}
-                        <button type="button" className="text-blue-600 hover:underline" onClick={onRetryFetch}>
-                          重试
-                        </button>
-                      </div>
-                    )}
+            };
+            const addressRows = [
+              { key: 'to', node: renderGroup('收件人', 'to', toList) },
+              { key: 'cc', node: renderGroup('抄送', 'cc', ccList) },
+            ].filter((row) => row.node);
+            const buttonRow = addressRows.length === 0 ? 2 : addressRows.length + 1;
+            return (
+              <>
+                {addressRows.map((row, index) => (
+                  <div key={row.key} className="col-start-2 min-w-0" style={{ gridRow: index + 2 }}>
+                    {row.node}
                   </div>
-                );
-              })()}
-            </div>
-          </div>
-          <div className="mt-0.5 shrink-0 text-[11.5px] tabular-nums text-zinc-400">
-            {formatFullDateTime(current.receivedAt)}
-          </div>
+                ))}
+                {onTranslate && onTranslationViewChange ? (
+                  <div className="col-start-3 self-center justify-self-end" style={{ gridRow: buttonRow }}>
+                    <MailTranslationControl
+                      messageId={current.id}
+                      translation={translationForMessage}
+                      view={translationView}
+                      translating={translating}
+                      onTranslate={onTranslate}
+                      onViewChange={onTranslationViewChange}
+                    />
+                  </div>
+                ) : null}
+                {detail?.recipientWarning ? (
+                  <div
+                    role="status"
+                    className="col-start-2 flex items-center gap-2 text-[11px] text-zinc-500"
+                    style={{ gridRow: addressRows.length + 2 }}
+                  >
+                    {detail.recipientWarning}
+                    <button type="button" className="text-blue-600 hover:underline" onClick={onRetryFetch}>
+                      重试
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            );
+          })()}
         </div>
 
         {/* System 2 (DeepSeek) AI 深度摘要与一键意图草稿卡片（Draft-Only，点击胶囊仅填草稿） */}

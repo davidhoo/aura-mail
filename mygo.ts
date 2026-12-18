@@ -397,6 +397,17 @@ export interface LocalDraft {
 /** MailProviderType 表示支持的邮件协议类型。 */
 export type MailProviderType = "exchange-graph" | "exchange-ews" | "exchange-eas" | "imap";
 
+/** MailTranslation 是一次阅读时的本地译文。只存在于当前进程内存，不写入 SQLite，也不回写服务器。 */
+export interface MailTranslation {
+  messageId: string;
+  sourceLanguage?: string;
+  alreadySimplified?: boolean;
+  subject?: string;
+  body?: string;
+  translatedAt?: number;
+  model?: string;
+}
+
 /** MeetingInfo 保存从 Exchange 会议邀请邮件解析出的结构化日程信息。 */
 export interface MeetingInfo {
   /** request | cancellation | response | update */
@@ -846,6 +857,8 @@ export const MailService = {
   /** GetAIUnavailableState 返回当前 AI 服务可用性（供设置页 / 今日聚焦渲染中性提示与手动重试入口）。 */
   getAIUnavailableState: bind<[], AIUnavailableState>("MailService.GetAIUnavailableState", () => []),
   getCacheStats: bind<[], CacheStats>("MailService.GetCacheStats", () => []),
+  /** GetCachedMailTranslation 返回本次运行里已经得到的译文。没有记录时返回空结果，绝不调用模型。 */
+  getCachedMailTranslation: bind<[string], MailTranslation>("MailService.GetCachedMailTranslation", (messageID: string) => [messageID]),
   /** GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。 */
   getMessageDetail: bind<[string], MessageDetail>("MailService.GetMessageDetail", (messageID: string) => [messageID]),
   /** GetOofSettings 读取账号在 Exchange 服务器上的外出自动回复配置（内网 EWS / 外网 EAS 双通道）。 */
@@ -946,6 +959,12 @@ export const MailService = {
    * 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。
    */
   toggleLocalStar: bind<[string], boolean>("MailService.ToggleLocalStar", (messageID: string) => [messageID]),
+  /**
+   * TranslateMessage 用当前已配置的阅读与写信助手，把主题和可读正文译成简体中文。
+   * 源语言由模型判断。译文只留在本次运行的内存里，不写回服务器，也不改列表里的原主题。
+   * 已经是简体中文时不请求模型。force 为 true 时忽略旧译文并重新翻译；失败不会覆盖上一次完整译文。
+   */
+  translateMessage: bind<[string, boolean], MailTranslation>("MailService.TranslateMessage", (messageID: string, force: boolean) => [messageID, force]),
   /** UpdateAccountCredential 在不删号的情况下更新账号存储在 macOS 钥匙串中的 Token 或密码并验证连通性。 */
   updateAccountCredential: bind<[UpdateAccountCredentialInput], Account>("MailService.UpdateAccountCredential", (input: UpdateAccountCredentialInput) => [input]),
   /** UpdateAccountProfile 修改账号别名、发件人展示姓名、邮件签名以及是否锁定只读保护模式。 */
