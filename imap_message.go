@@ -137,9 +137,16 @@ func parseMailServerEndpoint(endpoint, kind string) (host, port string, implicit
 	return host, port, implicitTLS, err
 }
 
-// normalizeMessageID 去掉 Message-ID 两侧的尖括号与空白，便于比较与拼接。
+// normalizeMessageID 去掉 Message-ID 两侧的全部 Unicode 空白与尖括号（保留大小写语义），便于比较与索引匹配。
 func normalizeMessageID(raw string) string {
-	return strings.Trim(strings.TrimSpace(raw), "<>")
+	s := strings.TrimSpace(raw)
+	for {
+		trimmed := strings.TrimSpace(strings.Trim(s, "<>"))
+		if trimmed == s {
+			return s
+		}
+		s = trimmed
+	}
 }
 
 // bracketMessageID 返回带尖括号的 Message-ID；空值返回空串。

@@ -2859,39 +2859,143 @@ func (s *MailService) ListMessages(query MessageListQuery) ([]MessageSummary, er
 
 func addressListHasEmail(list []EmailAddress) bool {
 	for _, item := range list {
-		if isValidSMTPEnvelopeAddress(strings.TrimSpace(item.Email)) && !isExchangeDN(item.Email) {
+		if normalizeRecipientSMTPEmail(item.Email) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// 同一封邮件再次补拉时，保留顺序和姓名均未变且不重名的已知地址。
+func cloneAddressesNormalized(list []EmailAddress) []EmailAddress {
+	if len(list) == 0 {
+		return []EmailAddress{}
+	}
+	out := make([]EmailAddress, 0, len(list))
+	for _, item := range list {
+		email := normalizeRecipientSMTPEmail(item.Email)
+		name := strings.TrimSpace(item.Name)
+		if name == "" && email == "" {
+			continue
+		}
+		out = append(out, EmailAddress{Name: item.Name, Email: email})
+	}
+	return out
+}
+
+// mergeSiblingRecipientList 按目标条目逐项补空：保留目标全部原有条目与已解析邮箱，
+// 仅在顺序、长度、唯一姓名一致且无邮箱冲突时填补缺邮箱条目；目标为空时才整体采纳已解析副本。
+func mergeSiblingRecipientList(target, source []EmailAddress) []EmailAddress {
+	if len(source) == 0 || !addressListHasEmail(source) {
+		return target
+	}
+	if len(target) == 0 {
+		return cloneAddressesNormalized(source)
+	}
+	if len(target) != len(source) {
+		return target
+	}
+	counts := make(map[string]int, len(target))
+	for i := range target {
+		na := strings.TrimSpace(target[i].Name)
+		nb := strings.TrimSpace(source[i].Name)
+		if na == "" || nb == "" || !strings.EqualFold(na, nb) {
+			return target
+		}
+		ea := normalizeRecipientSMTPEmail(target[i].Email)
+		eb := normalizeRecipientSMTPEmail(source[i].Email)
+		if ea != "" && eb != "" && !strings.EqualFold(ea, eb) {
+			return target
+		}
+		counts[strings.ToLower(na)]++
+	}
+	out := append([]EmailAddress(nil), target...)
+	for i := range out {
+		ea := normalizeRecipientSMTPEmail(out[i].Email)
+		eb := normalizeRecipientSMTPEmail(source[i].Email)
+		key := strings.ToLower(strings.TrimSpace(out[i].Name))
+		if ea == "" && eb != "" && counts[key] == 1 {
+			out[i].Email = eb
+		}
+	}
+	return out
+}
+
+// mergeUpsertedRecipientList 用于 L1 摘要覆盖写入时保护已有有效邮箱与纯占位条目（严守 #32：空 DisplayTo 不覆盖已回填地址）。
+func mergeUpsertedRecipientList(existing, incoming []EmailAddress) []EmailAddress {
+	if len(incoming) == 0 && len(existing) > 0 {
+		return existing
+	}
+	if addressListHasEmail(existing) {
+		if !addressListHasEmail(incoming) {
+			return existing
+		}
+		if len(incoming) < len(existing) && missingRecipientEmail(existing, nil) {
+			return mergeSiblingRecipientList(existing, incoming)
+		}
+		return adoptRemoteRecipientListChecked(existing, incoming, false)
+	}
+	return nonNilAddresses(incoming)
+}
+
 func adoptRemoteRecipientList(local, remote []EmailAddress) []EmailAddress {
+	return adoptRemoteRecipientListChecked(local, remote, false)
+}
+
+// 同一封邮件再次补拉时，仅在顺序、长度与姓名均一致且不重名时保留已知有效地址；
+// 当本次远端目录查找失败或已有未解析占位与有效地址混合时，绝不通过删除条目凑成完整列表。
+func adoptRemoteRecipientListChecked(local, remote []EmailAddress, lookupFailed bool) []EmailAddress {
 	if len(remote) == 0 || (!addressListHasEmail(remote) && addressListHasEmail(local)) {
 		return local
 	}
-	if len(local) == len(remote) && addressListHasEmail(local) {
-		counts := make(map[string]int)
-		for i, item := range remote {
-			if item.Name != local[i].Name {
-				return remote
+	if lookupFailed && len(local) > 0 && len(remote) != len(local) {
+		return mergeSiblingRecipientList(local, remote)
+	}
+	if addressListHasEmail(local) && len(remote) < len(local) && missingRecipientEmail(local, nil) {
+		return mergeSiblingRecipientList(local, remote)
+	}
+	out := append([]EmailAddress(nil), remote...)
+	if !addressListHasEmail(local) || len(local) != len(out) {
+		return out
+	}
+	counts := make(map[string]int, len(out))
+	for i, item := range out {
+		na := strings.TrimSpace(item.Name)
+		nb := strings.TrimSpace(local[i].Name)
+		if na != nb {
+			if lookupFailed {
+				return local
 			}
-			counts[item.Name]++
+			return out
 		}
-		for i, item := range remote {
-			if item.Email == "" && item.Name != "" && counts[item.Name] == 1 && isValidSMTPEnvelopeAddress(local[i].Email) && !isExchangeDN(local[i].Email) {
-				remote[i].Email = local[i].Email
+		ea := normalizeRecipientSMTPEmail(item.Email)
+		eb := normalizeRecipientSMTPEmail(local[i].Email)
+		if ea != "" && eb != "" && !strings.EqualFold(ea, eb) {
+			if lookupFailed {
+				return local
 			}
+			return out
+		}
+		counts[strings.ToLower(na)]++
+	}
+	for i, item := range out {
+		na := strings.TrimSpace(item.Name)
+		ea := normalizeRecipientSMTPEmail(item.Email)
+		eb := normalizeRecipientSMTPEmail(local[i].Email)
+		if ea == "" && na != "" && counts[strings.ToLower(na)] == 1 && eb != "" {
+			out[i].Email = eb
 		}
 	}
-	return remote
+	return out
+}
+
+func columnNeedsBackfill(list []EmailAddress) bool {
+	return len(list) == 0 || missingRecipientEmail(list, nil)
 }
 
 func missingRecipientEmail(to, cc []EmailAddress) bool {
 	for _, list := range [][]EmailAddress{to, cc} {
 		for _, r := range list {
-			if isExchangeDN(r.Email) || (r.Name != "" && !isValidSMTPEnvelopeAddress(r.Email)) {
+			if isExchangeDN(r.Email) || (strings.TrimSpace(r.Name) != "" && normalizeRecipientSMTPEmail(r.Email) == "") {
 				return true
 			}
 		}
@@ -2901,35 +3005,71 @@ func missingRecipientEmail(to, cc []EmailAddress) bool {
 
 const recipientFetchWarning = "收件人地址获取不完整"
 
-func applyMessageRecipients(store *MailStore, summary *MessageSummary, remote RemoteBodyResult) string {
-	summary.To = adoptRemoteRecipientList(summary.To, remote.To)
-	summary.Cc = adoptRemoteRecipientList(summary.Cc, remote.Cc)
-	if err := store.UpdateMessageRecipients(summary.ID, summary.To, summary.Cc, !remote.RecipientLookupFailed); err != nil {
-		return "收件人地址未能保存到本机"
+func applyMessageRecipients(store *MailStore, summary *MessageSummary, remote RemoteBodyResult) ([]string, string) {
+	finalTo, finalCc, finalChecked, syncedIDs, err := store.ApplyMessageRecipientsTx(
+		summary.ID,
+		remote.To,
+		remote.Cc,
+		remote.RecipientLookupFailed,
+	)
+	if err != nil {
+		summary.To = adoptRemoteRecipientListChecked(summary.To, remote.To, remote.RecipientLookupFailed)
+		summary.Cc = adoptRemoteRecipientListChecked(summary.Cc, remote.Cc, remote.RecipientLookupFailed)
+		return nil, "收件人地址未能保存到本机"
 	}
-	if remote.RecipientLookupFailed {
-		return recipientFetchWarning
+	summary.To = finalTo
+	summary.Cc = finalCc
+	if !finalChecked {
+		return syncedIDs, recipientFetchWarning
 	}
-	return ""
+	return syncedIDs, ""
 }
 
-func (s *MailService) healCachedRecipients(ctx context.Context, store *MailStore, summary *MessageSummary) string {
-	if !missingRecipientEmail(summary.To, summary.Cc) || store.recipientsRecentlyChecked(summary.ID) {
-		return ""
+func (s *MailService) healCachedRecipients(ctx context.Context, store *MailStore, summary *MessageSummary) ([]string, string) {
+	var siblingIDs []string
+	if columnNeedsBackfill(summary.To) || columnNeedsBackfill(summary.Cc) {
+		checkedRecently, ids, err := store.HealRecipientsFromSiblings(summary)
+		if err == nil {
+			siblingIDs = ids
+			if !missingRecipientEmail(summary.To, summary.Cc) || checkedRecently {
+				return siblingIDs, ""
+			}
+		}
+	}
+	if !missingRecipientEmail(summary.To, summary.Cc) {
+		if len(siblingIDs) == 0 && (addressListHasEmail(summary.To) || addressListHasEmail(summary.Cc)) {
+			siblingIDs = store.ConfirmedSiblingIDs(summary.ID)
+		}
+		return siblingIDs, ""
+	}
+	if store.recipientsRecentlyChecked(summary.ID) {
+		if len(siblingIDs) == 0 && (addressListHasEmail(summary.To) || addressListHasEmail(summary.Cc)) {
+			siblingIDs = store.ConfirmedSiblingIDs(summary.ID)
+		}
+		return siblingIDs, ""
+	}
+	failReconcile := func() ([]string, string) {
+		if healthy, ids, err := store.ReconcileFailedRecipientHeal(summary); err == nil {
+			if healthy {
+				return ids, ""
+			}
+			return ids, recipientFetchWarning
+		}
+		return siblingIDs, recipientFetchWarning
 	}
 	acc, err := store.GetAccount(summary.AccountID)
 	if err != nil || acc.Paused {
-		return recipientFetchWarning
+		return failReconcile()
 	}
 	healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	secret, err := s.resolveValidSecret(healCtx, acc)
 	if err != nil {
-		return recipientFetchWarning
+		return failReconcile()
 	}
-	remote, err := s.fetchRemoteMessage(healCtx, store, acc, secret, *summary, true)
+	remote, _, err := s.fetchRemoteMessage(healCtx, store, acc, secret, *summary, true)
 	if err != nil {
-		return recipientFetchWarning
+		return failReconcile()
 	}
 	return applyMessageRecipients(store, summary, remote)
 }
@@ -2948,11 +3088,10 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		cp := aiMeta
 		summary.AI = &cp
 	}
-	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
-
 	if bodyType, bodyHTML, bodyText, ok, err := store.GetCachedBodyChecked(messageID, summary); err == nil && ok {
-		warning := s.healCachedRecipients(ctx, store, &summary)
+		syncedIDs, warning := s.healCachedRecipients(ctx, store, &summary)
 		atts, _ := store.ListAttachments(messageID)
+		threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
 		summary.BodyCached = true
 		if bodyType == "html" && htmlHasUnresolvedInlineImages(bodyHTML) {
 			bodyHTML = s.resolveInlineCIDImages(ctx, summary, bodyHTML, atts)
@@ -2960,6 +3099,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		return MessageDetail{
 			MessageSummary:    summary,
 			RecipientWarning:  warning,
+			SyncedSiblingIDs:  syncedIDs,
 			BodyType:          bodyType,
 			BodyHTML:          bodyHTML,
 			BodyText:          bodyText,
@@ -2979,20 +3119,22 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		return MessageDetail{}, err
 	}
 
-	remote, err := s.fetchRemoteMessage(ctx, store, acc, secret, summary, false)
+	remote, viaEAS, err := s.fetchRemoteMessage(ctx, store, acc, secret, summary, false)
 	if err != nil {
 		return MessageDetail{}, err
 	}
-	if checkFetchedBodyOwnership(summary, remote, false) == easOwnershipMismatch {
+	if !viaEAS && checkFetchedBodyOwnership(summary, remote, false) == easOwnershipMismatch {
 		return MessageDetail{}, errors.New("服务器返回的邮件正文/附件与本地摘要归属不一致，已拒绝写入缓存，请刷新同步后重试")
 	}
-
-	if err := store.SaveCachedBodyWithBcc(summary.ID, remote.BodyType, remote.BodyHTML, remote.BodyText, remote.Bcc, acc.MaxBodyCacheMB); err != nil {
+	if err := store.saveFetchedBody(summary, remote, viaEAS, acc.MaxBodyCacheMB); err != nil {
 		return MessageDetail{}, err
 	}
+	var syncedIDs []string
 	warning := ""
-	if len(remote.To) > 0 || len(remote.Cc) > 0 || acc.Provider == ProviderExchangeEWS {
-		warning = applyMessageRecipients(store, &summary, remote)
+	if len(remote.To) > 0 || len(remote.Cc) > 0 || acc.Provider == ProviderExchangeEWS || missingRecipientEmail(summary.To, summary.Cc) {
+		syncedIDs, warning = applyMessageRecipients(store, &summary, remote)
+	} else if addressListHasEmail(summary.To) || addressListHasEmail(summary.Cc) {
+		syncedIDs = store.ConfirmedSiblingIDs(summary.ID)
 	}
 	if remote.IsAutomated {
 		_ = store.SetMessageAutomated(summary.ID, true)
@@ -3001,6 +3143,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 		_ = store.UpsertAttachments(summary.ID, remote.Attachments)
 	}
 	atts, _ := store.ListAttachments(summary.ID)
+	threadMsgs, _ := store.ListConversationMessages(summary.AccountID, summary.ConversationID, summary.ID)
 	summary.BodyCached = true
 	renderedHTML := remote.BodyHTML
 	if remote.BodyType == "html" && htmlHasUnresolvedInlineImages(renderedHTML) {
@@ -3009,6 +3152,7 @@ func (s *MailService) GetMessageDetail(ctx context.Context, messageID string) (M
 	return MessageDetail{
 		MessageSummary:    summary,
 		RecipientWarning:  warning,
+		SyncedSiblingIDs:  syncedIDs,
 		BodyType:          remote.BodyType,
 		BodyHTML:          renderedHTML,
 		BodyText:          remote.BodyText,
@@ -3026,8 +3170,9 @@ func (s *MailService) fetchRemoteMessage(
 	secret AccountSecret,
 	summary MessageSummary,
 	recipientsOnly bool,
-) (RemoteBodyResult, error) {
+) (RemoteBodyResult, bool, error) {
 	var (
+		viaEAS bool
 		remote RemoteBodyResult
 		err    error
 	)
@@ -3035,7 +3180,7 @@ func (s *MailService) fetchRemoteMessage(
 	case ProviderExchangeGraph:
 		remote, err = s.graphClient.FetchMessageBody(ctx, acc.Endpoint, summary.ID, summary.RemoteID, secret.AccessToken)
 	case ProviderExchangeEWS:
-		_, err = s.runEWSDual(ctx, acc,
+		viaEAS, err = s.runEWSDual(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
 					// 刚切回内网且该邮件是外网收的，先回退走 EAS 或提示同步
@@ -3057,13 +3202,14 @@ func (s *MailService) fetchRemoteMessage(
 			},
 		)
 	case ProviderExchangeEAS:
+		viaEAS = true
 		remote, err = s.fetchEASMessageBodyWithSelfHeal(ctx, store, acc, secret, summary)
 	case ProviderIMAP:
 		remote, err = s.getIMAPClient().FetchMessageBody(ctx, imapAuthFor(acc, secret), summary.ID, imapRefFor(summary))
 	default:
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
-	return remote, err
+	return remote, viaEAS, err
 }
 
 const missingInlineImageSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="178" height="60" viewBox="0 0 178 60"><rect width="178" height="60" rx="8" fill="#f4f4f5"/><g fill="none" stroke="#a1a1aa" stroke-width="1.6" stroke-linejoin="round" transform="translate(16,18)"><rect x="0.8" y="3" width="22.4" height="18" rx="2"/><circle cx="8" cy="9" r="1.8" fill="#a1a1aa" stroke="none"/><path d="M1.5 17.5l5.2-4.4 3.6 2.8 2.8-2.2 7.4 5.2"/></g><text x="50" y="36" fill="#71717a" font-size="13" font-family="-apple-system,PingFang SC,sans-serif">图片未随邮件附带</text></svg>`
@@ -4919,54 +5065,80 @@ func (s *MailService) invalidateEASFolderMappingsOnFullSync(store *MailStore, ac
 	_ = store.InvalidateFolderEASRemoteIDs(acc.ID, folder.ID)
 }
 
-// pinPureEASMessageServerIDs 在目录重同步前记录「同目录已存在 EWS 行时」纯 EAS 邮件的 ServerId。
-// 返回 内容定位键 -> ServerId；目录里没有指纹行或没有 EWS 行时不需要重绑定，返回 nil。
-func (s *MailService) pinPureEASMessageServerIDs(store *MailStore, acc Account, folder Folder) map[string]string {
-	if store == nil || !store.FolderHasFingerprintMessages(acc.ID, folder.ID) || !store.FolderHasPureEWSMessages(acc.ID, folder.ID) {
-		return nil
+// pinPureEASMessageServerIDs 在目录重同步前记录纯 EAS 指纹行的身份（含完整摘要供严格比对）与当前 ServerId（供缺 To 场景 1-to-1 配对）。
+func (s *MailService) pinPureEASMessageServerIDs(store *MailStore, acc Account, folder Folder) (map[string]MessageSummary, map[string]string) {
+	if store == nil || !store.FolderHasFingerprintMessages(acc.ID, folder.ID) {
+		return nil, nil
 	}
+	hasEWS := store.FolderHasPureEWSMessages(acc.ID, folder.ID)
 	rows, err := store.ListMessages(MessageListQuery{AccountID: acc.ID, FolderID: folder.ID, View: "folder", Limit: 500})
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	pinned := make(map[string]string, len(rows))
+	pinnedRows := make(map[string]MessageSummary, len(rows))
+	prevEASByID := make(map[string]string, len(rows))
 	for _, m := range rows {
 		if !strings.HasPrefix(strings.TrimSpace(m.RemoteID), "eas:") {
 			continue
 		}
 		if sid := easMessageRemoteID(m); sid != "" {
-			pinned[easMessageLocatorKey(m)] = sid
+			prevEASByID[m.ID] = sid
+			if hasEWS {
+				pinnedRows[m.ID] = m
+			}
 		}
 	}
-	return pinned
+	if !hasEWS {
+		return nil, prevEASByID
+	}
+	return pinnedRows, prevEASByID
 }
 
-// restorePureEASMessageServerIDs 在目录重同步后按内容指纹把纯 EAS 邮件的 ServerId 重新绑定回该行，
-// 否则后续已读/星标/分类回写会误走 EWS（外网必然失败），用户操作只能停留在本地。
-func (s *MailService) restorePureEASMessageServerIDs(store *MailStore, acc Account, folder Folder, refreshed []MessageSummary, pinned map[string]string) {
-	if store == nil || len(pinned) == 0 {
+// restorePureEASMessageServerIDs 在目录重同步后按严格指纹（含主题、<=5000ms 时间与收件人不冲突校验）
+// 把纯 EAS 邮件的 ServerId 重新绑定回未绑定且唯一确认的既有纯 EAS 行，严禁从其他纯 EAS 邮件夺走 ServerId 或绕过跨天拒并结果。
+func (s *MailService) restorePureEASMessageServerIDs(store *MailStore, acc Account, folder Folder, refreshed, inserted, stored []MessageSummary, pinnedRows map[string]MessageSummary) {
+	if store == nil || len(pinnedRows) == 0 {
 		return
 	}
-	for _, cand := range refreshed {
+	newlyInserted := make(map[string]bool, len(inserted))
+	for _, ins := range inserted {
+		if ins.ID != "" {
+			newlyInserted[ins.ID] = true
+		}
+	}
+	for i, cand := range refreshed {
 		sid := strings.TrimSpace(cand.RemoteID)
 		if sid == "" {
 			continue
 		}
-		// 只看该内容在重同步前是否属于纯 EAS 指纹行：ServerId 顺延/变化后仍需把本次响应得到的新 ID 绑回该行
-		if _, wasPureEASRow := pinned[easMessageLocatorKey(cand)]; !wasPureEASRow {
+		storedID := ""
+		storedRemote := ""
+		if i < len(stored) {
+			storedID = strings.TrimSpace(stored[i].ID)
+			storedRemote = strings.TrimSpace(stored[i].RemoteID)
+		}
+		if storedID != "" {
+			if _, isPinned := pinnedRows[storedID]; isPinned {
+				// 本次入库已精准落到原先记录的纯 EAS 行上
+				continue
+			}
+		}
+		// 仅允许从本次入库落在非纯 EAS 行（如共存 EWS 行）或本轮新建临时占号行上的映射迁回；
+		// 绝不允许从其他已存在的独立纯 EAS 行夺走映射！
+		if storedID != "" && strings.HasPrefix(storedRemote, "eas:") && !newlyInserted[storedID] {
 			continue
 		}
-		_ = store.BindPureEASRemoteID(acc.ID, folder.ID, cand, sid)
+		var matchingPinned []MessageSummary
+		for _, pRow := range pinnedRows {
+			if easSummaryMatchesFingerprint(cand, pRow) {
+				matchingPinned = append(matchingPinned, pRow)
+			}
+		}
+		if len(matchingPinned) != 1 {
+			continue
+		}
+		_ = store.BindPureEASRemoteID(acc.ID, folder.ID, cand, sid, storedID)
 	}
-}
-
-// easMessageLocatorKey 返回与 upsertMessageSummariesDual 一致的内容定位键：优先规范化 Message-ID，缺失时退回内容指纹。
-func easMessageLocatorKey(m MessageSummary) string {
-	if mid := normalizeMessageID(m.InternetMessageID); mid != "" {
-		return "mid:" + mid
-	}
-	convGUID := effectiveConversationGUID(m.ConversationGUID, m.ConversationID)
-	return fmt.Sprintf("fp:%s|%d|%s|%s", convGUID, m.ReceivedAt, strings.ToLower(strings.TrimSpace(m.SenderEmail)), strings.TrimSpace(m.Subject))
 }
 
 // syncEASFolderFirstPage 轻量刷新单个目录的 EAS 首页快照（SyncKey=0 重同步），并按 Message-ID/内容指纹合并回本地映射。
@@ -4978,23 +5150,32 @@ func (s *MailService) syncEASFolderFirstPage(
 	folder Folder,
 	fldEASID string,
 ) ([]MessageSummary, error) {
-	pinned := s.pinPureEASMessageServerIDs(store, acc, folder)
+	pinnedRows, prevEASByID := s.pinPureEASMessageServerIDs(store, acc, folder)
 	page, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, s.makeEASPolicyUpdater(acc.ID, easSecret))
 	if err != nil {
 		return nil, err
 	}
+	current, err := store.GetFolder(folder.ID)
+	if err != nil || current.AccountID != acc.ID || easFolderRemoteID(current) != fldEASID {
+		return nil, errors.New("同步期间目录映射已变化")
+	}
 	// 记录「本地已读且带 EAS 身份」的行：重同步会清空并重绑 eas_remote_id，必须在清空前读取
 	localRead := s.captureLocalReadOverEASTargets(store, acc, folder, page.Messages)
 	// 本次请求从 SyncKey=0 开始，旧同步状态下的 ServerId 全部失效，必须先清空再由响应重映射
-	_ = store.InvalidateFolderEASRemoteIDs(acc.ID, folder.ID)
+	if err := store.InvalidateFolderEASRemoteIDs(acc.ID, folder.ID); err != nil {
+		return nil, err
+	}
+	var inserted, stored []MessageSummary
 	if len(page.Messages) > 0 {
 		// 服务器仍报未读、但本地刚被用户标记已读且带 EAS 身份的行，重同步后按用户操作为准保留
-		if uErr := store.UpsertMessageSummariesDual(page.Messages, true); uErr != nil {
+		var uErr error
+		inserted, stored, uErr = store.upsertMessageSummariesDualWithHints(page.Messages, true, prevEASByID)
+		if uErr != nil {
 			return page.Messages, uErr
 		}
 	}
 	s.restoreLocalReadOverEASTargets(store, localRead)
-	s.restorePureEASMessageServerIDs(store, acc, folder, page.Messages, pinned)
+	s.restorePureEASMessageServerIDs(store, acc, folder, page.Messages, inserted, stored, pinnedRows)
 	return page.Messages, nil
 }
 
@@ -5031,8 +5212,8 @@ func (s *MailService) restoreLocalReadOverEASTargets(store *MailStore, ids []str
 	}
 }
 
-// resolveEASMessageTarget 在外网 EAS 通道操作一封可能由内网 EWS 先收下来的邮件时，自动解析或按需补齐其 EAS ServerId。
-// 若本地 eas_remote_id 与其他邮件冲突（EAS ServerId 复用），一律先刷新目录映射按内容指纹重定位，绝不带着冲突映射直接请求服务器。
+// resolveEASMessageTarget 在外网 EAS 通道操作一封邮件时，始终从数据库重读最新行状态并核对目录/代次/待核表：
+// 绝不信任调用方传入的刷新前旧摘要，一旦行已移动、映射清空或处于多候选待核态则先刷新并在仍未核定时拒绝返回操作目标。
 func (s *MailService) resolveEASMessageTarget(
 	ctx context.Context,
 	store *MailStore,
@@ -5040,41 +5221,42 @@ func (s *MailService) resolveEASMessageTarget(
 	easSecret AccountSecret,
 	summary MessageSummary,
 ) (Folder, string, error) {
-	folder, err := store.GetFolder(summary.FolderID)
+	folder, easID, err := store.currentEASTarget(acc.ID, summary)
 	if err != nil {
-		return Folder{}, "", fmt.Errorf("未找到邮件所属目录：%w", err)
+		return Folder{}, "", err
+	}
+	summary.FolderID = folder.ID
+	if easFolderRemoteID(folder) == "" {
+		if list, err := s.getEASClient().ListFolders(ctx, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, s.makeEASPolicyUpdater(acc.ID, easSecret)); err == nil {
+			if _, err := store.UpsertFoldersDual(acc.ID, list, true); err != nil {
+				return Folder{}, "", err
+			}
+		}
+		folder, easID, err = store.currentEASTarget(acc.ID, summary)
+		if err != nil {
+			return Folder{}, "", err
+		}
 	}
 	if easFolderRemoteID(folder) == "" {
-		// 目录尚未映射 EAS ID，拉一次 FolderSync 补齐目录映射
-		if fList, fErr := s.getEASClient().ListFolders(ctx, acc.ID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, s.makeEASPolicyUpdater(acc.ID, easSecret)); fErr == nil {
-			_, _ = store.UpsertFoldersDual(acc.ID, fList, true)
-			if refreshed, gErr := store.GetFolder(summary.FolderID); gErr == nil {
-				folder = refreshed
-			}
-		}
-	}
-	fldEASID := easFolderRemoteID(folder)
-	if fldEASID == "" {
 		return Folder{}, "", errors.New("该文件夹暂未同步至免 VPN 通道，请先点击同步")
 	}
-
-	easID := easMessageRemoteID(summary)
-	if easID != "" && !store.HasConflictingEASRemoteID(summary.AccountID, summary.FolderID, easID, summary.ID) {
+	if easID != "" {
 		return folder, easID, nil
 	}
-
-	// 老内网邮件暂无 eas_remote_id，或映射与其他邮件冲突：刷新目录首页按 ConversationGUID/时间指纹重新定位
-	if _, syncErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, fldEASID); syncErr == nil {
-		if updated, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
-			if newID := easMessageRemoteID(updated); newID != "" && !store.HasConflictingEASRemoteID(updated.AccountID, updated.FolderID, newID, updated.ID) {
-				return folder, newID, nil
-			}
-		}
+	// 即使同步失败也要重读，不能拼接等待前的目录和等待后的编号。
+	syncFolderID := easFolderRemoteID(folder)
+	_, syncErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, syncFolderID)
+	folder, easID, err = store.currentEASTarget(acc.ID, summary)
+	if err != nil {
+		return Folder{}, "", err
 	}
-	if easID != "" {
-		return folder, "", errors.New("该邮件的 EAS ServerId 映射与其他邮件冲突，已跳过以避免串邮件，请刷新同步后重试")
+	if easFolderRemoteID(folder) != syncFolderID {
+		return Folder{}, "", errors.New("同步期间目录映射已变化，请重试")
 	}
-	return folder, "", errors.New("该历史邮件尚未在免 VPN 通道索引中定位，请先同步或在公司内网查看")
+	if syncErr == nil && easID != "" {
+		return folder, easID, nil
+	}
+	return folder, "", errors.New("该邮件的免 VPN 通道编号尚未确认，请同步完整收件人后重试")
 }
 
 // easWriteReport 记录一次 EAS 状态回写的结果：healed 表示已实际尝试过状态码 6/8 自愈（目录映射/ServerId 重定位）。
@@ -5199,7 +5381,8 @@ var (
 	errEASFetchedBodyUnverified = errors.New("无法确认 EAS 返回邮件与本地摘要的归属关系")
 )
 
-// findEASServerIDByFreshSync 刷新目录首页快照并按内容指纹查找该邮件当前的 EAS ServerId。
+// findEASServerIDByFreshSync 刷新目录首页快照后直接按原本地 ID 读取事务确认后的唯一 ServerId，
+// 绝不再拿宽松指纹在响应里猜首个匹配。若仍未绑定或存在映射冲突则视为无法确认，避免串信写入缓存。
 func (s *MailService) findEASServerIDByFreshSync(
 	ctx context.Context,
 	store *MailStore,
@@ -5208,23 +5391,49 @@ func (s *MailService) findEASServerIDByFreshSync(
 	folder Folder,
 	summary MessageSummary,
 ) (string, bool, error) {
-	msgs, err := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, easFolderRemoteID(folder))
+	if _, err := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, easFolderRemoteID(folder)); err != nil {
+		return "", false, err
+	}
+	current, sid, err := store.currentEASTarget(acc.ID, summary)
 	if err != nil {
 		return "", false, err
 	}
-	for _, cand := range msgs {
-		if !easSummaryMatchesFingerprint(cand, summary) {
-			continue
-		}
-		if sid := strings.TrimSpace(cand.RemoteID); sid != "" {
-			return sid, true, nil
-		}
+	if current.ID != folder.ID || easFolderRemoteID(current) != easFolderRemoteID(folder) {
+		return "", false, errors.New("同步期间目录已变化")
 	}
-	return "", false, nil
+	return sid, sid != "", nil
+}
+
+// verifyEASBodyForTarget 统一用于直接拉取、待核验探测、Search LongId 与落缓存前校验：
+// 当同目录存在歧义兄弟（包括同指纹多封或待核验候选）时，绝不能仅凭弱字段（主题/发件人/时间/共享 Cc）放行 Matched，
+// 必须同时证明正匹配目标且可排除所有其他歧义兄弟。
+func verifyEASBodyForTarget(store *MailStore, summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) (verified bool, mismatch bool) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	status, _ := checkEASResponse(store.db, summary, res, trustedBySearch)
+	return status == easOwnershipMatched, status == easOwnershipMismatch
+}
+
+func checkEASResponse(q mailReader, summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) (easOwnershipStatus, bool) {
+	status := checkFetchedBodyOwnership(summary, res, trustedBySearch)
+	if status == easOwnershipMismatch {
+		return status, false
+	}
+	ambiguous, unexcluded, err := checkBodyCandidates(q, summary, &res)
+	if err != nil {
+		return easOwnershipMismatch, true
+	}
+	if !ambiguous {
+		return status, false
+	}
+	if unexcluded || !hasDistinctiveEASProof(summary, res) {
+		return easOwnershipUnknown, true
+	}
+	return easOwnershipMatched, true
 }
 
 // fetchEASBodyDirect 按 ServerId 拉取正文并在返回前校验内容归属；
-// 响应缺少身份字段时，先比对摘要预览，再通过一次目录刷新确认 ServerId 仍指向同一封邮件。
+// 多候选歧义存在时必须通过强证据（排除全部歧义兄弟）才允许直接返回，否则必须刷新核验并禁止无证明放行。
 func (s *MailService) fetchEASBodyDirect(
 	ctx context.Context,
 	store *MailStore,
@@ -5241,32 +5450,93 @@ func (s *MailService) fetchEASBodyDirect(
 	if err != nil {
 		return RemoteBodyResult{}, err
 	}
-	switch checkFetchedBodyOwnership(summary, res, false) {
-	case easOwnershipMismatch:
+	verified, mismatch := verifyEASBodyForTarget(store, summary, res, false)
+	if mismatch {
 		return RemoteBodyResult{}, errEASFetchedBodyMismatch
-	case easOwnershipMatched:
+	}
+	if verified {
 		return res, nil
 	}
+	ambiguous := store.HasAmbiguousFingerprintSibling(summary.AccountID, summary.FolderID, summary)
 	if !allowConfirm {
+		if ambiguous || store.HasConflictingEASRemoteID(summary.AccountID, summary.FolderID, easID, summary.ID) {
+			return RemoteBodyResult{}, errEASFetchedBodyUnverified
+		}
+		if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr != nil || easMessageRemoteID(refreshed) == "" || easMessageRemoteID(refreshed) != strings.TrimSpace(easID) {
+			return RemoteBodyResult{}, errEASFetchedBodyUnverified
+		}
 		return res, nil
 	}
 	freshID, found, cErr := s.findEASServerIDByFreshSync(ctx, store, acc, easSecret, folder, summary)
-	if cErr == nil && found {
-		if freshID == strings.TrimSpace(easID) {
-			return res, nil
+	if cErr != nil {
+		return RemoteBodyResult{}, fmt.Errorf("%w：%v", errEASFetchedBodyUnverified, cErr)
+	}
+	if found {
+		updatedSummary := summary
+		if ref, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+			updatedSummary = ref
 		}
-		// 当前 ServerId 已指向别的邮件，改用目录刷新确认的新 ServerId 重取并再次校验归属
-		return s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, freshID, summary, false)
+		if freshID == strings.TrimSpace(easID) {
+			if okAfter, _ := verifyEASBodyForTarget(store, updatedSummary, res, false); okAfter {
+				return res, nil
+			}
+			if !store.HasAmbiguousFingerprintSibling(updatedSummary.AccountID, updatedSummary.FolderID, updatedSummary) {
+				return res, nil
+			}
+			return RemoteBodyResult{}, errEASFetchedBodyUnverified
+		}
+		// 当前 ServerId 已变化且原本地 ID 已重新获得确定绑定，改用新 ServerId 重取并再次校验归属
+		return s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, freshID, updatedSummary, false)
 	}
-	if cErr == nil {
-		return RemoteBodyResult{}, errEASFetchedBodyUnverified
+	return RemoteBodyResult{}, errEASFetchedBodyUnverified
+}
+
+func hasDistinctiveEASProof(summary MessageSummary, res RemoteBodyResult) bool {
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	resMID := normalizeMessageID(res.InternetMessageID)
+	if sumMID != "" && resMID != "" && sumMID == resMID {
+		return true
 	}
-	// 服务端不支持或暂时无法刷新目录：无法进一步确认，保留旧行为直接返回（避免破坏缺省元数据的网关兼容性）
-	return res, nil
+	if sharesRecipientAddress(summary.To, res.To) || sharesRecipientAddress(summary.Cc, res.Cc) {
+		return true
+	}
+	return strings.TrimSpace(summary.BodyPreview) != "" && textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview)
+}
+
+func (s *MailService) probePendingEASBody(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	summary MessageSummary,
+) (RemoteBodyResult, bool) {
+	pendingCands := store.GetPendingEASRemoteIDs(summary.AccountID, summary.FolderID, summary)
+	if len(pendingCands) == 0 {
+		return RemoteBodyResult{}, false
+	}
+	endpoint := easEndpointForAccount(acc)
+	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	fldRemote := easFolderRemoteID(folder)
+	for _, cand := range pendingCands {
+		res, err := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldRemote, summary.ID, cand.EASRemoteID, updater)
+		if err != nil {
+			continue
+		}
+		if verified, _ := verifyEASBodyForTarget(store, summary, res, false); verified {
+			if cErr := store.ConfirmPendingEASRemoteID(summary.ID, cand); cErr == nil {
+				return res, true
+			}
+			// 并发重刷或移动导致候选失效：回滚事务、放弃确认并重读最新状态后退出本次旧候选探测
+			_, _ = store.GetMessageSummary(summary.ID)
+			return RemoteBodyResult{}, false
+		}
+	}
+	return RemoteBodyResult{}, false
 }
 
 // fetchEASMessageBodyWithSelfHeal 拉取 EAS 正文：写缓存前校验返回内容归属，
-// 命中状态码 6/8（过期 ServerId）、内容归属不符或映射冲突时自动刷新目录映射或通过 Search LongId 自愈重试，绝不把错项正文挂到本地邮件。
+// 命中状态码 6/8（过期 ServerId）、内容归属不符或映射冲突时自动刷新目录映射、核验待确认候选或通过 Search LongId 自愈重试，绝不把错项正文挂到本地邮件。
 func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 	ctx context.Context,
 	store *MailStore,
@@ -5289,11 +5559,11 @@ func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 		if ownershipErr {
 			_ = store.ClearMessageEASRemoteID(summary.ID, easMsgID)
 		}
-		// 状态码 6/8 或归属不符：刷新该目录映射后按新 ServerId 重试一次
+		// 状态码 6/8 或归属不符：刷新该目录映射后按新 ServerId 重试，若存在多候选缺 To 歧义则通过详情核验候选集
 		if msgs, pErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, easFolderRemoteID(folder)); pErr == nil && len(msgs) > 0 {
-			if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil {
+			if refreshed, gErr := store.GetMessageSummary(summary.ID); gErr == nil && refreshed.AccountID == acc.ID && refreshed.FolderID == folder.ID {
 				if newEASID := easMessageRemoteID(refreshed); newEASID != "" && newEASID != easMsgID {
-					if res2, err2 := s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, newEASID, refreshed, true); err2 == nil {
+					if res2, err2 := s.fetchEASBodyDirect(ctx, store, acc, easSecret, folder, newEASID, refreshed, false); err2 == nil {
 						return res2, nil
 					} else {
 						if errors.Is(err2, errEASFetchedBodyMismatch) || errors.Is(err2, errEASFetchedBodyUnverified) {
@@ -5301,17 +5571,24 @@ func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 						}
 						lastErr = err2
 					}
+				} else if resProbe, ok := s.probePendingEASBody(ctx, store, acc, easSecret, folder, refreshed); ok {
+					return resProbe, nil
 				}
 			}
 		}
 		// 仍未定位（例如超出 30 天时间窗的历史邮件）：通过 Search(Mailbox) 换取持久 LongId 再拉正文并校验归属
-		if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
+		if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, store, acc, easSecret, summary); ok {
 			return res3, nil
 		}
 		return RemoteBodyResult{}, lastErr
 	}
+	if folder.ID != "" {
+		if resProbe, ok := s.probePendingEASBody(ctx, store, acc, easSecret, folder, summary); ok {
+			return resProbe, nil
+		}
+	}
 	// 初始解析未找到可用 eas_remote_id（缺失或冲突）时也尝试 Search LongId 兜底
-	if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, acc, easSecret, summary); ok {
+	if res3, ok := s.tryFetchEASBodyViaSearchLongID(ctx, store, acc, easSecret, summary); ok {
 		return res3, nil
 	}
 	return RemoteBodyResult{}, resolveErr
@@ -5319,6 +5596,7 @@ func (s *MailService) fetchEASMessageBodyWithSelfHeal(
 
 func (s *MailService) tryFetchEASBodyViaSearchLongID(
 	ctx context.Context,
+	store *MailStore,
 	acc Account,
 	easSecret AccountSecret,
 	summary MessageSummary,
@@ -5357,7 +5635,7 @@ func (s *MailService) tryFetchEASBodyViaSearchLongID(
 		}
 		// LongId 模式传空 folderRemoteID
 		if res, bErr := s.getEASClient().FetchMessageBody(ctx, endpoint, easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, "", summary.ID, h.RemoteID, updater); bErr == nil {
-			if checkFetchedBodyOwnership(summary, res, true) == easOwnershipMismatch {
+			if verified, _ := verifyEASBodyForTarget(store, summary, res, true); !verified {
 				continue
 			}
 			return res, true

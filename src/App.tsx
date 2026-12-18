@@ -14,6 +14,14 @@ import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools
 import { useListPaneWidth } from './hooks/useListPaneWidth';
 import { useUpdater } from './hooks/useUpdater';
 import {
+  applyPendingRecipientPatches,
+  patchSummaryRecipients,
+  pruneObsoleteRecipientPatches,
+  recipientAddress,
+  toMinimalRecipientPatch,
+  VersionedRecipientPatch,
+} from './services/recipientAddress';
+import {
   Account,
   AttachmentMeta,
   CacheStats,
@@ -157,6 +165,11 @@ export function App() {
   };
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const todayReqIdRef = useRef(0);
+  const detailPatchVersionRef = useRef(0);
+  const detailPatchHistoryRef = useRef<VersionedRecipientPatch[]>([]);
+  const snapshotTokenSeqRef = useRef(0);
+  const activeSnapshotVersionsRef = useRef<Map<number, number>>(new Map());
   const openServerDraftSeqRef = useRef(0);
   const pendingServerDraftRef = useRef<{ messageId: string } | null>(null);
 
@@ -429,24 +442,47 @@ export function App() {
     const stillThisBriefing = () =>
       activeQueryRef.current.view === 'today' && activeQueryRef.current.accountId === targetAcc;
     const key = listSelectionKey({ accountId: targetAcc, view: 'today', folderId: null });
+    const reqId = ++todayReqIdRef.current;
+    const patchVersionAtStart = detailPatchVersionRef.current;
+    const snapshotToken = ++snapshotTokenSeqRef.current;
+    activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
     if (stillThisBriefing()) setBriefingLoading(true);
     try {
       const data = await mailClient.getTodayBriefing(targetAcc);
-      if (stillThisBriefing()) {
-        setTodayBriefing(data);
+      if (reqId === todayReqIdRef.current && stillThisBriefing()) {
+        const patches = detailPatchHistoryRef.current;
+        const mergePatch = (m: MessageSummary) =>
+          applyPendingRecipientPatches(m, patches, patchVersionAtStart);
+        setTodayBriefing({
+          ...data,
+          actionMessages: data.actionMessages.map(mergePatch),
+          waitingItems: data.waitingItems.map((item) => ({
+            ...item,
+            message: mergePatch(item.message),
+          })),
+          noiseGroups: data.noiseGroups.map((group) => ({
+            ...group,
+            messages: group.messages.map(mergePatch),
+          })),
+        });
         setListLoadError(null);
         setListLoadedKey(key);
       }
       return true;
     } catch (err) {
-      if (stillThisBriefing()) {
+      if (reqId === todayReqIdRef.current && stillThisBriefing()) {
         const text = err instanceof Error ? err.message : '今日聚焦加载失败';
         if (listLoadedKeyRef.current === key) showToast(text);
         else setListLoadError(text);
       }
       return false;
     } finally {
-      if (stillThisBriefing()) setBriefingLoading(false);
+      activeSnapshotVersionsRef.current.delete(snapshotToken);
+      detailPatchHistoryRef.current = pruneObsoleteRecipientPatches(
+        detailPatchHistoryRef.current,
+        activeSnapshotVersionsRef.current.values()
+      );
+      if (reqId === todayReqIdRef.current && stillThisBriefing()) setBriefingLoading(false);
     }
   }, [showToast]);
 
@@ -464,6 +500,9 @@ export function App() {
         return;
       }
       const reqId = ++listReqIdRef.current;
+      const patchVersionAtStart = detailPatchVersionRef.current;
+      const snapshotToken = ++snapshotTokenSeqRef.current;
+      activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
       try {
         const list = await mailClient.listMessages({
           accountId: target.accountId,
@@ -472,7 +511,10 @@ export function App() {
           limit: 300,
         });
         if (reqId === listReqIdRef.current && stillThisList()) {
-          setMessages(list);
+          const patches = detailPatchHistoryRef.current;
+          setMessages(
+            list.map((m) => applyPendingRecipientPatches(m, patches, patchVersionAtStart))
+          );
           setListLoadError(null);
           setListLoadedKey(key);
         }
@@ -483,6 +525,12 @@ export function App() {
           if (listLoadedKeyRef.current === key) showToast(text);
           else setListLoadError(text);
         }
+      } finally {
+        activeSnapshotVersionsRef.current.delete(snapshotToken);
+        detailPatchHistoryRef.current = pruneObsoleteRecipientPatches(
+          detailPatchHistoryRef.current,
+          activeSnapshotVersionsRef.current.values()
+        );
       }
     },
     [refreshTodayBriefing, showToast]
@@ -657,13 +705,24 @@ export function App() {
       try {
         const detail = await mailClient.getMessageDetail(msg.id);
         if (reqId !== detailReqIdRef.current) return;
+        const patchVersion = ++detailPatchVersionRef.current;
+        if (activeSnapshotVersionsRef.current.size > 0) {
+          const minimalDetail = toMinimalRecipientPatch(detail);
+          detailPatchHistoryRef.current = pruneObsoleteRecipientPatches(
+            [
+              ...detailPatchHistoryRef.current.filter((entry) => entry.detail.id !== minimalDetail.id),
+              { version: patchVersion, detail: minimalDetail },
+            ],
+            activeSnapshotVersionsRef.current.values()
+          );
+        } else if (detailPatchHistoryRef.current.length > 0) {
+          detailPatchHistoryRef.current = [];
+        }
         setMessageDetail(detail);
         setSelectedSummary(detail);
-        // 详情里的收件人/抄送可能刚从 GetItem 回填。写回各列表，避免摘要继续拿 DisplayTo 的空邮箱。
+        // 详情里的收件人/抄送可能刚从 GetItem 回填。仅写回当前邮件与后端确认的跨文件夹副本 ID。
         const patchRecipients = (m: MessageSummary): MessageSummary =>
-          m.id === detail.id
-            ? { ...m, to: detail.to ?? m.to, cc: detail.cc ?? m.cc, bodyCached: true }
-            : m;
+          patchSummaryRecipients(m, detail);
         setMessages((prev) => prev.map(patchRecipients));
         setSearchResult((prev) =>
           prev
@@ -679,11 +738,10 @@ export function App() {
             ? {
                 ...prev,
                 actionMessages: prev.actionMessages.map(patchRecipients),
-                waitingItems: prev.waitingItems.map((item) =>
-                  item.message.id === detail.id
-                    ? { ...item, message: patchRecipients(item.message) }
-                    : item
-                ),
+                waitingItems: prev.waitingItems.map((item) => ({
+                  ...item,
+                  message: patchRecipients(item.message),
+                })),
                 noiseGroups: prev.noiseGroups.map((group) => ({
                   ...group,
                   messages: group.messages.map(patchRecipients),
@@ -1234,6 +1292,9 @@ export function App() {
         setCommittedSearchQuery(q);
       }
       const seq = ++searchSeqRef.current;
+      const patchVersionAtStart = detailPatchVersionRef.current;
+      const snapshotToken = ++snapshotTokenSeqRef.current;
+      activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
       const accountId = activeAccountId;
       setSearching(true);
       setSearchError(null);
@@ -1245,7 +1306,14 @@ export function App() {
           limit: 30,
         });
         if (seq !== searchSeqRef.current || activeQueryRef.current.accountId !== accountId) return;
-        setSearchResult(res);
+        const patches = detailPatchHistoryRef.current;
+        const mergePatch = (m: MessageSummary) =>
+          applyPendingRecipientPatches(m, patches, patchVersionAtStart);
+        setSearchResult({
+          ...res,
+          localMatches: res.localMatches.map(mergePatch),
+          remoteMatches: res.remoteMatches.map(mergePatch),
+        });
         setSearchError(null);
       } catch (err) {
         if (seq === searchSeqRef.current) {
@@ -1256,6 +1324,11 @@ export function App() {
           showToast(text);
         }
       } finally {
+        activeSnapshotVersionsRef.current.delete(snapshotToken);
+        detailPatchHistoryRef.current = pruneObsoleteRecipientPatches(
+          detailPatchHistoryRef.current,
+          activeSnapshotVersionsRef.current.values()
+        );
         if (seq === searchSeqRef.current) setSearching(false);
       }
     },
@@ -1824,8 +1897,8 @@ export function App() {
       const ccMap = new Map<string, string>();
       if (replyAll) {
         for (const r of [...(detail.to || []), ...(detail.cc || [])]) {
-          const email = r.email?.trim();
-          const lower = email?.toLowerCase() || '';
+          const email = recipientAddress(r.email);
+          const lower = email.toLowerCase();
           if (email && lower !== myEmailLower && !toEmailSet.has(lower) && !ccMap.has(lower)) {
             ccMap.set(lower, formatRecipientEntry({ name: r.name || '', email }));
           }

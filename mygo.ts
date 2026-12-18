@@ -485,6 +485,7 @@ export interface MessageDetail {
   /** local | remote-search */
   source?: string;
   recipientWarning?: string;
+  syncedSiblingIds?: string[];
   /** html | text */
   bodyType: string;
   bodyHtml?: string;

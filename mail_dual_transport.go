@@ -214,6 +214,20 @@ func fetchedBodyHasIdentityMetadata(res RemoteBodyResult) bool {
 // 2) 缺失/不一致时再比对标题、发件人、时间与会话 GUID 内容指纹；
 // 3) 缺省身份字段时退化为摘要预览比对；仍无法判断返回 Unknown 交由调用方刷新映射或走 Search LongId 复核。
 func checkFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, trustedBySearch bool) easOwnershipStatus {
+	sumMID := normalizeMessageID(summary.InternetMessageID)
+	resMID := normalizeMessageID(res.InternetMessageID)
+	if sumMID != "" && resMID != "" && sumMID != resMID {
+		return easOwnershipMismatch
+	}
+	// 弱身份匹配（非双方 Message-ID 一致）且缺少有效身份元数据时，仍必须先拦截明确有效收件人地址冲突，
+	// 防止换号后缺身份元数据的正文响应借 preview/unknown 分支污染缓存（纯展示名扩展不受影响）。
+	if sumMID == "" || resMID == "" {
+		emailConflict := (addressListHasEmail(summary.To) && addressListHasEmail(res.To) && recipientListsConflict(summary.To, res.To)) ||
+			(addressListHasEmail(summary.Cc) && addressListHasEmail(res.Cc) && recipientListsConflict(summary.Cc, res.Cc))
+		if emailConflict {
+			return easOwnershipMismatch
+		}
+	}
 	if !fetchedBodyHasIdentityMetadata(res) {
 		if textContainsBodyPreview(res.BodyText, res.BodyHTML, summary.BodyPreview) {
 			return easOwnershipMatched
@@ -224,11 +238,6 @@ func checkFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, tru
 		return easOwnershipUnknown
 	}
 
-	sumMID := normalizeMessageID(summary.InternetMessageID)
-	resMID := normalizeMessageID(res.InternetMessageID)
-	if sumMID != "" && resMID != "" && sumMID != resMID {
-		return easOwnershipMismatch
-	}
 	sumSubject := strings.TrimSpace(summary.Subject)
 	resSubject := strings.TrimSpace(res.Subject)
 	if sumSubject != "" && resSubject != "" && !strings.EqualFold(sumSubject, resSubject) {
@@ -278,21 +287,38 @@ func checkFetchedBodyOwnership(summary MessageSummary, res RemoteBodyResult, tru
 // easSummaryMatchesFingerprint 按与 UpsertMessageSummariesDual 一致的规则判断两条摘要是否同一封邮件：
 // 双方都有 RFC 5322 Message-ID 时优先按规范化 Message-ID 比对；缺失时退回内容指纹。
 func easSummaryMatchesFingerprint(candidate, summary MessageSummary) bool {
+	if recipientListsConflict(candidate.To, summary.To) || recipientListsConflict(candidate.Cc, summary.Cc) {
+		return false
+	}
+	candSubj := strings.TrimSpace(candidate.Subject)
+	sumSubj := strings.TrimSpace(summary.Subject)
+	if candSubj != "" && sumSubj != "" && !strings.EqualFold(candSubj, sumSubj) {
+		return false
+	}
+	candSender := strings.TrimSpace(candidate.SenderEmail)
+	sumSender := strings.TrimSpace(summary.SenderEmail)
+	if candSender != "" && sumSender != "" && !strings.EqualFold(candSender, sumSender) {
+		return false
+	}
+	if candidate.ReceivedAt > 0 && summary.ReceivedAt > 0 && absInt64(candidate.ReceivedAt-summary.ReceivedAt) > 5000 {
+		return false
+	}
+	candGUID := effectiveConversationGUID(candidate.ConversationGUID, candidate.ConversationID)
+	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
+	if candGUID != "" && sumGUID != "" && candGUID != sumGUID {
+		return false
+	}
 	candMID := normalizeMessageID(candidate.InternetMessageID)
 	sumMID := normalizeMessageID(summary.InternetMessageID)
 	if candMID != "" && sumMID != "" {
 		return candMID == sumMID
 	}
-	candGUID := effectiveConversationGUID(candidate.ConversationGUID, candidate.ConversationID)
-	sumGUID := effectiveConversationGUID(summary.ConversationGUID, summary.ConversationID)
-	senderEqual := strings.EqualFold(strings.TrimSpace(candidate.SenderEmail), strings.TrimSpace(summary.SenderEmail))
-	if candGUID != "" && sumGUID != "" && candGUID == sumGUID &&
-		absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 5000 && senderEqual {
+	if candGUID != "" && sumGUID != "" && candGUID == sumGUID {
 		return true
 	}
 	return absInt64(candidate.ReceivedAt-summary.ReceivedAt) <= 3000 &&
-		senderEqual &&
-		strings.TrimSpace(candidate.Subject) == strings.TrimSpace(summary.Subject)
+		strings.EqualFold(candSender, sumSender) &&
+		strings.EqualFold(candSubj, sumSubj)
 }
 
 func absInt64(v int64) int64 {

@@ -663,6 +663,21 @@ func (c *EWSClient) FetchMessageBody(ctx context.Context, endpoint string, authT
 	return c.fetchMessageItem(ctx, endpoint, authType, username, password, messageID, remoteID, false)
 }
 
+func normalizeRecipientSMTPEmail(raw string) string {
+	// 先于 TrimSpace 检查控制字符（C0/C1 含 U+0085）与零宽/格式字符（如 U+FEFF），防止被 TrimSpace 静默吞掉。
+	if raw == "" || hasDisallowedAddressRune(raw) {
+		return ""
+	}
+	v := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(v), "smtp:") {
+		v = strings.TrimSpace(v[5:])
+	}
+	if v == "" || isExchangeDN(v) || !isValidSMTPEnvelopeAddress(v) {
+		return ""
+	}
+	return v
+}
+
 func isExchangeDN(email string) bool {
 	lower := strings.ToLower(strings.TrimSpace(email))
 	return strings.HasPrefix(lower, "/o=") || strings.HasPrefix(lower, "ex:")
@@ -800,13 +815,29 @@ func (c *EWSClient) fetchMessageItem(ctx context.Context, endpoint string, authT
 	resolved := make(map[string]string)
 	lookupFailed := false
 	resolveDN := func(address string) string {
-		dn := address
-		if strings.HasPrefix(strings.ToLower(dn), "ex:") {
-			dn = dn[3:]
+		if hasDisallowedAddressRune(address) {
+			return ""
+		}
+		dn := strings.TrimSpace(address)
+		switch lower := strings.ToLower(dn); {
+		case strings.HasPrefix(lower, "ex:"):
+			dn = strings.TrimSpace(dn[3:])
+		case strings.HasPrefix(lower, "smtp:"):
+			dn = strings.TrimSpace(dn[5:])
+		}
+		if dn == "" {
+			return ""
+		}
+		// 服务器在 RoutingType="EX" 上直接返回有效 SMTP 地址时直接保留，不能因不以 /o= 开头而丢弃。
+		if !isExchangeDN(dn) && isValidSMTPEnvelopeAddress(dn) {
+			return dn
 		}
 		key := strings.ToLower(dn)
-		if value, ok := resolved[key]; ok || !strings.HasPrefix(key, "/o=") {
+		if value, ok := resolved[key]; ok {
 			return value
+		}
+		if !strings.HasPrefix(key, "/o=") {
+			return ""
 		}
 		if len(resolved) >= 16 || resolveCtx.Err() != nil {
 			lookupFailed = true
@@ -818,20 +849,31 @@ func (c *EWSClient) fetchMessageItem(ctx context.Context, endpoint string, authT
 		}
 		resolved[key] = ""
 		if err == nil && len(matches) == 1 {
-			resolved[key] = matches[0].Email
+			if valid := normalizeRecipientSMTPEmail(matches[0].Email); valid != "" {
+				resolved[key] = valid
+			}
 		}
 		return resolved[key]
 	}
 	convertEWSMailboxes := func(list []ewsMailboxXML, resolveEX bool) []EmailAddress {
 		out := make([]EmailAddress, 0, len(list))
 		for _, mb := range list {
-			email := strings.TrimSpace(mb.EmailAddress)
+			routingType := strings.TrimSpace(mb.RoutingType)
+			rawEmail := mb.EmailAddress
 			name := strings.TrimSpace(mb.Name)
+			email := ""
+			if !hasDisallowedAddressRune(rawEmail) {
+				email = strings.TrimSpace(rawEmail)
+			}
 			if resolveEX {
-				if strings.EqualFold(mb.RoutingType, "EX") || isExchangeDN(email) {
-					email = resolveDN(email)
+				if hasDisallowedAddressRune(rawEmail) {
+					email = ""
+				} else if strings.EqualFold(routingType, "EX") || isExchangeDN(email) {
+					email = resolveDN(rawEmail)
+				} else {
+					email = normalizeRecipientSMTPEmail(rawEmail)
 				}
-				if !isValidSMTPEnvelopeAddress(email) {
+				if !isValidSMTPEnvelopeAddress(email) || isExchangeDN(email) {
 					email = ""
 				}
 			}
@@ -1027,6 +1069,7 @@ func (c *EWSClient) findEWSByQuery(ctx context.Context, accountID, endpoint stri
 			`<t:ExtendedFieldURI PropertyTag="0x1081" PropertyType="Integer"/>`+
 			`<t:FieldURI FieldURI="message:From"/>`+
 			`<t:FieldURI FieldURI="message:IsRead"/>`+
+			`<t:FieldURI FieldURI="message:InternetMessageId"/>`+
 			`</t:AdditionalProperties></m:ItemShape>`+
 			`<m:IndexedPageItemView MaxEntriesReturned="%d" Offset="0" BasePoint="Beginning"/>`+
 			`<m:ParentFolderIds><t:DistinguishedFolderId Id="%s"/></m:ParentFolderIds>`+
@@ -2044,11 +2087,18 @@ func (c *EWSClient) resolveNames(ctx context.Context, endpoint string, authType 
 	}
 	res := make([]ContactSuggestion, 0, len(msg.ResolutionSet.Resolution))
 	for _, r := range msg.ResolutionSet.Resolution {
-		email := strings.TrimSpace(r.Mailbox.EmailAddress)
-		if uniqueOnly && (isExchangeDN(email) || (r.Mailbox.RoutingType != "" && !strings.EqualFold(r.Mailbox.RoutingType, "SMTP"))) {
+		if hasDisallowedAddressRune(r.Mailbox.EmailAddress) {
 			continue
 		}
-		if !isValidSMTPEnvelopeAddress(email) {
+		routingType := strings.TrimSpace(r.Mailbox.RoutingType)
+		email := strings.TrimSpace(r.Mailbox.EmailAddress)
+		if strings.HasPrefix(strings.ToLower(email), "smtp:") {
+			email = strings.TrimSpace(email[5:])
+		}
+		if uniqueOnly && (isExchangeDN(email) || (routingType != "" && !strings.EqualFold(routingType, "SMTP"))) {
+			continue
+		}
+		if !isValidSMTPEnvelopeAddress(email) || isExchangeDN(email) {
 			continue
 		}
 		name := strings.TrimSpace(r.Mailbox.Name)

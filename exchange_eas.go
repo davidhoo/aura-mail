@@ -736,6 +736,9 @@ func (c *EASClient) FetchFolderMessages(
 		}
 		if cols := initTree.child("Collections"); cols != nil {
 			if col := cols.child("Collection"); col != nil {
+				if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
+					return RemoteMessagePage{}, errors.New("EAS Sync 初始化响应目录不匹配")
+				}
 				if st := col.childText("Status"); st != "" && st != "1" {
 					return RemoteMessagePage{}, fmt.Errorf("EAS Sync 初始化目录失败（状态码 %s）", st)
 				}
@@ -787,6 +790,9 @@ func (c *EASClient) FetchFolderMessages(
 		if retryInit, rErr := c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, initReq, onPolicyUpdated); rErr == nil && retryInit != nil {
 			if cols := retryInit.child("Collections"); cols != nil {
 				if col := cols.child("Collection"); col != nil {
+					if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
+						return RemoteMessagePage{}, errors.New("EAS Sync 重试响应目录不匹配")
+					}
 					if freshKey := strings.TrimSpace(col.childText("SyncKey")); freshKey != "" {
 						tree, err = c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, buildSyncReq(freshKey, false), onPolicyUpdated)
 					}
@@ -813,6 +819,9 @@ func (c *EASClient) FetchFolderMessages(
 		return RemoteMessagePage{}, fmt.Errorf("EAS Sync 拉取邮件失败（状态码 %s）", st)
 	}
 
+	if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
+		return RemoteMessagePage{}, errors.New("EAS Sync 响应目录不匹配")
+	}
 	nextSyncKey := strings.TrimSpace(col.childText("SyncKey"))
 	hasMore := col.child("MoreAvailable") != nil
 
