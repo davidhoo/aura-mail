@@ -12,7 +12,7 @@
     "mygo:generate": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 generate",
     "mygo:doctor": "go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 doctor",
     "preview": "vite preview",
-    "test:selection": "node --experimental-strip-types --test src/services/listSelection.test.ts src/services/contactSearch.test.ts src/services/progressiveDisclosure.test.ts src/services/menubarHelpers.test.ts"
+    "test:selection": "node --experimental-strip-types --test src/services/listSelection.test.ts src/services/contactSearch.test.ts src/services/progressiveDisclosure.test.ts src/services/menubarHelpers.test.ts src/services/todayWorkbench.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.92.0",

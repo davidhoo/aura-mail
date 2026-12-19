@@ -34,6 +34,8 @@ import {
   mailClient,
   MailDragPayload,
   MailTranslation,
+  MenuBarActionItem,
+  MenuBarSnapshot,
   MessageDetail,
   MessageSummary,
   ReplyMailInput,
@@ -66,6 +68,11 @@ import {
   draftScrollIdentity,
 } from './services/listSelection';
 import { contactSearchRequest } from './services/contactSearch';
+import {
+  canUseGlobalOverviewInToday,
+  shouldExitTodayReadingOnEscape,
+  shouldUseWideTodayWorkbench,
+} from './services/todayWorkbench';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -139,6 +146,8 @@ export function App() {
   const [messages, setMessages] = useState<MessageSummary[]>([]);
   const [todayBriefing, setTodayBriefing] = useState<TodayBriefingData | null>(null);
   const [briefingLoading, setBriefingLoading] = useState(false);
+  const [todayGlobalSnapshot, setTodayGlobalSnapshot] = useState<MenuBarSnapshot | null>(null);
+  const [refreshingTodayOverview, setRefreshingTodayOverview] = useState(false);
   const [drafts, setDrafts] = useState<LocalDraft[]>([]);
   const [serverDrafts, setServerDrafts] = useState<MessageSummary[]>([]);
   const [categoryPresets, setCategoryPresets] = useState<CategoryPreset[]>([]);
@@ -437,6 +446,23 @@ export function App() {
     }
   }, []);
 
+  const refreshTodayGlobalSnapshot = useCallback(async () => {
+    if (!canUseGlobalOverviewInToday(activeQueryRef.current.accountId)) {
+      return;
+    }
+    try {
+      const snap = await mailClient.getMenuBarSnapshot();
+      if (
+        activeQueryRef.current.view === 'today' &&
+        canUseGlobalOverviewInToday(activeQueryRef.current.accountId)
+      ) {
+        setTodayGlobalSnapshot(snap);
+      }
+    } catch {
+      // 忽略瞬时快照拉取失败，保留已有展示
+    }
+  }, []);
+
   const refreshTodayBriefing = useCallback(async (accId?: string): Promise<boolean> => {
     const targetAcc = accId ?? activeQueryRef.current.accountId;
     const stillThisBriefing = () =>
@@ -467,6 +493,9 @@ export function App() {
         });
         setListLoadError(null);
         setListLoadedKey(key);
+        if (canUseGlobalOverviewInToday(targetAcc)) {
+          void refreshTodayGlobalSnapshot();
+        }
       }
       return true;
     } catch (err) {
@@ -2276,6 +2305,94 @@ export function App() {
     return off;
   }, [handleMainWindowCommand]);
 
+  // 与顶部菜单栏同源订阅全局 AI 概览更新（仅「今日聚焦 · 全部账号」视图消费，防止跨账号串号）
+  useEffect(() => {
+    if (activeView !== 'today' || !canUseGlobalOverviewInToday(activeAccountId)) {
+      return;
+    }
+    void refreshTodayGlobalSnapshot();
+    return mailClient.onMenuBarUpdated(() => {
+      void refreshTodayGlobalSnapshot();
+    });
+  }, [activeAccountId, activeView, refreshTodayGlobalSnapshot]);
+
+  const handleRefreshTodayOverview = useCallback(async () => {
+    if (refreshingTodayOverview || !canUseGlobalOverviewInToday(activeAccountId)) return;
+    setRefreshingTodayOverview(true);
+    try {
+      const next = await mailClient.refreshMenuBarOverview(true);
+      if (canUseGlobalOverviewInToday(activeQueryRef.current.accountId)) {
+        setTodayGlobalSnapshot(next);
+      }
+      showToast(next.overview.source === 'ai' ? '全局 AI 概览已更新' : '已按最新本地状态刷新');
+    } catch {
+      showToast('刷新全局概览失败');
+    } finally {
+      setRefreshingTodayOverview(false);
+    }
+  }, [activeAccountId, refreshingTodayOverview, showToast]);
+
+  // 严守 Draft-Only：今日聚焦行动建议仅打开阅读或草稿撰写弹窗，绝不自动外发
+  const handleTriggerTodayNextAction = useCallback(
+    async (item: MenuBarActionItem) => {
+      if (item.actionType === 'archive_noise') {
+        const ids = item.noiseMessageIds ?? [];
+        if (ids.length > 0) {
+          await handleArchiveGroup(ids);
+        }
+        return;
+      }
+      const targetId = (item.messageId ?? '').trim();
+      if (!targetId) return;
+
+      if (item.actionType === 'followup') {
+        const waitItem = todayBriefing?.waitingItems.find((w) => w.message.id === targetId);
+        if (waitItem) {
+          handleComposeFollowUp(waitItem);
+          return;
+        }
+      }
+
+      const localSummary =
+        todayBriefing?.actionMessages.find((m) => m.id === targetId) ??
+        todayBriefing?.waitingItems.find((w) => w.message.id === targetId)?.message ??
+        todayBriefing?.noiseGroups.flatMap((g) => g.messages).find((m) => m.id === targetId) ??
+        null;
+
+      if (item.actionType === 'review') {
+        if (localSummary) {
+          await loadMessageDetail(localSummary);
+        } else {
+          await openMessageFromNotification(targetId);
+        }
+        return;
+      }
+
+      try {
+        const summary = localSummary ?? (await mailClient.locateMessage(targetId)).message;
+        await loadMessageDetail(summary);
+        await handleQuickReplySummary(summary, false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '无法打开目标邮件草稿');
+      }
+    },
+    [
+      handleArchiveGroup,
+      handleComposeFollowUp,
+      handleQuickReplySummary,
+      loadMessageDetail,
+      openMessageFromNotification,
+      showToast,
+      todayBriefing,
+    ]
+  );
+
+  // 退出「今日聚焦」分栏阅读态并清除列表记忆，平滑回到全宽双列 AI 指挥台
+  const handleExitTodayReading = useCallback(() => {
+    listMemoryRef.current.delete(scopeKey);
+    blankOpenMessage();
+  }, [scopeKey]);
+
   // 键盘优先审阅流（仅处理非输入框状态，兼容中文输入法组合态，且与原生菜单协同）
   useEffect(() => {
     const quickViews: Exclude<SidebarView, 'folder'>[] = [
@@ -2338,6 +2455,17 @@ export function App() {
         else if (checkedMessageIds.length > 0) setCheckedMessageIds([]);
         else if (searchQuery) {
           clearSearch();
+        } else if (
+          shouldExitTodayReadingOnEscape({
+            activeView,
+            searchActive: committedSearchQuery.trim().length > 0,
+            selectedMessageId,
+            hasBlockingOverlay: false,
+            checkedCount: 0,
+            hasSearchQuery: false,
+          })
+        ) {
+          handleExitTodayReading();
         }
         return;
       }
@@ -2456,6 +2584,7 @@ export function App() {
     focusSearch,
     folderDialog,
     handleArchiveLocal,
+    handleExitTodayReading,
     handleOpenForward,
     handleOpenReply,
     handleSnoozeLocal,
@@ -2488,6 +2617,11 @@ export function App() {
   }, [categoryPresets]);
 
   const isSearchActive = committedSearchQuery.trim().length > 0;
+  const isTodayWideWorkbench = shouldUseWideTodayWorkbench({
+    activeView,
+    searchActive: isSearchActive,
+    selectedMessageId,
+  });
   const openedLocalDraftId = selectedMessageId ? localDraftIdFromSelection(selectedMessageId) : null;
   const openedLocalDraft = openedLocalDraftId
     ? drafts.find((draft) => draft.id === openedLocalDraftId) ?? null
@@ -2589,12 +2723,16 @@ export function App() {
         onToggleAccountPaused={(acc) => void handleToggleAccountPaused(acc)}
       />
 
-      {/* 中栏 + 右栏：两栏自适应邮件列表与按需阅读器 */}
+      {/* 中栏 + 右栏：今日聚焦未选邮件时展开为全宽双列 AI 指挥台，其余场景保持双栏阅读 */}
       <main ref={mainRef} className="flex min-w-0 flex-1 overflow-hidden">
         <div
-          ref={listPaneRef}
-          style={{ width: `${listWidth}px` }}
-          className={`h-full shrink-0 ${isResizingListPane ? 'pointer-events-none' : ''}`}
+          ref={isTodayWideWorkbench ? undefined : listPaneRef}
+          style={isTodayWideWorkbench ? undefined : { width: `${listWidth}px` }}
+          className={
+            isTodayWideWorkbench
+              ? 'h-full min-w-0 flex-1 overflow-hidden'
+              : `h-full shrink-0 ${isResizingListPane ? 'pointer-events-none' : ''}`
+          }
         >
           {activeView === 'today' && !isSearchActive ? (
             <TodayBriefingPane
@@ -2608,6 +2746,12 @@ export function App() {
               onRetryAI={() => void handleRetryAIDecision()}
               selectedMessageId={selectedMessageId}
               scrollToken={listScrollToken}
+              wideMode={isTodayWideWorkbench}
+              globalSnapshot={todayGlobalSnapshot}
+              refreshingOverview={refreshingTodayOverview}
+              onRefreshOverview={() => void handleRefreshTodayOverview()}
+              onTriggerNextAction={(item) => void handleTriggerTodayNextAction(item)}
+              onExitReading={handleExitTodayReading}
               onSelectMessage={(msg) => void loadMessageDetail(msg)}
               onRunTriage={(force) => void handleRunAITriage(force)}
               onRefresh={() => void refreshTodayBriefing()}
@@ -2685,6 +2829,8 @@ export function App() {
           )}
         </div>
 
+        {!isTodayWideWorkbench && (
+        <>
         {/* 列表与详情之间的可拖拽分栏手柄（覆盖边界，零额外宽度占用与零布局抖动） */}
         <div
           role="separator"
@@ -2786,6 +2932,8 @@ export function App() {
             onNotify={showToast}
           />
         </div>
+        </>
+        )}
       </main>
 
       {/* 账号、按需缓存与安全设置弹窗 */}
