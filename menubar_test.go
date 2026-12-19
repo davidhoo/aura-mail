@@ -191,3 +191,34 @@ func TestMainWindowCommandBridge(t *testing.T) {
 		t.Fatal("前端就绪后 record 应返回 true 以立即推送")
 	}
 }
+
+func TestDecideMenuBarFlyoutToggleAndCAS(t *testing.T) {
+	if got := decideMenuBarFlyoutToggle(false, false); got != menuBarFlyoutCreate {
+		t.Fatalf("首次无 flyout 时应创建并展示，实际=%s", got)
+	}
+	if got := decideMenuBarFlyoutToggle(true, true); got != menuBarFlyoutCreate {
+		t.Fatalf("旧 Popover 已销毁时再次点击应重新创建并展示，实际=%s", got)
+	}
+	if got := decideMenuBarFlyoutToggle(true, false); got != menuBarFlyoutClose {
+		t.Fatalf("当前有存活 Popover 时再次点击应关闭，实际=%s", got)
+	}
+
+	// 验证旧 Popover 的延迟 OnClosed CAS 不会误清新建实例的指针
+	var slot atomic.Pointer[int]
+	oldVal, newVal := 1, 2
+	oldPtr, newPtr := &oldVal, &newVal
+	slot.Store(oldPtr)
+	// 新 Popover 替换槽位
+	slot.Store(newPtr)
+	// 旧 Popover 的延迟 OnClosed 触发 CAS
+	if slot.CompareAndSwap(oldPtr, nil) {
+		t.Fatal("旧实例延迟关闭不应清空新实例指针")
+	}
+	if slot.Load() != newPtr {
+		t.Fatal("槽位仍应保留新实例指针")
+	}
+	// 新 Popover 正常关闭后应清空
+	if !slot.CompareAndSwap(newPtr, nil) || slot.Load() != nil {
+		t.Fatal("新实例正常关闭时应清空槽位")
+	}
+}

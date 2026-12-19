@@ -119,13 +119,30 @@ func shouldHideOnMainWindowClose(quitting bool, settings MenuBarSettings) bool {
 	return decideMainWindowCloseAction(quitting, settings) == mainWindowCloseHide
 }
 
+// menuBarFlyoutAction 描述点击顶部菜单栏图标时针对当前 Popover 的动作。
+type menuBarFlyoutAction string
+
+const (
+	menuBarFlyoutCreate menuBarFlyoutAction = "create" // 当前无存活 Popover，按需创建并展示
+	menuBarFlyoutClose  menuBarFlyoutAction = "close"  // 当前有存活 Popover，关闭并等待 OnClosed 清引用
+)
+
+// decideMenuBarFlyoutToggle 根据当前 flyout 引用与销毁状态决定点击图标后的行为。
+// macOS transient NSPopover 在收起时会通过 popoverDidClose 销毁实例，因此必须按需重建。
+func decideMenuBarFlyoutToggle(hasFlyout, destroyed bool) menuBarFlyoutAction {
+	if !hasFlyout || destroyed {
+		return menuBarFlyoutCreate
+	}
+	return menuBarFlyoutClose
+}
+
 // menuBarController 管理 macOS 顶部菜单栏图标（Tray）、原生 Popover（Flyout）与右键快捷菜单。
 type menuBarController struct {
 	mailService    *MailService
 	mainWin        *atomic.Pointer[mygo.Window]
 	bringFront     func()
 	tray           *mygo.Tray
-	flyout         *mygo.Window
+	flyout         atomic.Pointer[mygo.Window]
 	ctxMenu        *mygo.Menu
 	refreshMu      sync.Mutex
 	refreshPending atomic.Bool
@@ -159,34 +176,6 @@ func (c *menuBarController) init() {
 	}
 	c.tray = tray
 	tray.SetVisible(settings.Enabled)
-
-	flyout := mygo.NewFlyout(mygo.FlyoutOptions{
-		Tray:         tray,
-		Placement:    mygo.PlacementBottom,
-		Popover:      true,
-		Focusable:    true,
-		Hidden:       true,
-		Width:        400,
-		Height:       540,
-		CornerRadius: 14,
-		Vibrancy:     mygo.VibrancyMenu,
-		URL:          "/?surface=menubar",
-		Page: mygo.PageOptions{
-			ZoomFactor:  1,
-			PinchZoom:   false,
-			ZoomControl: false,
-		},
-	})
-	c.flyout = flyout
-
-	installNativeContextMenuPolicy(flyout.Page())
-	flyout.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-		if parsed, parseErr := url.Parse(strings.TrimSpace(req.URL)); parseErr == nil &&
-			(parsed.Scheme == "https" || parsed.Scheme == "http") {
-			_ = mygo.Shell.OpenExternal(parsed.String())
-		}
-		return nil
-	})
 
 	c.ctxMenu = mygo.NewMenu([]*mygo.MenuItem{
 		{
@@ -252,27 +241,60 @@ func (c *menuBarController) init() {
 	c.refreshAsync()
 }
 
-func (c *menuBarController) toggleFlyout() {
-	if c.flyout == nil || c.flyout.IsDestroyed() {
+func (c *menuBarController) openFlyout() {
+	if c.closed.Load() || c.tray == nil {
 		return
 	}
-	if c.flyout.IsVisible() {
-		c.flyout.Hide()
-		return
-	}
-	c.flyout.Show()
-	c.flyout.Focus()
-	_ = MenuBarUpdated.Emit(c.flyout, "popover-open")
+	fl := mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray:         c.tray,
+		Placement:    mygo.PlacementBottom,
+		Popover:      true,
+		Focusable:    true,
+		Hidden:       false,
+		Width:        400,
+		Height:       540,
+		CornerRadius: 14,
+		Vibrancy:     mygo.VibrancyMenu,
+		URL:          "/?surface=menubar",
+		Page: mygo.PageOptions{
+			ZoomFactor:  1,
+			PinchZoom:   false,
+			ZoomControl: false,
+		},
+	})
+	installNativeContextMenuPolicy(fl.Page())
+	fl.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
+		if parsed, parseErr := url.Parse(strings.TrimSpace(req.URL)); parseErr == nil &&
+			(parsed.Scheme == "https" || parsed.Scheme == "http") {
+			_ = mygo.Shell.OpenExternal(parsed.String())
+		}
+		return nil
+	})
+	// 遵循 MyGo 官方 NSPopover 生命周期：收起即销毁，回调里仅 CAS 清理当前实例，避免误清新实例。
+	fl.OnClosed(func() {
+		c.flyout.CompareAndSwap(fl, nil)
+	})
+	c.flyout.Store(fl)
+	fl.Focus()
 	c.refreshAsync()
 }
 
-func (c *menuBarController) hideFlyout() {
-	if c.flyout == nil || c.flyout.IsDestroyed() {
+func (c *menuBarController) toggleFlyout() {
+	fl := c.flyout.Load()
+	if decideMenuBarFlyoutToggle(fl != nil, fl != nil && fl.IsDestroyed()) == menuBarFlyoutClose {
+		fl.Close()
 		return
 	}
-	if c.flyout.IsVisible() {
-		c.flyout.Hide()
+	c.flyout.CompareAndSwap(fl, nil)
+	c.openFlyout()
+}
+
+func (c *menuBarController) hideFlyout() {
+	fl := c.flyout.Load()
+	if fl == nil || fl.IsDestroyed() {
+		return
 	}
+	fl.Close()
 }
 
 func (c *menuBarController) openMainWindow(action, messageID string) {
@@ -336,8 +358,8 @@ func (c *menuBarController) refreshAsync() {
 			title := computeMenuBarBadgeTitle(settings, aiEnabled, actionCount, unread)
 			c.tray.SetVisible(settings.Enabled)
 			c.tray.SetTitle(title)
-			if c.flyout != nil && !c.flyout.IsDestroyed() && c.flyout.IsVisible() {
-				_ = MenuBarUpdated.Emit(c.flyout, "tray-refresh")
+			if fl := c.flyout.Load(); fl != nil && !fl.IsDestroyed() && fl.IsVisible() {
+				_ = MenuBarUpdated.Emit(fl, "tray-refresh")
 			}
 		})
 		if needRetry {
@@ -349,8 +371,8 @@ func (c *menuBarController) refreshAsync() {
 func (c *menuBarController) destroy() {
 	c.closed.Store(true)
 	c.mailService.setMenuBarHooks(nil, nil, nil)
-	if c.flyout != nil && !c.flyout.IsDestroyed() {
-		c.flyout.Destroy()
+	if fl := c.flyout.Swap(nil); fl != nil && !fl.IsDestroyed() {
+		fl.Destroy()
 	}
 	if c.tray != nil {
 		c.tray.Destroy()
