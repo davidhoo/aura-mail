@@ -2,7 +2,7 @@ export default {
   name: "Aura Mail",
   slug: "aura-mail",
   identifier: "net.liuweifeng.auramail",
-  version: "0.4.0",
+  version: "0.4.1",
   icon: "resources/icon.png",
   devUrl: "http://localhost:5173",
   devCommand: "pnpm run dev:web",
