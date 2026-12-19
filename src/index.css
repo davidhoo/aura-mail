@@ -74,6 +74,22 @@
     linear-gradient(145deg, #f3f5fa 0%, #eff2f7 52%, #f4f4f8 100%);
 }
 
+/* 顶部菜单栏原生 Popover Surface：保持通透底色与禁止橡皮筋溢出，固定 1x 缩放 */
+html.aura-surface-menubar,
+html.aura-surface-menubar body,
+html.aura-surface-menubar #root {
+  background: transparent;
+  overscroll-behavior: none;
+  zoom: 1;
+}
+
+.menubar-shell {
+  background:
+    radial-gradient(circle at 15% 0%, rgba(199, 210, 254, 0.28) 0%, transparent 46%),
+    radial-gradient(circle at 90% 100%, rgba(191, 219, 254, 0.22) 0%, transparent 42%),
+    rgba(248, 250, 253, 0.72);
+}
+
 /* MyGo 原生隐藏标题栏的拖拽区域与交互避让 */
 .app-drag-region {
   --app-region: drag;

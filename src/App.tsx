@@ -2141,6 +2141,70 @@ export function App() {
     });
   }, [focusSearch, handleSyncAllOrActive, updater.checkForUpdates]);
 
+  // 响应顶部菜单栏 AI 简报面板唤醒指令（严守 Draft-Only：回复与催办仅打开草稿撰写弹窗）
+  const handleMainWindowCommand = useCallback(
+    async (cmd: { action: string; messageId?: string }) => {
+      const targetId = (cmd.messageId ?? '').trim();
+      switch (cmd.action) {
+        case 'focus-today':
+          clearSearch();
+          setActiveFolderId(null);
+          setActiveView('today');
+          void refreshTodayBriefing(activeAccountId);
+          break;
+        case 'open-message':
+          if (targetId) {
+            await openMessageFromNotification(targetId);
+          }
+          break;
+        case 'reply-message':
+        case 'followup-message':
+          if (!targetId) break;
+          await openMessageFromNotification(targetId);
+          try {
+            const loc = await mailClient.locateMessage(targetId);
+            await handleQuickReplySummary(loc.message, false);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '无法打开目标邮件草稿');
+          }
+          break;
+        case 'compose':
+          setComposeCtx({
+            mode: 'compose',
+            draft: { accountId: activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || '' },
+          });
+          setComposeOpen(true);
+          break;
+        case 'open-settings':
+          setSettingsSection('cache');
+          setSettingsOpen(true);
+          break;
+      }
+    },
+    [
+      accounts,
+      activeAccountId,
+      clearSearch,
+      handleQuickReplySummary,
+      openMessageFromNotification,
+      refreshTodayBriefing,
+      showToast,
+    ]
+  );
+
+  useEffect(() => {
+    const off = mailClient.onMainWindowCommand((cmd) => {
+      void handleMainWindowCommand(cmd);
+    });
+    void mailClient
+      .mainWindowCommandReady()
+      .then((pending) => {
+        if (pending) void handleMainWindowCommand(pending);
+      })
+      .catch(() => {});
+    return off;
+  }, [handleMainWindowCommand]);
+
   // 键盘优先审阅流（仅处理非输入框状态，兼容中文输入法组合态，且与原生菜单协同）
   useEffect(() => {
     const quickViews: Exclude<SidebarView, 'folder'>[] = [

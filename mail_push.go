@@ -416,6 +416,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	_ = MailUpdated.Broadcast("eas-push")
 	s.triggerAutoDecisionAsync(acc.ID)
+	s.triggerAutoMenuBarOverviewAsync()
 	s.notifyNewMessages(newlyArrived, true)
 }
 

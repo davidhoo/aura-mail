@@ -37,6 +37,7 @@ import {
   GraphOAuthLoginInput,
   GraphTokenConnectInput,
   mailClient,
+  MenuBarSettings,
   SyncSettings,
 } from '../services/mailClient';
 import { SettingsSection } from './MailSidebar';
@@ -134,6 +135,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     autoSyncMinutes: 3,
     enableNotifications: true,
   });
+  const [menuBarSettings, setMenuBarSettings] = useState<MenuBarSettings>({
+    enabled: true,
+    badgeMode: 'action',
+    closeToMenuBar: true,
+    autoOverviewOnSync: true,
+    openAtLogin: false,
+  });
 
   useEffect(() => {
     if (open) {
@@ -145,6 +153,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setAdding(true);
       }
       void mailClient.getSyncSettings().then(setSyncSettings).catch(() => {});
+      void mailClient.getMenuBarSettings().then(setMenuBarSettings).catch(() => {});
     } else {
       setAccessToken('');
       setEwsPassword('');
@@ -1427,6 +1436,106 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </span>
                     </button>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-black/[0.06] bg-white p-4">
+                  <div className="text-[13px] font-semibold text-zinc-900">
+                    顶部菜单栏与后台常驻
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-zinc-500">
+                    让 Aura Mail 常驻 macOS 顶部菜单栏，点开图标即可查看新邮件数量、AI 概览与下一步行动建议。
+                  </div>
+                  <div className="mt-3 space-y-3 border-t border-black/[0.04] pt-3 text-[12px] text-zinc-700">
+                    {[
+                      {
+                        key: 'enabled' as const,
+                        label: '在顶部菜单栏显示图标',
+                        desc: '关闭后不再显示菜单栏图标，退出前主窗口关闭即退出应用',
+                        toastOn: '已开启顶部菜单栏图标',
+                        toastOff: '已隐藏顶部菜单栏图标',
+                      },
+                      {
+                        key: 'closeToMenuBar' as const,
+                        label: '关闭主窗口时常驻菜单栏继续同步',
+                        desc: '点击红叉仅隐藏窗口，按下 ⌘Q 或在菜单栏右键选择「退出」才会彻底退出',
+                        toastOn: '已开启关闭窗口常驻菜单栏',
+                        toastOff: '已改为关闭主窗口时退出应用',
+                      },
+                      {
+                        key: 'autoOverviewOnSync' as const,
+                        label: '新邮件变化时自动更新 AI 概览',
+                        desc: '按邮件状态指纹缓存并节流冷却（默认 3 分钟），避免重复消耗 Token',
+                        toastOn: '已开启 AI 概览自动节流更新',
+                        toastOff: '已改为仅手动刷新 AI 概览',
+                      },
+                      {
+                        key: 'openAtLogin' as const,
+                        label: '开机自动启动 Aura Mail',
+                        desc: '登录 macOS 后自动在后台启动同步（仅正式打包应用生效）',
+                        toastOn: '已尝试开启开机自动启动',
+                        toastOff: '已关闭开机自动启动',
+                      },
+                    ].map((row) => {
+                      const active = menuBarSettings[row.key];
+                      return (
+                        <div key={row.key} className="flex items-center justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="font-medium text-zinc-800">{row.label}</div>
+                            <div className="mt-0.5 text-[11px] text-zinc-500">{row.desc}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const next: MenuBarSettings = {
+                                ...menuBarSettings,
+                                [row.key]: !active,
+                              };
+                              setMenuBarSettings(next);
+                              const saved = await mailClient.updateMenuBarSettings(next);
+                              setMenuBarSettings(saved);
+                              onToast(saved[row.key] ? row.toastOn : row.toastOff);
+                            }}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                              active ? 'bg-blue-600' : 'bg-zinc-300'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition ${
+                                active ? 'translate-x-4.5' : 'translate-x-0.5'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      );
+                    })}
+
+                    <label className="flex items-center justify-between gap-4 border-t border-black/[0.04] pt-3">
+                      <div>
+                        <div className="font-medium text-zinc-800">菜单栏图标数字徽标</div>
+                        <div className="mt-0.5 text-[11px] text-zinc-500">
+                          默认显示「待你行动」数量，AI 未启用时自动回退为收件箱未读数
+                        </div>
+                      </div>
+                      <select
+                        value={menuBarSettings.badgeMode}
+                        onChange={async (e) => {
+                          const next: MenuBarSettings = {
+                            ...menuBarSettings,
+                            badgeMode: e.target.value,
+                          };
+                          setMenuBarSettings(next);
+                          const saved = await mailClient.updateMenuBarSettings(next);
+                          setMenuBarSettings(saved);
+                          onToast('已更新菜单栏数字徽标模式');
+                        }}
+                        className="shrink-0 rounded-lg border border-black/[0.08] bg-zinc-50 px-2.5 py-1 font-medium text-zinc-800"
+                      >
+                        <option value="action">待你行动数（推荐）</option>
+                        <option value="unread">收件箱未读数</option>
+                        <option value="none">仅显示图标</option>
+                      </select>
+                    </label>
                   </div>
                 </div>
 

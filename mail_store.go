@@ -941,6 +941,80 @@ func (s *MailStore) SaveSyncSettings(settings SyncSettings) (SyncSettings, error
 	return settings, err
 }
 
+func normalizeMenuBarBadgeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "unread":
+		return "unread"
+	case "none":
+		return "none"
+	default:
+		return "action"
+	}
+}
+
+func defaultMenuBarSettings() MenuBarSettings {
+	return MenuBarSettings{
+		Enabled:            true,
+		BadgeMode:          "action",
+		CloseToMenuBar:     true,
+		AutoOverviewOnSync: true,
+		OpenAtLogin:        false,
+	}
+}
+
+// GetMenuBarSettings 读取 macOS 顶部菜单栏与后台常驻偏好。
+func (s *MailStore) GetMenuBarSettings() MenuBarSettings {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	settings := defaultMenuBarSettings()
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'menubar_settings'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings)
+	}
+	settings.BadgeMode = normalizeMenuBarBadgeMode(settings.BadgeMode)
+	return settings
+}
+
+// SaveMenuBarSettings 持久化 macOS 顶部菜单栏与后台常驻偏好。
+func (s *MailStore) SaveMenuBarSettings(settings MenuBarSettings) (MenuBarSettings, error) {
+	settings.BadgeMode = normalizeMenuBarBadgeMode(settings.BadgeMode)
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return settings, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('menubar_settings', ?)`, string(raw))
+	return settings, err
+}
+
+// GetCachedMenuBarOverview 读取最近一次缓存的菜单栏 AI 宏观概览。
+func (s *MailStore) GetCachedMenuBarOverview() (MenuBarOverview, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'menubar_overview_cache'`).Scan(&raw); err != nil || raw == "" {
+		return MenuBarOverview{}, false
+	}
+	var ov MenuBarOverview
+	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+		return MenuBarOverview{}, false
+	}
+	return ov, true
+}
+
+// SaveCachedMenuBarOverview 持久化菜单栏 AI 宏观概览缓存，避免状态未变时重复调用大模型。
+func (s *MailStore) SaveCachedMenuBarOverview(ov MenuBarOverview) error {
+	raw, err := json.Marshal(ov)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('menubar_overview_cache', ?)`, string(raw))
+	return err
+}
+
 var proxyPlatformSuffixes = []string{
 	"(jira)", "(confluence)", "(figma)", "(github)", "(gitlab)",
 	"(notion)", "(linear)", "(slack)", "(lark)", "(feishu)",
