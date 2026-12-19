@@ -204,59 +204,7 @@ export const UpdateSettingsPanel: React.FC<UpdateSettingsPanelProps> = ({ update
         )}
       </div>
 
-      {/* 启动静默检查偏好 */}
-      <div className="flex items-start justify-between gap-4 rounded-2xl border border-black/[0.06] bg-white p-4">
-        <div>
-          <div className="text-[13px] font-semibold text-zinc-900">启动后自动检查更新</div>
-          <p className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500">
-            开启后，每次启动应用都会在后台静默检查一次 GitHub Releases；发现新版本会提示你查看更新日志并选择是否安装。关闭后仅在你手动点击「检查更新」时联网。
-          </p>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoCheck}
-          aria-label="启动后自动检查更新"
-          onClick={() => {
-            const next = !autoCheck;
-            setAutoCheck(next);
-            onToast(next ? '已开启启动后自动检查更新' : '已关闭启动后自动检查更新');
-          }}
-          className={`relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition ${
-            autoCheck ? 'bg-blue-600' : 'bg-zinc-300'
-          }`}
-        >
-          <span
-            className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-              autoCheck ? 'translate-x-4' : 'translate-x-0'
-            }`}
-          />
-        </button>
-      </div>
-
-      {/* 更新日志 */}
-      {showChangelog && update && (
-        <div className="rounded-2xl border border-black/[0.06] bg-white p-4">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="text-[13px] font-semibold text-zinc-900">
-              更新日志 · v{update.version}
-            </div>
-            <span className="text-[10.5px] text-zinc-400">来源于 CHANGELOG.md</span>
-          </div>
-          {changelogHtml ? (
-            <div
-              className="max-h-[240px] overflow-y-auto rounded-xl border border-black/[0.05] bg-zinc-50/60 px-3.5 py-2.5"
-              dangerouslySetInnerHTML={{ __html: changelogHtml }}
-            />
-          ) : (
-            <div className="rounded-xl border border-black/[0.05] bg-zinc-50/60 px-3.5 py-3 text-[12px] text-zinc-500">
-              该版本暂无更新说明。
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 下载并安装 */}
+      {/* 下载并安装（检测到新版本时紧贴当前版本卡下方，无需滚动跳过更新日志） */}
       {status?.available && update && !installedReady && (
         <div className="rounded-2xl border border-blue-500/20 bg-blue-50/35 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -348,6 +296,58 @@ export const UpdateSettingsPanel: React.FC<UpdateSettingsPanelProps> = ({ update
           </div>
         </div>
       )}
+
+      {/* 更新日志 */}
+      {showChangelog && update && (
+        <div className="rounded-2xl border border-black/[0.06] bg-white p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold text-zinc-900">
+              更新日志 · v{update.version}
+            </div>
+            <span className="text-[10.5px] text-zinc-400">来源于 CHANGELOG.md</span>
+          </div>
+          {changelogHtml ? (
+            <div
+              className="max-h-[240px] overflow-y-auto rounded-xl border border-black/[0.05] bg-zinc-50/60 px-3.5 py-2.5"
+              dangerouslySetInnerHTML={{ __html: changelogHtml }}
+            />
+          ) : (
+            <div className="rounded-xl border border-black/[0.05] bg-zinc-50/60 px-3.5 py-3 text-[12px] text-zinc-500">
+              该版本暂无更新说明。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 启动静默检查偏好 */}
+      <div className="flex items-start justify-between gap-4 rounded-2xl border border-black/[0.06] bg-white p-4">
+        <div>
+          <div className="text-[13px] font-semibold text-zinc-900">启动后自动检查更新</div>
+          <p className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500">
+            开启后，每次启动应用都会在后台静默检查一次 GitHub Releases；发现新版本会提示你查看更新日志并选择是否安装。关闭后仅在你手动点击「检查更新」时联网。
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoCheck}
+          aria-label="启动后自动检查更新"
+          onClick={() => {
+            const next = !autoCheck;
+            setAutoCheck(next);
+            onToast(next ? '已开启启动后自动检查更新' : '已关闭启动后自动检查更新');
+          }}
+          className={`relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition ${
+            autoCheck ? 'bg-blue-600' : 'bg-zinc-300'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+              autoCheck ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      </div>
 
       {/* 安全说明 */}
       <div className="flex items-start gap-3 rounded-2xl border border-blue-500/15 bg-blue-50/35 p-3.5">
