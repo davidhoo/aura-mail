@@ -192,7 +192,41 @@ func TestMainWindowCommandBridge(t *testing.T) {
 	}
 }
 
-func TestDecideMenuBarFlyoutToggleAndCAS(t *testing.T) {
+type fakeMenuBarFlyout struct {
+	destroyed   bool
+	visible     bool
+	showSucceed bool
+	showCalls   int
+	closeCalls  int
+	destroyCall int
+	onClosed    func()
+	autoClose   bool
+}
+
+func (f *fakeMenuBarFlyout) IsDestroyed() bool { return f.destroyed }
+func (f *fakeMenuBarFlyout) IsVisible() bool   { return f.visible }
+func (f *fakeMenuBarFlyout) Show() {
+	f.showCalls++
+	if f.showSucceed {
+		f.visible = true
+	}
+}
+func (f *fakeMenuBarFlyout) Close() {
+	f.closeCalls++
+	f.visible = false
+	f.destroyed = true
+	if f.autoClose && f.onClosed != nil {
+		f.onClosed()
+	}
+}
+func (f *fakeMenuBarFlyout) Destroy() {
+	f.destroyCall++
+	f.visible = false
+	f.destroyed = true
+}
+func (f *fakeMenuBarFlyout) EmitUpdated(string) {}
+
+func TestDecideMenuBarFlyoutToggleAndControllerLifecycle(t *testing.T) {
 	if got := decideMenuBarFlyoutToggle(false, false); got != menuBarFlyoutCreate {
 		t.Fatalf("首次无 flyout 时应创建并展示，实际=%s", got)
 	}
@@ -203,22 +237,73 @@ func TestDecideMenuBarFlyoutToggleAndCAS(t *testing.T) {
 		t.Fatalf("当前有存活 Popover 时再次点击应关闭，实际=%s", got)
 	}
 
-	// 验证旧 Popover 的延迟 OnClosed CAS 不会误清新建实例的指针
-	var slot atomic.Pointer[int]
-	oldVal, newVal := 1, 2
-	oldPtr, newPtr := &oldVal, &newVal
-	slot.Store(oldPtr)
-	// 新 Popover 替换槽位
-	slot.Store(newPtr)
-	// 旧 Popover 的延迟 OnClosed 触发 CAS
-	if slot.CompareAndSwap(oldPtr, nil) {
-		t.Fatal("旧实例延迟关闭不应清空新实例指针")
+	var created []*fakeMenuBarFlyout
+	nextShowSucceed := true
+	nextAutoClose := false
+
+	ctrl := newMenuBarController(nil, nil, nil)
+	ctrl.newFlyoutFn = func(onClosed func()) menuBarFlyout {
+		fl := &fakeMenuBarFlyout{
+			showSucceed: nextShowSucceed,
+			onClosed:    onClosed,
+			autoClose:   nextAutoClose,
+		}
+		created = append(created, fl)
+		return fl
 	}
-	if slot.Load() != newPtr {
-		t.Fatal("槽位仍应保留新实例指针")
+
+	// 1. 首次点击：创建并展示
+	ctrl.toggleFlyout()
+	if len(created) != 1 || created[0].showCalls != 1 || !created[0].visible {
+		t.Fatalf("首次 toggleFlyout 应创建并显示，实际 created=%d", len(created))
 	}
-	// 新 Popover 正常关闭后应清空
-	if !slot.CompareAndSwap(newPtr, nil) || slot.Load() != nil {
-		t.Fatal("新实例正常关闭时应清空槽位")
+
+	// 2. 展开态再点：关闭当前实例（模拟异步 onClosed）
+	ctrl.toggleFlyout()
+	if created[0].closeCalls != 1 {
+		t.Fatalf("展开态 toggleFlyout 应调用 Close，实际=%d", created[0].closeCalls)
+	}
+
+	// 3. 旧实例已销毁（即使延迟 onClosed 尚未到达）：再次点击应立即重建新实例
+	ctrl.toggleFlyout()
+	if len(created) != 2 || created[1].showCalls != 1 || !created[1].visible {
+		t.Fatalf("旧实例销毁后再次点击应重建新实例，实际 created=%d", len(created))
+	}
+
+	// 4. 旧实例延迟 onClosed 回调绝不能误清当前新实例句柄
+	created[0].onClosed()
+	if ctrl.flyout.Load() == nil || ctrl.flyout.Load().f != created[1] {
+		t.Fatal("旧实例延迟 onClosed 不应清空当前新实例句柄")
+	}
+
+	// 5. hideFlyout 正常关闭当前存活实例；已销毁后再调用为空操作
+	nextAutoClose = true
+	created[1].autoClose = true
+	ctrl.hideFlyout()
+	if created[1].closeCalls != 1 || ctrl.flyout.Load() != nil {
+		t.Fatalf("hideFlyout 应关闭当前实例并由 onClosed 清零，close=%d slot=%v", created[1].closeCalls, ctrl.flyout.Load())
+	}
+	ctrl.hideFlyout() // 安全空操作
+
+	// 6. 锚点不可见（Show 后 IsVisible()==false）：立即回滚销毁且不残留孤儿实例
+	nextShowSucceed = false
+	ctrl.toggleFlyout()
+	if len(created) != 3 || created[2].closeCalls != 1 || ctrl.flyout.Load() != nil {
+		t.Fatalf("不可见孤儿实例应立即回滚清理，created=%d close=%d slot=%v", len(created), created[2].closeCalls, ctrl.flyout.Load())
+	}
+
+	// 7. 恢复可见后一次点击即可创建成功，destroy() 后不再允许重建
+	nextShowSucceed = true
+	ctrl.toggleFlyout()
+	if len(created) != 4 || !created[3].visible {
+		t.Fatalf("回滚后下次点击应能一次打开，created=%d", len(created))
+	}
+	ctrl.destroy()
+	if created[3].destroyCall != 1 || ctrl.flyout.Load() != nil {
+		t.Fatalf("destroy 应销毁存活实例并清槽位，destroyCall=%d", created[3].destroyCall)
+	}
+	ctrl.toggleFlyout()
+	if len(created) != 4 {
+		t.Fatalf("destroy 后不应再创建新 flyout，实际 created=%d", len(created))
 	}
 }
