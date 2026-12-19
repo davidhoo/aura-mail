@@ -729,15 +729,18 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
         setOpenAddressKey(null);
         setCategoryMenuOpen(false);
       }
     };
     window.addEventListener('click', onDocClick);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('click', onDocClick);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [openAddressKey, categoryMenuOpen]);
 
@@ -1038,6 +1041,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         handlePrint();
       } else if (e.key === 'Escape' && findOpen) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         e.stopPropagation();
         setFindOpen(false);
         setFindQuery('');
@@ -1961,6 +1965,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   if (!active || !aiCardRef.current?.contains(active)) return;
                   e.preventDefault();
                   e.stopPropagation();
+                  e.nativeEvent.stopPropagation();
                   setAiDetailExpandedFor(null);
                   aiDetailButtonRef.current?.focus({ preventScroll: true });
                 }}
@@ -2436,6 +2441,8 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                   stepFind(e.shiftKey ? -1 : 1);
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
+                  e.nativeEvent.stopPropagation();
                   setFindOpen(false);
                   setFindQuery('');
                 }

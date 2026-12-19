@@ -529,6 +529,8 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
               }
               if (e.key === 'Escape') {
                 e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
                 if (searchQuery) {
                   onClearSearch();
                 } else {
