@@ -37,7 +37,10 @@ import {
   overviewSourceMeta,
   priorityDotColorClass,
 } from '../services/menubarHelpers';
-import { canUseGlobalOverviewInToday } from '../services/todayWorkbench';
+import {
+  canUseGlobalOverviewInToday,
+  resolveTodayHeroMode,
+} from '../services/todayWorkbench';
 
 interface TodayBriefingPaneProps {
   data: TodayBriefingData | null;
@@ -616,11 +619,17 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
     );
   };
 
-  // 全宽双列指挥台 Hero 卡片
+  // 全宽双列指挥台 Hero 卡片（显式区分 global-ready / global-loading / single-account 三态）
   const renderWideHeroCard = () => {
-    const metrics = allowGlobalOverview && globalSnapshot
+    const heroMode = resolveTodayHeroMode(accountId, Boolean(globalOverview));
+    const isGlobalScope = heroMode !== 'single-account';
+    const metrics: Array<{ label: string; value: number | string; tone: string }> = isGlobalScope
       ? [
-          { label: '收件未读', value: globalSnapshot.unreadCount, tone: 'text-zinc-900' },
+          {
+            label: '收件未读',
+            value: globalSnapshot ? globalSnapshot.unreadCount : '—',
+            tone: 'text-zinc-900',
+          },
           { label: '待你行动', value: actionMsgs.length, tone: 'text-blue-700' },
           { label: '超期跟进', value: waitingItems.length, tone: 'text-rose-600' },
           { label: '已折叠', value: foldedCount, tone: 'text-zinc-500' },
@@ -636,7 +645,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
       <div className="rounded-3xl border border-indigo-500/14 bg-gradient-to-br from-indigo-50/75 via-white/92 to-blue-50/55 p-5 shadow-xs">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 flex-1">
-            {globalOverview ? (
+            {heroMode === 'global-ready' && globalOverview ? (
               <>
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-indigo-600" />
@@ -694,6 +703,48 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     ))}
                   </ul>
                 )}
+              </>
+            ) : heroMode === 'global-loading' ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-indigo-600" />
+                  <span className="text-[12px] font-semibold text-zinc-800">收件箱全局态势</span>
+                  <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600">
+                    {refreshingOverview ? '刷新中…' : '同步中 / 暂未加载'}
+                  </span>
+                  {onRefreshOverview && (
+                    <button
+                      type="button"
+                      disabled={refreshingOverview}
+                      onClick={onRefreshOverview}
+                      title="重新拉取或刷新全局 AI 概览"
+                      aria-label="刷新全局 AI 概览"
+                      className="inline-flex h-6 items-center gap-1 rounded-lg border border-black/[0.06] bg-white/80 px-2 text-[10.5px] font-medium text-zinc-600 transition hover:bg-white hover:text-zinc-900 disabled:opacity-45"
+                    >
+                      {refreshingOverview ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-2.5 w-2.5" />
+                      )}
+                      <span>刷新概览</span>
+                    </button>
+                  )}
+                </div>
+                <p className="mt-2 text-[14.5px] leading-relaxed font-medium text-zinc-800">
+                  当前有{' '}
+                  <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-semibold text-blue-700">
+                    {actionMsgs.length} 项待你行动
+                  </span>
+                  、{' '}
+                  <span className="rounded bg-rose-500/10 px-1.5 py-0.5 font-semibold text-rose-700">
+                    {waitingItems.length} 项超期等回复
+                  </span>
+                  ；已折叠{' '}
+                  <span className="font-semibold text-zinc-900">{foldedCount} 封</span> CC 与系统通知。
+                </p>
+                <p className="mt-1 text-[11.5px] text-zinc-500">
+                  正在同步跨账号 AI 全局概览与未读计数，已先展示本地实时统计。
+                </p>
               </>
             ) : (
               <>

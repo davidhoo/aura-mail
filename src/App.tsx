@@ -70,6 +70,7 @@ import {
 import { contactSearchRequest } from './services/contactSearch';
 import {
   canUseGlobalOverviewInToday,
+  resolveTodayNextActionKind,
   shouldExitTodayReadingOnEscape,
   shouldUseWideTodayWorkbench,
 } from './services/todayWorkbench';
@@ -2335,22 +2336,28 @@ export function App() {
   // 严守 Draft-Only：今日聚焦行动建议仅打开阅读或草稿撰写弹窗，绝不自动外发
   const handleTriggerTodayNextAction = useCallback(
     async (item: MenuBarActionItem) => {
-      if (item.actionType === 'archive_noise') {
+      const targetId = (item.messageId ?? '').trim();
+      const waitItem = targetId
+        ? todayBriefing?.waitingItems.find((w) => w.message.id === targetId)
+        : undefined;
+      const kind = resolveTodayNextActionKind({
+        actionType: item.actionType,
+        hasMessageId: Boolean(targetId),
+        hasMatchedWaitingItem: Boolean(waitItem),
+      });
+
+      if (kind === 'archive_noise') {
         const ids = item.noiseMessageIds ?? [];
         if (ids.length > 0) {
           await handleArchiveGroup(ids);
         }
         return;
       }
-      const targetId = (item.messageId ?? '').trim();
-      if (!targetId) return;
+      if (kind === 'noop') return;
 
-      if (item.actionType === 'followup') {
-        const waitItem = todayBriefing?.waitingItems.find((w) => w.message.id === targetId);
-        if (waitItem) {
-          handleComposeFollowUp(waitItem);
-          return;
-        }
+      if (kind === 'compose_followup' && waitItem) {
+        handleComposeFollowUp(waitItem);
+        return;
       }
 
       const localSummary =
@@ -2359,11 +2366,15 @@ export function App() {
         todayBriefing?.noiseGroups.flatMap((g) => g.messages).find((m) => m.id === targetId) ??
         null;
 
-      if (item.actionType === 'review') {
+      if (kind === 'open_message') {
+        // followup 未命中 waitingItems 时保守降级为打开原邮件，严禁误给发件人自己起草 Re: 回复
         if (localSummary) {
           await loadMessageDetail(localSummary);
         } else {
           await openMessageFromNotification(targetId);
+        }
+        if (item.actionType === 'followup') {
+          showToast('该跟进项状态已更新，已为您打开原邮件查看');
         }
         return;
       }
@@ -2463,6 +2474,7 @@ export function App() {
             hasBlockingOverlay: false,
             checkedCount: 0,
             hasSearchQuery: false,
+            defaultPrevented: e.defaultPrevented,
           })
         ) {
           handleExitTodayReading();
