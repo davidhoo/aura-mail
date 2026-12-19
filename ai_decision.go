@@ -784,6 +784,8 @@ func (s *MailService) triggerAutoDecisionAsync(accountID string) {
 		defer cancel()
 		if res, err := s.analyzeMessagesSystemOneBounded(ctx, accountID, nil, false, autoDecisionConsecutiveFailureLimit); err == nil && len(res) > 0 {
 			_ = MailUpdated.Broadcast("ai-decision")
+			s.notifyMenuBarSync()
+			s.triggerAutoMenuBarOverviewAsync()
 		}
 	}()
 }

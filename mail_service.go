@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"image/png"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -74,10 +75,22 @@ type MailService struct {
 	easFolderSyncMu      sync.Mutex // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
 	pushMu               sync.RWMutex
 	pushWorkers          map[string]*pushWorkerHandle
-	bgStopCh             chan struct{}
-	bgStarted            bool
-	desktopReady         atomic.Bool
-	notificationClicks   notificationClickBridge
+	bgStopCh                chan struct{}
+	bgStarted               bool
+	bgPollMu                sync.Mutex // 串行化后台轮询与手动立即同步，避免重复计数
+	desktopReady            atomic.Bool
+	notificationClicks      notificationClickBridge
+	mainWindowCommands      mainWindowCommandBridge
+	menuBarHookMu           sync.RWMutex
+	menuBarSyncHook         func()
+	menuBarOpenMainHook     func(action, messageID string)
+	menuBarHideHook         func()
+	menuBarOverviewMu       sync.Mutex // 统一串行化手动与自动 AI 概览刷新，避免后写覆盖先写
+	menuBarOverviewAutoMu   sync.Mutex
+	menuBarOverviewLastAuto time.Time
+	menuBarBadParseFP       string    // 最近一次返回非法 JSON 的指纹（短时负缓存防重复消耗 Token）
+	menuBarBadParseUntil    time.Time // 非法 JSON 负缓存到期时间
+	menuBarNowFn            func() time.Time
 }
 
 func newMailService() *MailService {
@@ -138,7 +151,7 @@ func formatDockBadgeLabel(unread int) string {
 	return strconv.Itoa(unread)
 }
 
-// RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点。
+// RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点，并联动更新顶部菜单栏徽标。
 func (s *MailService) RefreshDockBadge() {
 	if !s.desktopReady.Load() {
 		return
@@ -149,6 +162,90 @@ func (s *MailService) RefreshDockBadge() {
 	}
 	label := formatDockBadgeLabel(store.GetInboxUnreadCount())
 	mygo.App.Dock.SetBadge(label)
+	s.notifyMenuBarSync()
+}
+
+// setMenuBarHooks 由桌面宿主（menubar.go）在应用就绪后注入菜单栏控制回调。
+func (s *MailService) setMenuBarHooks(syncFn func(), openMainFn func(action, messageID string), hideFn func()) {
+	s.menuBarHookMu.Lock()
+	s.menuBarSyncHook = syncFn
+	s.menuBarOpenMainHook = openMainFn
+	s.menuBarHideHook = hideFn
+	s.menuBarHookMu.Unlock()
+}
+
+func (s *MailService) notifyMenuBarSync() {
+	s.menuBarHookMu.RLock()
+	fn := s.menuBarSyncHook
+	s.menuBarHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// GetMenuBarSettings 返回 macOS 顶部菜单栏与后台常驻偏好。
+func (s *MailService) GetMenuBarSettings() (MenuBarSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return MenuBarSettings{}, err
+	}
+	settings := store.GetMenuBarSettings()
+	if s.desktopReady.Load() {
+		settings.OpenAtLogin = mygo.App.OpenAtLogin()
+	}
+	return settings, nil
+}
+
+// UpdateMenuBarSettings 更新 macOS 顶部菜单栏与后台常驻偏好，并立即刷新状态栏图标与徽标。
+func (s *MailService) UpdateMenuBarSettings(settings MenuBarSettings) (MenuBarSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return MenuBarSettings{}, err
+	}
+	saved, err := store.SaveMenuBarSettings(settings)
+	if err != nil {
+		return MenuBarSettings{}, err
+	}
+	if s.desktopReady.Load() {
+		if loginErr := mygo.App.SetOpenAtLogin(saved.OpenAtLogin); loginErr != nil {
+			// 未打包开发态下系统登录项可能不可用，记录但不阻断其余菜单栏设置生效
+			log.Printf("menubar: 同步开机自启设置失败（已保留其余偏好）: %v", loginErr)
+		}
+		saved.OpenAtLogin = mygo.App.OpenAtLogin()
+	}
+	s.notifyMenuBarSync()
+	return saved, nil
+}
+
+// OpenMainWindowFromMenuBar 供菜单栏面板隐藏 Popover、唤醒主窗口并派发目标动作。
+func (s *MailService) OpenMainWindowFromMenuBar(action, messageID string) {
+	s.menuBarHookMu.RLock()
+	fn := s.menuBarOpenMainHook
+	s.menuBarHookMu.RUnlock()
+	if fn != nil {
+		fn(strings.TrimSpace(action), strings.TrimSpace(messageID))
+	}
+}
+
+// TriggerBackgroundSyncNow 立即执行一轮轻量增量同步并刷新菜单栏状态与角标。
+func (s *MailService) TriggerBackgroundSyncNow() {
+	store, err := s.ensureStore()
+	if err != nil {
+		return
+	}
+	s.runBackgroundPollOnce(store.GetSyncSettings())
+	s.notifyMenuBarSync()
+	_ = MenuBarUpdated.Broadcast("manual-sync")
+}
+
+// HideMenuBarPanel 供菜单栏面板在按 Esc 等场景下收起 Popover。
+func (s *MailService) HideMenuBarPanel() {
+	s.menuBarHookMu.RLock()
+	fn := s.menuBarHideHook
+	s.menuBarHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // notifyNewMessages 统一发出新邮件系统通知并触发 Dock 红点更新与轻跳提示。
@@ -355,6 +452,10 @@ func (s *MailService) StartBackgroundSync() {
 }
 
 func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
+	if !s.bgPollMu.TryLock() {
+		return
+	}
+	defer s.bgPollMu.Unlock()
 	store, err := s.ensureStore()
 	if err != nil {
 		return
@@ -449,6 +550,7 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			seenAcc[m.AccountID] = struct{}{}
 			s.triggerAutoDecisionAsync(m.AccountID)
 		}
+		s.triggerAutoMenuBarOverviewAsync()
 	} else {
 		if healedAny {
 			// 本轮无新邮件但自愈修正了历史未读数：通知前端刷新侧边栏角标
@@ -4522,8 +4624,63 @@ func (s *MailService) SetLocalArchived(messageID string, archived bool) error {
 		} else {
 			store.AdjustFolderUnreadDelta(prev.FolderID, 1)
 		}
-		s.RefreshDockBadge()
+		if s.desktopReady.Load() {
+			s.RefreshDockBadge()
+		} else {
+			s.notifyMenuBarSync()
+		}
+	} else {
+		s.notifyMenuBarSync()
 	}
+	_ = MailUpdated.Broadcast("local-triage")
+	return nil
+}
+
+// BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。
+func (s *MailService) BatchSetLocalArchived(messageIDs []string, archived bool) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(messageIDs))
+	unreadDeltas := make(map[string]int)
+	changed := false
+	for _, rawID := range messageIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		prev, prevErr := store.GetMessageSummary(id)
+		if err := store.SetLocalArchived(id, archived); err != nil {
+			return err
+		}
+		changed = true
+		if prevErr == nil && !prev.IsRead && prev.LocalArchived != archived {
+			if archived {
+				unreadDeltas[prev.FolderID]--
+			} else {
+				unreadDeltas[prev.FolderID]++
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	for folderID, delta := range unreadDeltas {
+		if delta != 0 {
+			store.AdjustFolderUnreadDelta(folderID, delta)
+		}
+	}
+	if len(unreadDeltas) > 0 && s.desktopReady.Load() {
+		s.RefreshDockBadge()
+	} else {
+		s.notifyMenuBarSync()
+	}
+	_ = MailUpdated.Broadcast("local-triage")
 	return nil
 }
 
@@ -4532,7 +4689,12 @@ func (s *MailService) SetLocalSnoozed(messageID string, until string) error {
 	if err != nil {
 		return err
 	}
-	return store.SetLocalSnoozed(messageID, until)
+	if err := store.SetLocalSnoozed(messageID, until); err != nil {
+		return err
+	}
+	s.notifyMenuBarSync()
+	_ = MailUpdated.Broadcast("local-triage")
+	return nil
 }
 
 func (s *MailService) MarkLocalRead(messageID string, isRead bool) error {

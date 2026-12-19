@@ -1132,6 +1132,7 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	if len(arrived) > 0 {
 		_ = MailUpdated.Broadcast("imap-idle")
 		s.triggerAutoDecisionAsync(acc.ID)
+		s.triggerAutoMenuBarOverviewAsync()
 		s.notifyNewMessages(arrived, true)
 	} else {
 		s.RefreshDockBadge()

@@ -408,6 +408,13 @@ export interface MailTranslation {
   model?: string;
 }
 
+/** MainWindowCommandPayload 描述菜单栏面板向主窗口派发的唤醒与导航指令。 */
+export interface MainWindowCommandPayload {
+  /** focus-today | open-message | reply-message | followup-message | compose | open-settings */
+  action: string;
+  messageId?: string;
+}
+
 /** MeetingInfo 保存从 Exchange 会议邀请邮件解析出的结构化日程信息。 */
 export interface MeetingInfo {
   /** request | cancellation | response | update */
@@ -421,6 +428,65 @@ export interface MeetingInfo {
   responseRequested?: boolean;
   /** accepted | tentative | declined | none */
   userResponse?: string;
+}
+
+/** MenuBarActionItem 表示菜单栏面板中的一条「下一步行动建议」。 */
+export interface MenuBarActionItem {
+  id: string;
+  messageId?: string;
+  accountId?: string;
+  /** reply | review | followup | archive_noise */
+  actionType: string;
+  title: string;
+  reason: string;
+  senderName?: string;
+  /** high | medium | low */
+  priority: string;
+  waitingHours?: number;
+  suggestedAction: string;
+  noiseMessageIds?: string[];
+}
+
+/** MenuBarOverview 表示经指纹缓存的 AI 宏观概览（或本地规则降级概览）。 */
+export interface MenuBarOverview {
+  headline: string;
+  bullets: string[];
+  nextActions: MenuBarActionItem[];
+  /** ai | fallback | empty */
+  source: string;
+  fingerprint: string;
+  generatedAt: number;
+  stale: boolean;
+}
+
+/** MenuBarSettings 控制 macOS 顶部菜单栏图标、数字徽标与后台常驻行为。 */
+export interface MenuBarSettings {
+  enabled: boolean;
+  /** action | unread | none */
+  badgeMode: string;
+  /** 关闭主窗口时是否隐藏到菜单栏常驻 */
+  closeToMenuBar: boolean;
+  /** 新邮件变化时是否自动节流刷新 AI 概览 */
+  autoOverviewOnSync: boolean;
+  /** 是否开机自动启动 */
+  openAtLogin: boolean;
+}
+
+/** MenuBarSnapshot 汇总菜单栏面板所需的瞬时快照（0ms 纯本地组装，绝不同步请求网络）。 */
+export interface MenuBarSnapshot {
+  unreadCount: number;
+  actionCount: number;
+  waitingCount: number;
+  noiseCount: number;
+  unanalyzedCount: number;
+  accountCount: number;
+  lastSyncAt: number;
+  aiEnabled: boolean;
+  llmConfigured: boolean;
+  aiUnavailable?: AIUnavailableState;
+  badgeMode: string;
+  overview: MenuBarOverview;
+  generatedAt: number;
 }
 
 /** MessageAIMeta 保存单封邮件在本地 SQLite 中持久化的双层 AI 推理结果。 */
@@ -814,6 +880,8 @@ export const MailService = {
   analyzeMessagesSystemOne: bind<[string, string[], boolean], Record<string, MessageAIMeta>>("MailService.AnalyzeMessagesSystemOne", (accountID: string, messageIDs: string[], force: boolean) => [accountID, messageIDs, force]),
   /** BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。 */
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
+  /** BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。 */
+  batchSetLocalArchived: bind<[string[], boolean], void>("MailService.BatchSetLocalArchived", (messageIDs: string[], archived: boolean) => [messageIDs, archived]),
   /** BatchSetRead 批量标记邮件为已读或未读。 */
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
@@ -860,6 +928,13 @@ export const MailService = {
   getCacheStats: bind<[], CacheStats>("MailService.GetCacheStats", () => []),
   /** GetCachedMailTranslation 返回本次运行里已经得到的译文。没有记录时返回空结果，绝不调用模型。 */
   getCachedMailTranslation: bind<[string], MailTranslation>("MailService.GetCachedMailTranslation", (messageID: string) => [messageID]),
+  /** GetMenuBarSettings 返回 macOS 顶部菜单栏与后台常驻偏好。 */
+  getMenuBarSettings: bind<[], MenuBarSettings>("MailService.GetMenuBarSettings", () => []),
+  /**
+   * GetMenuBarSnapshot 纯本地 0ms 组装菜单栏面板快照（绝不同步请求外部网络）。
+   * 若 AI 概览缓存已过期且允许自动更新，则在后台异步触发节流刷新。
+   */
+  getMenuBarSnapshot: bind<[], MenuBarSnapshot>("MailService.GetMenuBarSnapshot", () => []),
   /** GetMessageDetail 获取邮件完整详情：命中本地 L2 缓存则秒开，未命中则按需拉取正文与附件清单，并解析 cid: 内嵌图片与同主题会话脉络。 */
   getMessageDetail: bind<[string], MessageDetail>("MailService.GetMessageDetail", (messageID: string) => [messageID]),
   /** GetOofSettings 读取账号在 Exchange 服务器上的外出自动回复配置（内网 EWS / 外网 EAS 双通道）。 */
@@ -870,6 +945,8 @@ export const MailService = {
   getSyncSettings: bind<[], SyncSettings>("MailService.GetSyncSettings", () => []),
   /** GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。 */
   getTodayBriefing: bind<[string], TodayBriefingData>("MailService.GetTodayBriefing", (accountID: string) => [accountID]),
+  /** HideMenuBarPanel 供菜单栏面板在按 Esc 等场景下收起 Popover。 */
+  hideMenuBarPanel: bind<[], void>("MailService.HideMenuBarPanel", () => []),
   /** InspectLocalFiles 读取本地文件元信息并校验单文件与总大小上限。 */
   inspectLocalFiles: bind<[string[]], OutgoingAttachment[]>("MailService.InspectLocalFiles", (paths: string[]) => [paths]),
   /** ListAccounts 返回本地已接入的所有邮箱账号（不含任何敏感凭据，并附带双通道实时路由状态）。 */
@@ -891,6 +968,8 @@ export const MailService = {
   loginExchangeGraphOAuth: bind<[GraphOAuthLoginInput], Account>("MailService.LoginExchangeGraphOAuth", (input: GraphOAuthLoginInput) => [input]),
   /** LoginIMAPOAuth 用浏览器完成 Gmail 或 Outlook 的 IMAP / SMTP 授权，两端都验证通过才创建账号。 */
   loginIMAPOAuth: bind<[IMAPOAuthLoginInput], Account>("MailService.LoginIMAPOAuth", (input: IMAPOAuthLoginInput) => [input]),
+  /** MainWindowCommandReady 由主窗口前端挂载完成后调用，取出暂存的菜单栏唤醒指令。 */
+  mainWindowCommandReady: bind<[], MainWindowCommandPayload | null>("MailService.MainWindowCommandReady", () => []),
   markLocalRead: bind<[string, boolean], void>("MailService.MarkLocalRead", (messageID: string, isRead: boolean) => [messageID, isRead]),
   /** MoveMessages 将单封或批量邮件移动到同账号下的目标文件夹（支持拖拽归类与右键移动）。 */
   moveMessages: bind<[MoveMessagesInput], number>("MailService.MoveMessages", (input: MoveMessagesInput) => [input]),
@@ -900,14 +979,22 @@ export const MailService = {
   openAttachment: bind<[string], AttachmentMeta>("MailService.OpenAttachment", (attachmentID: string) => [attachmentID]),
   /** OpenExternalURL 使用系统默认浏览器打开安全的 HTTP/HTTPS 链接（例如 Graph Explorer 或 Entra 应用配置指引）。 */
   openExternalURL: bind<[string], void>("MailService.OpenExternalURL", (rawURL: string) => [rawURL]),
+  /** OpenMainWindowFromMenuBar 供菜单栏面板隐藏 Popover、唤醒主窗口并派发目标动作。 */
+  openMainWindowFromMenuBar: bind<[string, string], void>("MailService.OpenMainWindowFromMenuBar", (action: string, messageID: string) => [action, messageID]),
   /** OpenServerDraft 将服务器「草稿箱」中的一封远端草稿拉取正文并转换为可编辑的 LocalDraft，支持在撰写窗口直接续写并原地回写服务器。 */
   openServerDraft: bind<[string], LocalDraft>("MailService.OpenServerDraft", (messageID: string) => [messageID]),
   /** PickAttachments 打开 macOS 原生文件选择面板选取待发送邮件的本地附件。 */
   pickAttachments: bind<[], OutgoingAttachment[]>("MailService.PickAttachments", () => []),
   /** PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。 */
   printMailHTML: bind<[string, string], void>("MailService.PrintMailHTML", (title: string, htmlContent: string) => [title, htmlContent]),
-  /** RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点。 */
+  /** RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点，并联动更新顶部菜单栏徽标。 */
   refreshDockBadge: bind<[], void>("MailService.RefreshDockBadge", () => []),
+  /**
+   * RefreshMenuBarOverview 生成并缓存菜单栏 AI 宏观概览（与自动刷新共用单飞锁，避免后写覆盖先写）。
+   * - 非 force 且缓存指纹一致时直接复用缓存；
+   * - 未配置 LLM、AI 关闭或发生错误/退避时优雅降级为本地规则概览（不向面板抛出硬错误）。
+   */
+  refreshMenuBarOverview: bind<[boolean], MenuBarSnapshot>("MailService.RefreshMenuBarOverview", (force: boolean) => [force]),
   /** RemoveAccount 仅移除本机账号记录、本地缓存与钥匙串凭据，绝不触碰服务器。 */
   removeAccount: bind<[string], void>("MailService.RemoveAccount", (accountID: string) => [accountID]),
   /** RenameFolder 重命名自定义文件夹并同步至服务器（禁止重命名收件箱/已发送等系统默认目录）。 */
@@ -964,12 +1051,17 @@ export const MailService = {
    * TranslateMessage 用当前已配置的阅读与写信助手，把主题和可读正文译成简体中文。
    * 源语言由模型判断。译文只留在本次运行的内存里，不写回服务器，也不改列表里的原主题。
    * 已经是简体中文时不请求模型。force 为 true 时忽略旧译文并重新翻译；失败不会覆盖上一次完整译文。
+   * 富文本只翻译可见文本节点，再填回原来的 HTML，不把整封 HTML 交给模型重写。
    */
   translateMessage: bind<[string, boolean], MailTranslation>("MailService.TranslateMessage", (messageID: string, force: boolean) => [messageID, force]),
+  /** TriggerBackgroundSyncNow 立即执行一轮轻量增量同步并刷新菜单栏状态与角标。 */
+  triggerBackgroundSyncNow: bind<[], void>("MailService.TriggerBackgroundSyncNow", () => []),
   /** UpdateAccountCredential 在不删号的情况下更新账号存储在 macOS 钥匙串中的 Token 或密码并验证连通性。 */
   updateAccountCredential: bind<[UpdateAccountCredentialInput], Account>("MailService.UpdateAccountCredential", (input: UpdateAccountCredentialInput) => [input]),
   /** UpdateAccountProfile 修改账号别名、发件人展示姓名、邮件签名以及是否锁定只读保护模式。 */
   updateAccountProfile: bind<[UpdateAccountProfileInput], Account>("MailService.UpdateAccountProfile", (input: UpdateAccountProfileInput) => [input]),
+  /** UpdateMenuBarSettings 更新 macOS 顶部菜单栏与后台常驻偏好，并立即刷新状态栏图标与徽标。 */
+  updateMenuBarSettings: bind<[MenuBarSettings], MenuBarSettings>("MailService.UpdateMenuBarSettings", (settings: MenuBarSettings) => [settings]),
   /** UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。 */
   updateMessageCategories: bind<[string, string[]], string[]>("MailService.UpdateMessageCategories", (messageID: string, categories: string[]) => [messageID, categories]),
   /** UpdateSyncPolicy 调整账号的滑动同步时间窗与本地正文 LRU 缓存上限。 */
@@ -1008,6 +1100,10 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
+  /** MenuBarUpdated 在菜单栏快照或概览变化时通知面板前端刷新。 */
+  menubarUpdated: event<string>("menubar:updated"),
+  /** MainWindowCommand 由菜单栏面板向主窗口派发唤醒与导航指令。 */
+  appCommand: event<MainWindowCommandPayload>("app:command"),
   /** NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。 */
   mailNotificationClick: event<string>("mail:notification-click"),
   /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */

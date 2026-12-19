@@ -172,6 +172,64 @@ type SyncSettings struct {
 	EnableNotifications bool `json:"enableNotifications"`
 }
 
+// MenuBarSettings 控制 macOS 顶部菜单栏图标、数字徽标与后台常驻行为。
+type MenuBarSettings struct {
+	Enabled            bool   `json:"enabled"`
+	BadgeMode          string `json:"badgeMode"`          // action | unread | none
+	CloseToMenuBar     bool   `json:"closeToMenuBar"`     // 关闭主窗口时是否隐藏到菜单栏常驻
+	AutoOverviewOnSync bool   `json:"autoOverviewOnSync"` // 新邮件变化时是否自动节流刷新 AI 概览
+	OpenAtLogin        bool   `json:"openAtLogin"`        // 是否开机自动启动
+}
+
+// MenuBarActionItem 表示菜单栏面板中的一条「下一步行动建议」。
+type MenuBarActionItem struct {
+	ID              string   `json:"id"`
+	MessageID       string   `json:"messageId,omitempty"`
+	AccountID       string   `json:"accountId,omitempty"`
+	ActionType      string   `json:"actionType"` // reply | review | followup | archive_noise
+	Title           string   `json:"title"`
+	Reason          string   `json:"reason"`
+	SenderName      string   `json:"senderName,omitempty"`
+	Priority        string   `json:"priority"` // high | medium | low
+	WaitingHours    int      `json:"waitingHours,omitempty"`
+	SuggestedAction string   `json:"suggestedAction"`
+	NoiseMessageIDs []string `json:"noiseMessageIds,omitempty"`
+}
+
+// MenuBarOverview 表示经指纹缓存的 AI 宏观概览（或本地规则降级概览）。
+type MenuBarOverview struct {
+	Headline    string              `json:"headline"`
+	Bullets     []string            `json:"bullets"`
+	NextActions []MenuBarActionItem `json:"nextActions"`
+	Source      string              `json:"source"` // ai | fallback | empty
+	Fingerprint string              `json:"fingerprint"`
+	GeneratedAt int64               `json:"generatedAt"`
+	Stale       bool                `json:"stale"`
+}
+
+// MenuBarSnapshot 汇总菜单栏面板所需的瞬时快照（0ms 纯本地组装，绝不同步请求网络）。
+type MenuBarSnapshot struct {
+	UnreadCount     int                 `json:"unreadCount"`
+	ActionCount     int                 `json:"actionCount"`
+	WaitingCount    int                 `json:"waitingCount"`
+	NoiseCount      int                 `json:"noiseCount"`
+	UnanalyzedCount int                 `json:"unanalyzedCount"`
+	AccountCount    int                 `json:"accountCount"`
+	LastSyncAt      int64               `json:"lastSyncAt"`
+	AIEnabled       bool                `json:"aiEnabled"`
+	LLMConfigured   bool                `json:"llmConfigured"`
+	AIUnavailable   *AIUnavailableState `json:"aiUnavailable,omitempty"`
+	BadgeMode       string              `json:"badgeMode"`
+	Overview        MenuBarOverview     `json:"overview"`
+	GeneratedAt     int64               `json:"generatedAt"`
+}
+
+// MainWindowCommandPayload 描述菜单栏面板向主窗口派发的唤醒与导航指令。
+type MainWindowCommandPayload struct {
+	Action    string `json:"action"` // focus-today | open-message | reply-message | followup-message | compose | open-settings
+	MessageID string `json:"messageId,omitempty"`
+}
+
 // ContactSuggestion 表示收件人自动补全候选联系人（合并本地往来记录与服务器通讯录）。
 type ContactSuggestion struct {
 	Name      string `json:"name"`

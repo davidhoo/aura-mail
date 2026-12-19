@@ -33,7 +33,12 @@ import {
   LocalDraft,
   MailService,
   MailTranslation,
+  MainWindowCommandPayload,
   MeetingInfo,
+  MenuBarActionItem,
+  MenuBarOverview,
+  MenuBarSettings,
+  MenuBarSnapshot,
   MessageLocation,
   MessageAIMeta,
   MessageDetail,
@@ -92,7 +97,12 @@ export type {
   InlineAttachmentInput,
   LocalDraft,
   MailTranslation,
+  MainWindowCommandPayload,
   MeetingInfo,
+  MenuBarActionItem,
+  MenuBarOverview,
+  MenuBarSettings,
+  MenuBarSnapshot,
   MessageLocation,
   MessageAIMeta,
   MessageDetail,
@@ -482,6 +492,11 @@ export const mailClient = {
     return MailService.setLocalArchived(messageId, archived);
   },
 
+  async batchSetLocalArchived(messageIds: string[], archived: boolean): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.batchSetLocalArchived(messageIds, archived);
+  },
+
   async setLocalSnoozed(messageId: string, until: string): Promise<void> {
     if (!isMyGo()) return;
     return MailService.setLocalSnoozed(messageId, until);
@@ -609,6 +624,87 @@ export const mailClient = {
   onAIUnavailable(listener: (state: AIUnavailableState | null) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.aiUnavailable.on(listener);
+  },
+
+  async getMenuBarSnapshot(): Promise<MenuBarSnapshot> {
+    if (!isMyGo()) {
+      return {
+        unreadCount: 0,
+        actionCount: 0,
+        waitingCount: 0,
+        noiseCount: 0,
+        unanalyzedCount: 0,
+        accountCount: 0,
+        lastSyncAt: 0,
+        aiEnabled: false,
+        llmConfigured: false,
+        badgeMode: 'action',
+        overview: {
+          headline: '仅支持在桌面客户端中读取实时邮件概览。',
+          bullets: [],
+          nextActions: [],
+          source: 'empty',
+          fingerprint: '',
+          generatedAt: Date.now(),
+          stale: false,
+        },
+        generatedAt: Date.now(),
+      };
+    }
+    return MailService.getMenuBarSnapshot();
+  },
+
+  async refreshMenuBarOverview(force = false): Promise<MenuBarSnapshot> {
+    if (!isMyGo()) return mailClient.getMenuBarSnapshot();
+    return MailService.refreshMenuBarOverview(force);
+  },
+
+  async getMenuBarSettings(): Promise<MenuBarSettings> {
+    if (!isMyGo()) {
+      return {
+        enabled: true,
+        badgeMode: 'action',
+        closeToMenuBar: true,
+        autoOverviewOnSync: true,
+        openAtLogin: false,
+      };
+    }
+    return MailService.getMenuBarSettings();
+  },
+
+  async updateMenuBarSettings(settings: MenuBarSettings): Promise<MenuBarSettings> {
+    if (!isMyGo()) return settings;
+    return MailService.updateMenuBarSettings(settings);
+  },
+
+  async openMainWindowFromMenuBar(action: string, messageId = ''): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.openMainWindowFromMenuBar(action, messageId);
+  },
+
+  async hideMenuBarPanel(): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.hideMenuBarPanel();
+  },
+
+  async triggerBackgroundSyncNow(): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.triggerBackgroundSyncNow();
+  },
+
+  async mainWindowCommandReady(): Promise<MainWindowCommandPayload | null> {
+    if (!isMyGo()) return null;
+    return MailService.mainWindowCommandReady();
+  },
+
+  onMenuBarUpdated(listener: (reason: string) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.menubarUpdated.on(listener);
+  },
+
+  onMainWindowCommand(listener: (cmd: MainWindowCommandPayload) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.appCommand.on(listener);
   },
 };
 

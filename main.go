@@ -135,6 +135,7 @@ func main() {
 	mygo.Bind(newUpdaterService())
 
 	var mainWin atomic.Pointer[mygo.Window]
+	var quitting atomic.Bool
 	bringMainWindowToFront := func() {
 		win := mainWin.Load()
 		if win == nil || win.IsDestroyed() {
@@ -147,6 +148,22 @@ func main() {
 		win.Show()
 		win.Focus()
 	}
+	menuBar := newMenuBarController(mailService, &mainWin, bringMainWindowToFront)
+
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		quitting.Store(true)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		quitting.Store(false)
+	})
+	mygo.App.OnQuit(func() {
+		menuBar.destroy()
+	})
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		if !hasVisibleWindows {
+			bringMainWindowToFront()
+		}
+	})
 	mygo.App.OnNotificationClick(func(id string) {
 		bringMainWindowToFront()
 		messageID, ok := parseNotificationClickMessageID(id)
@@ -165,6 +182,22 @@ func main() {
 
 		win := mygo.NewWindow(buildMainWindowOptions())
 		mainWin.Store(win)
+		win.OnClose(func(e *mygo.CloseEvent) {
+			settings, err := mailService.GetMenuBarSettings()
+			if err != nil {
+				settings = defaultMenuBarSettings()
+			}
+			switch decideMainWindowCloseAction(quitting.Load(), settings) {
+			case mainWindowCloseHide:
+				e.PreventDefault()
+				win.Hide()
+			case mainWindowCloseQuit:
+				// 交由标准退出流程（OnBeforeQuit -> 关闭窗口 -> OnQuit -> 退出进程），
+				// 既彻底退出不留无法唤回的进程，又防止退出被取消时窗口已被提前销毁。
+				e.PreventDefault()
+				mygo.App.Quit()
+			}
+		})
 
 		// 屏幕页面默认右键菜单：编辑区保留原生编辑项，非编辑区去掉浏览器式的返回/重新加载/检查元素
 		installNativeContextMenuPolicy(win.Page())
@@ -179,6 +212,7 @@ func main() {
 		})
 
 		mailService.EnableDesktopIntegration()
+		menuBar.init()
 		mailService.StartBackgroundSync()
 	})
 
