@@ -85,9 +85,9 @@ html.aura-surface-menubar #root {
 
 .menubar-shell {
   background:
-    radial-gradient(circle at 15% 0%, rgba(199, 210, 254, 0.28) 0%, transparent 46%),
-    radial-gradient(circle at 90% 100%, rgba(191, 219, 254, 0.22) 0%, transparent 42%),
-    rgba(248, 250, 253, 0.72);
+    radial-gradient(circle at 15% 0%, rgba(199, 210, 254, 0.24) 0%, transparent 46%),
+    radial-gradient(circle at 90% 100%, rgba(191, 219, 254, 0.18) 0%, transparent 42%),
+    rgba(248, 250, 253, 0.42);
 }
 
 /* MyGo 原生隐藏标题栏的拖拽区域与交互避让 */

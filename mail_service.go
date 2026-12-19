@@ -77,6 +77,7 @@ type MailService struct {
 	pushWorkers          map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
 	bgStarted               bool
+	bgPollMu                sync.Mutex // 串行化后台轮询与手动立即同步，避免重复计数
 	desktopReady            atomic.Bool
 	notificationClicks      notificationClickBridge
 	mainWindowCommands      mainWindowCommandBridge
@@ -84,9 +85,11 @@ type MailService struct {
 	menuBarSyncHook         func()
 	menuBarOpenMainHook     func(action, messageID string)
 	menuBarHideHook         func()
-	menuBarOverviewMu       sync.Mutex
+	menuBarOverviewMu       sync.Mutex // 统一串行化手动与自动 AI 概览刷新，避免后写覆盖先写
 	menuBarOverviewAutoMu   sync.Mutex
 	menuBarOverviewLastAuto time.Time
+	menuBarBadParseFP       string    // 最近一次返回非法 JSON 的指纹（短时负缓存防重复消耗 Token）
+	menuBarBadParseUntil    time.Time // 非法 JSON 负缓存到期时间
 	menuBarNowFn            func() time.Time
 }
 
@@ -449,6 +452,10 @@ func (s *MailService) StartBackgroundSync() {
 }
 
 func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
+	if !s.bgPollMu.TryLock() {
+		return
+	}
+	defer s.bgPollMu.Unlock()
 	store, err := s.ensureStore()
 	if err != nil {
 		return
@@ -4471,6 +4478,58 @@ func (s *MailService) SetLocalArchived(messageID string, archived bool) error {
 		} else {
 			store.AdjustFolderUnreadDelta(prev.FolderID, 1)
 		}
+		if s.desktopReady.Load() {
+			s.RefreshDockBadge()
+		} else {
+			s.notifyMenuBarSync()
+		}
+	} else {
+		s.notifyMenuBarSync()
+	}
+	_ = MailUpdated.Broadcast("local-triage")
+	return nil
+}
+
+// BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。
+func (s *MailService) BatchSetLocalArchived(messageIDs []string, archived bool) error {
+	store, err := s.ensureStore()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(messageIDs))
+	unreadDeltas := make(map[string]int)
+	changed := false
+	for _, rawID := range messageIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		prev, prevErr := store.GetMessageSummary(id)
+		if err := store.SetLocalArchived(id, archived); err != nil {
+			return err
+		}
+		changed = true
+		if prevErr == nil && !prev.IsRead && prev.LocalArchived != archived {
+			if archived {
+				unreadDeltas[prev.FolderID]--
+			} else {
+				unreadDeltas[prev.FolderID]++
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	for folderID, delta := range unreadDeltas {
+		if delta != 0 {
+			store.AdjustFolderUnreadDelta(folderID, delta)
+		}
+	}
+	if len(unreadDeltas) > 0 && s.desktopReady.Load() {
 		s.RefreshDockBadge()
 	} else {
 		s.notifyMenuBarSync()

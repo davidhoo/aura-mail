@@ -1498,9 +1498,7 @@ export function App() {
 
   const handleArchiveGroup = useCallback(
     async (messageIds: string[]) => {
-      for (const id of messageIds) {
-        await mailClient.setLocalArchived(id, true);
-      }
+      await mailClient.batchSetLocalArchived(messageIds, true);
       if (activeQueryRef.current.view !== 'archived') dismissSelection(messageIds, 'current');
       await refreshTodayBriefing();
       showToast(`已将 ${messageIds.length} 封折叠邮件归档（仅本地，服务器原邮件不变）`);

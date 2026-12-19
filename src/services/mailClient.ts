@@ -492,6 +492,11 @@ export const mailClient = {
     return MailService.setLocalArchived(messageId, archived);
   },
 
+  async batchSetLocalArchived(messageIds: string[], archived: boolean): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.batchSetLocalArchived(messageIds, archived);
+  },
+
   async setLocalSnoozed(messageId: string, until: string): Promise<void> {
     if (!isMyGo()) return;
     return MailService.setLocalSnoozed(messageId, until);

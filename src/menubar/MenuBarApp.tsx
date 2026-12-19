@@ -120,9 +120,7 @@ export function MenuBarApp() {
       if (ids.length === 0) return;
       setBusyActionId(item.id);
       try {
-        for (const id of ids) {
-          await mailClient.setLocalArchived(id, true);
-        }
+        await mailClient.batchSetLocalArchived(ids, true);
         await loadSnapshot();
         showToast(`已本地归档 ${ids.length} 封通知`);
       } catch {
@@ -192,6 +190,7 @@ export function MenuBarApp() {
             disabled={syncing}
             onClick={() => void handleSyncNow()}
             title="立即同步"
+            aria-label="立即同步"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-black/[0.06] hover:text-zinc-900 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin text-blue-600' : ''}`} />
@@ -200,6 +199,7 @@ export function MenuBarApp() {
             type="button"
             onClick={() => void mailClient.openMainWindowFromMenuBar('focus-today', '')}
             title="打开主窗口"
+            aria-label="打开主窗口"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-black/[0.06] hover:text-zinc-900"
           >
             <ExternalLink className="h-3.5 w-3.5" />
@@ -381,6 +381,7 @@ export function MenuBarApp() {
                                 disabled={busy}
                                 onClick={() => void handleArchiveSingle(item)}
                                 title="完成并本地归档"
+                                aria-label="完成并本地归档"
                                 className="flex h-6 w-6 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-500 transition hover:bg-emerald-50 hover:text-emerald-600"
                               >
                                 <Check className="h-3 w-3" />
@@ -390,6 +391,7 @@ export function MenuBarApp() {
                                 disabled={busy}
                                 onClick={() => void handleSnoozeSingle(item)}
                                 title="稍后 3 小时提醒"
+                                aria-label="稍后 3 小时提醒"
                                 className="flex h-6 w-6 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-500 transition hover:bg-amber-50 hover:text-amber-600"
                               >
                                 <Clock className="h-3 w-3" />
@@ -438,6 +440,7 @@ export function MenuBarApp() {
             type="button"
             onClick={() => void mailClient.openMainWindowFromMenuBar('open-settings', '')}
             title="打开设置"
+            aria-label="打开设置"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-black/[0.06] hover:text-zinc-900"
           >
             <Settings className="h-3.5 w-3.5" />

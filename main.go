@@ -153,6 +153,9 @@ func main() {
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
 		quitting.Store(true)
 	})
+	mygo.App.OnQuitCanceled(func() {
+		quitting.Store(false)
+	})
 	mygo.App.OnQuit(func() {
 		menuBar.destroy()
 	})
@@ -184,9 +187,15 @@ func main() {
 			if err != nil {
 				settings = defaultMenuBarSettings()
 			}
-			if shouldHideOnMainWindowClose(quitting.Load(), settings) {
+			switch decideMainWindowCloseAction(quitting.Load(), settings) {
+			case mainWindowCloseHide:
 				e.PreventDefault()
 				win.Hide()
+			case mainWindowCloseQuit:
+				// 交由标准退出流程（OnBeforeQuit -> 关闭窗口 -> OnQuit -> 退出进程），
+				// 既彻底退出不留无法唤回的进程，又防止退出被取消时窗口已被提前销毁。
+				e.PreventDefault()
+				mygo.App.Quit()
 			}
 		})
 

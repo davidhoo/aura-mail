@@ -879,6 +879,8 @@ export const MailService = {
   analyzeMessagesSystemOne: bind<[string, string[], boolean], Record<string, MessageAIMeta>>("MailService.AnalyzeMessagesSystemOne", (accountID: string, messageIDs: string[], force: boolean) => [accountID, messageIDs, force]),
   /** BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。 */
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
+  /** BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。 */
+  batchSetLocalArchived: bind<[string[], boolean], void>("MailService.BatchSetLocalArchived", (messageIDs: string[], archived: boolean) => [messageIDs, archived]),
   /** BatchSetRead 批量标记邮件为已读或未读。 */
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
@@ -987,7 +989,7 @@ export const MailService = {
   /** RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点，并联动更新顶部菜单栏徽标。 */
   refreshDockBadge: bind<[], void>("MailService.RefreshDockBadge", () => []),
   /**
-   * RefreshMenuBarOverview 生成并缓存菜单栏 AI 宏观概览。
+   * RefreshMenuBarOverview 生成并缓存菜单栏 AI 宏观概览（与自动刷新共用单飞锁，避免后写覆盖先写）。
    * - 非 force 且缓存指纹一致时直接复用缓存；
    * - 未配置 LLM、AI 关闭或发生错误/退避时优雅降级为本地规则概览（不向面板抛出硬错误）。
    */

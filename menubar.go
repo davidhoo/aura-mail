@@ -94,24 +94,42 @@ func computeMenuBarBadgeTitle(settings MenuBarSettings, aiEnabled bool, actionCo
 	return strconv.Itoa(count)
 }
 
+// mainWindowCloseAction 表示点击主窗口关闭按钮时的三态处置动作。
+type mainWindowCloseAction string
+
+const (
+	mainWindowCloseAllow mainWindowCloseAction = "allow" // 已进入退出流程，直接放行销毁窗口
+	mainWindowCloseHide  mainWindowCloseAction = "hide"  // 隐藏主窗口并常驻菜单栏继续后台同步
+	mainWindowCloseQuit  mainWindowCloseAction = "quit"  // 触发标准退出序列，避免留下无法唤回的僵尸进程
+)
+
+// decideMainWindowCloseAction 根据退出态与菜单栏常驻设置决定主窗口关闭动作。
+func decideMainWindowCloseAction(quitting bool, settings MenuBarSettings) mainWindowCloseAction {
+	if quitting {
+		return mainWindowCloseAllow
+	}
+	if settings.Enabled && settings.CloseToMenuBar {
+		return mainWindowCloseHide
+	}
+	return mainWindowCloseQuit
+}
+
 // shouldHideOnMainWindowClose 判断点击主窗口关闭按钮时是否改为隐藏常驻菜单栏。
 func shouldHideOnMainWindowClose(quitting bool, settings MenuBarSettings) bool {
-	if quitting {
-		return false
-	}
-	return settings.Enabled && settings.CloseToMenuBar
+	return decideMainWindowCloseAction(quitting, settings) == mainWindowCloseHide
 }
 
 // menuBarController 管理 macOS 顶部菜单栏图标（Tray）、原生 Popover（Flyout）与右键快捷菜单。
 type menuBarController struct {
-	mailService *MailService
-	mainWin     *atomic.Pointer[mygo.Window]
-	bringFront  func()
-	tray        *mygo.Tray
-	flyout      *mygo.Window
-	ctxMenu     *mygo.Menu
-	refreshMu   sync.Mutex
-	closed      atomic.Bool
+	mailService    *MailService
+	mainWin        *atomic.Pointer[mygo.Window]
+	bringFront     func()
+	tray           *mygo.Tray
+	flyout         *mygo.Window
+	ctxMenu        *mygo.Menu
+	refreshMu      sync.Mutex
+	refreshPending atomic.Bool
+	closed         atomic.Bool
 }
 
 func newMenuBarController(mailService *MailService, mainWin *atomic.Pointer[mygo.Window], bringFront func()) *menuBarController {
@@ -276,41 +294,54 @@ func (c *menuBarController) openMainWindow(action, messageID string) {
 	}
 }
 
+// drainRefreshLoop 串行执行菜单栏刷新，并在运行期间若收到新的脏标记则自动补跑，避免并发刷新被丢弃。
+func drainRefreshLoop(closed *atomic.Bool, mu *sync.Mutex, pending *atomic.Bool, run func()) bool {
+	if closed.Load() || !mu.TryLock() {
+		return false
+	}
+	defer mu.Unlock()
+	for !closed.Load() && pending.Swap(false) {
+		run()
+	}
+	return !closed.Load() && pending.Load()
+}
+
 func (c *menuBarController) refreshAsync() {
 	if c.closed.Load() || c.tray == nil {
 		return
 	}
+	c.refreshPending.Store(true)
 	go func() {
-		if !c.refreshMu.TryLock() {
-			return
-		}
-		defer c.refreshMu.Unlock()
+		needRetry := drainRefreshLoop(&c.closed, &c.refreshMu, &c.refreshPending, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		settings, err := c.mailService.GetMenuBarSettings()
-		if err != nil {
-			settings = defaultMenuBarSettings()
-		}
-		store, sErr := c.mailService.ensureStore()
-		if sErr != nil {
-			return
-		}
-		unread := store.GetInboxUnreadCount()
-		aiEnabled := store.GetAIConfig().Enabled
-		actionCount := 0
-		if aiEnabled {
-			if briefing, bErr := c.mailService.GetTodayBriefing(ctx, "all"); bErr == nil {
-				actionCount = len(briefing.ActionMessages)
+			settings, err := c.mailService.GetMenuBarSettings()
+			if err != nil {
+				settings = defaultMenuBarSettings()
 			}
-		}
+			store, sErr := c.mailService.ensureStore()
+			if sErr != nil {
+				return
+			}
+			unread := store.GetInboxUnreadCount()
+			aiEnabled := store.GetAIConfig().Enabled
+			actionCount := 0
+			if aiEnabled {
+				if briefing, bErr := c.mailService.GetTodayBriefing(ctx, "all"); bErr == nil {
+					actionCount = len(briefing.ActionMessages)
+				}
+			}
 
-		title := computeMenuBarBadgeTitle(settings, aiEnabled, actionCount, unread)
-		c.tray.SetVisible(settings.Enabled)
-		c.tray.SetTitle(title)
-		if c.flyout != nil && !c.flyout.IsDestroyed() && c.flyout.IsVisible() {
-			_ = MenuBarUpdated.Emit(c.flyout, "tray-refresh")
+			title := computeMenuBarBadgeTitle(settings, aiEnabled, actionCount, unread)
+			c.tray.SetVisible(settings.Enabled)
+			c.tray.SetTitle(title)
+			if c.flyout != nil && !c.flyout.IsDestroyed() && c.flyout.IsVisible() {
+				_ = MenuBarUpdated.Emit(c.flyout, "tray-refresh")
+			}
+		})
+		if needRetry {
+			c.refreshAsync()
 		}
 	}()
 }

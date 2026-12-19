@@ -1486,15 +1486,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                           <button
                             type="button"
+                            role="switch"
+                            aria-checked={active}
+                            aria-label={row.label}
                             onClick={async () => {
+                              const prev = menuBarSettings;
                               const next: MenuBarSettings = {
                                 ...menuBarSettings,
                                 [row.key]: !active,
                               };
                               setMenuBarSettings(next);
-                              const saved = await mailClient.updateMenuBarSettings(next);
-                              setMenuBarSettings(saved);
-                              onToast(saved[row.key] ? row.toastOn : row.toastOff);
+                              try {
+                                const saved = await mailClient.updateMenuBarSettings(next);
+                                setMenuBarSettings(saved);
+                                onToast(saved[row.key] ? row.toastOn : row.toastOff);
+                              } catch {
+                                setMenuBarSettings(prev);
+                                onToast('保存菜单栏设置失败，请重试');
+                              }
                             }}
                             className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
                               active ? 'bg-blue-600' : 'bg-zinc-300'
@@ -1520,14 +1529,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <select
                         value={menuBarSettings.badgeMode}
                         onChange={async (e) => {
+                          const prev = menuBarSettings;
                           const next: MenuBarSettings = {
                             ...menuBarSettings,
                             badgeMode: e.target.value,
                           };
                           setMenuBarSettings(next);
-                          const saved = await mailClient.updateMenuBarSettings(next);
-                          setMenuBarSettings(saved);
-                          onToast('已更新菜单栏数字徽标模式');
+                          try {
+                            const saved = await mailClient.updateMenuBarSettings(next);
+                            setMenuBarSettings(saved);
+                            onToast('已更新菜单栏数字徽标模式');
+                          } catch {
+                            setMenuBarSettings(prev);
+                            onToast('保存菜单栏设置失败，请重试');
+                          }
                         }}
                         className="shrink-0 rounded-lg border border-black/[0.08] bg-zinc-50 px-2.5 py-1 font-medium text-zinc-800"
                       >

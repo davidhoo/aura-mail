@@ -1,6 +1,8 @@
 package main
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -82,17 +84,59 @@ func TestComputeMenuBarBadgeTitle(t *testing.T) {
 }
 
 func TestShouldHideOnMainWindowClose(t *testing.T) {
-	if shouldHideOnMainWindowClose(true, MenuBarSettings{Enabled: true, CloseToMenuBar: true}) {
-		t.Fatal("退出流程中应放行关闭，不可拦截隐藏")
+	if got := decideMainWindowCloseAction(true, MenuBarSettings{Enabled: true, CloseToMenuBar: true}); got != mainWindowCloseAllow {
+		t.Fatalf("退出流程中应放行关闭，实际=%s", got)
 	}
-	if shouldHideOnMainWindowClose(false, MenuBarSettings{Enabled: false, CloseToMenuBar: true}) {
-		t.Fatal("菜单栏关闭时应允许直接关闭主窗口")
+	if got := decideMainWindowCloseAction(false, MenuBarSettings{Enabled: false, CloseToMenuBar: true}); got != mainWindowCloseQuit {
+		t.Fatalf("菜单栏关闭时应触发标准退出，避免留下无法唤回的进程，实际=%s", got)
 	}
-	if shouldHideOnMainWindowClose(false, MenuBarSettings{Enabled: true, CloseToMenuBar: false}) {
-		t.Fatal("用户关闭常驻菜单栏选项后应允许关闭主窗口")
+	if got := decideMainWindowCloseAction(false, MenuBarSettings{Enabled: true, CloseToMenuBar: false}); got != mainWindowCloseQuit {
+		t.Fatalf("用户关闭常驻菜单栏选项后应触发标准退出，实际=%s", got)
+	}
+	if got := decideMainWindowCloseAction(false, MenuBarSettings{Enabled: true, CloseToMenuBar: true}); got != mainWindowCloseHide {
+		t.Fatalf("默认开启菜单栏常驻且非退出时，应拦截关闭并隐藏到菜单栏，实际=%s", got)
 	}
 	if !shouldHideOnMainWindowClose(false, MenuBarSettings{Enabled: true, CloseToMenuBar: true}) {
-		t.Fatal("默认开启菜单栏常驻且非退出时，应拦截关闭并隐藏到菜单栏")
+		t.Fatal("shouldHideOnMainWindowClose 封装结果不一致")
+	}
+	if shouldHideOnMainWindowClose(false, MenuBarSettings{Enabled: false, CloseToMenuBar: true}) {
+		t.Fatal("菜单栏禁用时 shouldHideOnMainWindowClose 应返回 false")
+	}
+}
+
+func TestDrainRefreshLoopCoalescesAndReruns(t *testing.T) {
+	var closed atomic.Bool
+	var mu sync.Mutex
+	var pending atomic.Bool
+	var runs atomic.Int32
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	pending.Store(true)
+	done := make(chan bool, 1)
+	go func() {
+		done <- drainRefreshLoop(&closed, &mu, &pending, func() {
+			if runs.Add(1) == 1 {
+				entered <- struct{}{}
+				<-release
+			}
+		})
+	}()
+
+	<-entered
+	// 刷新执行期间再次置脏标记，并验证并发调用方不会丢弃而是交由当前执行者补跑
+	pending.Store(true)
+	if retry := drainRefreshLoop(&closed, &mu, &pending, func() {
+		runs.Add(1)
+	}); retry {
+		t.Fatal("持锁期间新调用方应立即返回 false 并交由持锁者补跑")
+	}
+	close(release)
+	if retry := <-done; retry {
+		t.Fatal("补跑完成后不应残留待重试标记")
+	}
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("期望首次执行 + 补跑共 2 次，实际=%d", got)
 	}
 }
 
