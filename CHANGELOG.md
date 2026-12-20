@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
+### 🔏 许可证
+- 项目许可证由 MIT 切换为 **MITNC-1.0（MIT + NO CLAUDE License，source-available）**：保留 MIT 式使用、修改、分发、再许可与销售权利，同时排除 Anthropic, PBC 及其关联方；同步更新 README License 章节、`package.json` 元数据与官网表述。
+- README 顶部补充 CI 状态、最新 Release 与总下载量徽章。
+
 ## [0.5.0] - 2026-12-20
 
 ### ✨ 新增功能
