@@ -438,6 +438,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 				}
 			}
 			s.restoreLocalReadOverEASTargets(store, localRead)
+			s.restorePendingStatusWritesForFolder(store, acc.ID, inbox.ID)
 			store.RecalculateFolderUnreadCount(inbox.ID)
 		}
 		return true
@@ -448,6 +449,8 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 
 	s.healExchangeAccountUnreadCounts(store, acc, inbox.ID)
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+	// 推送说明外网通道已恢复在线，释放目录锁后顺带安全补写待同步状态队列
+	s.flushPendingStatusWrites(ctx, acc.ID)
 	_ = MailUpdated.Broadcast("eas-push")
 	s.triggerAutoDecisionAsync(acc.ID)
 	s.triggerAutoMenuBarOverviewAsync()

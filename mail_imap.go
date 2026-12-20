@@ -294,6 +294,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 	}
 
 	// 2) 标志对齐与消失回收：快照范围内（UID >= FromUID）不再存活的本地邮件已被其他客户端删除或移走
+	serverSeen := make(map[string]bool, len(refs))
 	for _, ref := range refs {
 		v, uid, _, ok := parseIMAPRemoteID(ref.RemoteID)
 		if !ok || v != res.UIDValidity {
@@ -307,6 +308,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 			}
 			continue
 		}
+		serverSeen[ref.ID] = state.Seen
 		readDiff := state.Seen != ref.IsRead
 		// 只读保护模式下本地星标不回写服务器，因此只补星标、不让服务器状态把本地星标冲掉
 		starDiff := state.Flagged != ref.Starred && (state.Flagged || !acc.ReadOnlyMode)
@@ -321,9 +323,13 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		}
 	}
 
-	// 3) 未读数直接采用服务器统计
+	// 3) 未读数直接采用服务器统计后立即按 serverSeen + 待同步 read 队列校准一次差值，随后在广播前先恢复本地状态避免界面闪烁
 	if beforeUID == 0 && res.UnseenKnown {
 		store.SetFolderCounts(folder.ID, res.Unseen, res.Total)
+		s.applyPendingReadDeltaToFolderUnreadCount(store, acc.ID, folder.ID, serverSeen)
+	}
+	if s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID) {
+		changed = true
 	}
 	if changed {
 		_ = MailUpdated.Broadcast("imap-reconcile")
@@ -1083,55 +1089,65 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 25*time.Second)
 	defer cancel()
-	unlock := s.lockIMAPAccount(accountID)
-	defer unlock()
-	store, err := s.ensureStore()
-	if err != nil {
-		return
-	}
-	acc, err := store.GetAccount(accountID)
-	if err != nil || acc.Paused {
-		return
-	}
-	secret, err := s.resolveValidSecret(ctx, acc)
-	if err != nil {
-		return
-	}
-	folders, err := store.ListFolders(accountID)
-	if err != nil {
-		return
-	}
-	inbox, ok := imapFolderByType(folders, "inbox")
+
+	var arrived []MessageSummary
+	ok := func() bool {
+		unlock := s.lockIMAPAccount(accountID)
+		defer unlock()
+		store, err := s.ensureStore()
+		if err != nil {
+			return false
+		}
+		acc, err := store.GetAccount(accountID)
+		if err != nil || acc.Paused {
+			return false
+		}
+		secret, err := s.resolveValidSecret(ctx, acc)
+		if err != nil {
+			return false
+		}
+		folders, err := store.ListFolders(accountID)
+		if err != nil {
+			return false
+		}
+		inbox, ok := imapFolderByType(folders, "inbox")
+		if !ok {
+			return false
+		}
+		refs, err := store.ListIMAPFolderRefs(inbox.ID)
+		if err != nil {
+			return false
+		}
+		known := make(map[string]bool, len(refs))
+		for _, ref := range refs {
+			known[ref.RemoteID] = true
+		}
+		page, err := s.syncIMAPFolderPageLocked(ctx, store, acc, secret, inbox, 0, 50, refs)
+		if err != nil {
+			return false
+		}
+		if len(page.Messages) > 0 {
+			if uErr := store.UpsertMessageSummaries(page.Messages); uErr != nil {
+				return false
+			}
+			for _, msg := range page.Messages {
+				if !known[msg.RemoteID] && !msg.IsRead {
+					arrived = append(arrived, msg)
+				}
+			}
+		}
+		s.restorePendingStatusWritesForFolder(store, acc.ID, inbox.ID)
+		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+		return true
+	}()
 	if !ok {
 		return
 	}
-	refs, err := store.ListIMAPFolderRefs(inbox.ID)
-	if err != nil {
-		return
-	}
-	known := make(map[string]bool, len(refs))
-	for _, ref := range refs {
-		known[ref.RemoteID] = true
-	}
-	page, err := s.syncIMAPFolderPageLocked(ctx, store, acc, secret, inbox, 0, 50, refs)
-	if err != nil {
-		return
-	}
-	var arrived []MessageSummary
-	if len(page.Messages) > 0 {
-		if uErr := store.UpsertMessageSummaries(page.Messages); uErr != nil {
-			return
-		}
-		for _, msg := range page.Messages {
-			if !known[msg.RemoteID] && !msg.IsRead {
-				arrived = append(arrived, msg)
-			}
-		}
-	}
-	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+	// 释放 IMAP 账号锁后再顺带补写待同步状态队列，避免锁序耦合
+	s.flushPendingStatusWrites(ctx, accountID)
 	if len(arrived) > 0 {
 		_ = MailUpdated.Broadcast("imap-idle")
-		s.triggerAutoDecisionAsync(acc.ID)
+		s.triggerAutoDecisionAsync(accountID)
 		s.triggerAutoMenuBarOverviewAsync()
 		s.notifyNewMessages(arrived, true)
 	} else {

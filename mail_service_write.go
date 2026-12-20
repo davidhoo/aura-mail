@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/emersion/go-imap/v2"
 )
 
 // ---- 显式写操作（发送、回复、安全软删除、同步已读） ----
@@ -603,6 +602,9 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 
 // SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数。
 func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRead bool) error {
+	unlock := s.lockStatusWrite(messageID, outboxFieldRead)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return err
@@ -627,75 +629,20 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 	if err != nil {
 		return err
 	}
-	if acc.ReadOnlyMode {
+	if acc.ReadOnlyMode || acc.Paused {
 		return nil
 	}
+	payload := encodeOutboxRead(isRead, prevSummary.IsRead)
+	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldRead, payload, s.outboxNow().UnixMilli())
 	secret, err := s.resolveValidSecret(ctx, acc)
 	if err != nil {
-		return fmt.Errorf("已更新本地状态，但同步至服务器失败：%w", err)
+		return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, false, "已更新本地状态", err)
 	}
-	var syncErr error
-	easWriteAttempted := false
-	switch acc.Provider {
-	case ProviderExchangeGraph:
-		syncErr = s.graphClient.SetReadStatus(ctx, acc.Endpoint, secret.AccessToken, prevSummary.RemoteID, isRead)
-	case ProviderExchangeEWS:
-		_, syncErr = s.runEWSDualWrite(ctx, acc,
-			func(c context.Context) error {
-				if strings.HasPrefix(prevSummary.RemoteID, "eas:") {
-					// 该邮件系外网 EAS 通道收取，EWS 无法处理（未发起任何写请求），交由调度改走 EAS
-					return errEASOnlyTarget
-				}
-				return s.ewsClient.SetReadStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, prevSummary.RemoteID, isRead)
-			},
-			func(c context.Context) error {
-				easWriteAttempted = true
-				easSecret := s.ensureEASSecretReady(acc, secret)
-				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, prevSummary)
-				if resolveErr != nil {
-					return resolveErr
-				}
-				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-					return s.getEASClient().SetReadStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, isRead, updater)
-				})
-				return wErr
-			},
-		)
-	case ProviderExchangeEAS:
-		easWriteAttempted = true
-		folder, fErr := store.GetFolder(prevSummary.FolderID)
-		if fErr != nil {
-			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
-			break
-		}
-		easMsgID := easMessageRemoteID(prevSummary)
-		if easMsgID == "" {
-			syncErr = errors.New("该邮件缺少服务器索引，请先同步账号后重试")
-			break
-		}
-		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-			return s.getEASClient().SetReadStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, isRead, updater)
-		})
-	case ProviderIMAP:
-		if acc.Paused {
-			return nil
-		}
-		if isRead {
-			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(prevSummary), []imap.Flag{imap.FlagSeen}, nil)
-		} else {
-			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(prevSummary), nil, []imap.Flag{imap.FlagSeen})
-		}
-	}
+	easWriteAttempted, syncErr := s.syncMessageReadRemote(ctx, store, acc, secret, prevSummary, isRead)
 	// EAS 自愈重试/补齐 ServerId 时会刷新目录快照并 upsert 服务器旧状态（此时服务器尚未被本次回写修改），
-	// 可能把本地刚设置的 is_read 覆盖回旧值；这里以用户本次操作为准重新落库，保证本地与最终服务器状态一致。
+	// 可能把本地刚设置的 is_read 覆盖回旧值；这里在细粒度锁保护下以用户本次操作为准重新落库。
 	_ = store.MarkLocalRead(messageID, isRead)
-	if syncErr != nil {
-		if easWriteAttempted {
-			return withEASWriteHint(syncErr)
-		}
-		return fmt.Errorf("已更新本地状态，但同步至服务器失败：%w", syncErr)
-	}
-	return nil
+	return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地状态", syncErr)
 }
 
 // ---- 文件夹管理与邮件移动 / 批处理 ----
@@ -1112,14 +1059,15 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 	return len(validMsgs), nil
 }
 
-// BatchSetRead 批量标记邮件为已读或未读。
+// BatchSetRead 批量标记邮件为已读或未读；单封远端写回失败不会中断其余邮件的本地更新与重试入队。
 func (s *MailService) BatchSetRead(ctx context.Context, input BatchReadInput) error {
+	var firstErr error
 	for _, id := range input.MessageIDs {
-		if err := s.SetMessageRead(ctx, id, input.IsRead); err != nil {
-			return err
+		if err := s.SetMessageRead(ctx, id, input.IsRead); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。

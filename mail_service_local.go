@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/emersion/go-imap/v2"
 )
 
 // ---- 双轨搜索（本地 SQLite + Exchange 服务端历史全量检索） ----
@@ -498,6 +497,9 @@ func applyStoredSearchIdentities(store *MailStore, prepared []MessageSummary, pe
 // ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
 // 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。
 func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bool, error) {
+	unlock := s.lockStatusWrite(messageID, outboxFieldStar)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return false, err
@@ -514,71 +516,23 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 	if aErr != nil || acc.ReadOnlyMode || acc.Paused {
 		return next, nil
 	}
+	payload := encodeOutboxBool(next)
+	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldStar, payload, s.outboxNow().UnixMilli())
 	secret, secErr := s.resolveValidSecret(ctx, acc)
 	if secErr != nil {
-		return next, fmt.Errorf("已更新本地星标，但同步至服务器失败：%w", secErr)
+		return next, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, preErr, false, "已更新本地星标", secErr)
 	}
-	var syncErr error
-	easWriteAttempted := false
-	switch acc.Provider {
-	case ProviderExchangeGraph:
-		syncErr = s.graphClient.SetFlagStatus(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, next)
-	case ProviderExchangeEWS:
-		_, syncErr = s.runEWSDualWrite(ctx, acc,
-			func(c context.Context) error {
-				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errEASOnlyTarget
-				}
-				return s.ewsClient.SetFlagStatus(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, next)
-			},
-			func(c context.Context) error {
-				easWriteAttempted = true
-				easSecret := s.ensureEASSecretReady(acc, secret)
-				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
-				if resolveErr != nil {
-					return resolveErr
-				}
-				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-					return s.getEASClient().SetFlagStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, next, updater)
-				})
-				return wErr
-			},
-		)
-	case ProviderExchangeEAS:
-		easWriteAttempted = true
-		folder, fErr := store.GetFolder(summary.FolderID)
-		if fErr != nil {
-			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
-			break
-		}
-		easMsgID := easMessageRemoteID(summary)
-		if easMsgID == "" {
-			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
-			break
-		}
-		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-			return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, next, updater)
-		})
-	case ProviderIMAP:
-		if next {
-			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), []imap.Flag{imap.FlagFlagged}, nil)
-		} else {
-			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), nil, []imap.Flag{imap.FlagFlagged})
-		}
-	}
-	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里以用户本次操作为准重新落库
+	easWriteAttempted, syncErr := s.syncMessageStarRemote(ctx, store, acc, secret, summary, next)
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里在细粒度锁保护下以用户本次操作为准重新落库
 	_ = store.SetLocalStarred(messageID, next)
-	if syncErr != nil {
-		if easWriteAttempted {
-			return next, withEASWriteHint(syncErr)
-		}
-		return next, fmt.Errorf("已更新本地星标，但同步至服务器失败：%w", syncErr)
-	}
-	return next, nil
+	return next, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地星标", syncErr)
 }
 
 // UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。
 func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID string, categories []string) ([]string, error) {
+	unlock := s.lockStatusWrite(messageID, outboxFieldCategories)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return nil, err
@@ -605,75 +559,25 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 	if acc.ReadOnlyMode || acc.Paused {
 		return clean, nil
 	}
+	removed := diffRemovedCategories(summary.Categories, clean)
+	payload := encodeOutboxCategories(clean, removed)
+	preRev, mergedPayload, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldCategories, payload, s.outboxNow().UnixMilli())
+	effectiveRemoved := removed
+	if hasPre {
+		// 队列中若已有离线分类变更，使用合并后的 Removed 集合，防止 IMAP 恢复在线调用时漏删历史旧标签
+		if merged, dErr := decodeOutboxCategories(mergedPayload); dErr == nil {
+			effectiveRemoved = merged.Removed
+			payload = mergedPayload
+		}
+	}
 	secret, sErr := s.resolveValidSecret(ctx, acc)
 	if sErr != nil {
-		return clean, nil
+		return clean, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, preErr, false, "已更新本地标签", sErr)
 	}
-	var syncErr error
-	switch acc.Provider {
-	case ProviderExchangeGraph:
-		syncErr = s.graphClient.UpdateCategories(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID, clean)
-	case ProviderExchangeEWS:
-		_, syncErr = s.runEWSDualWrite(ctx, acc,
-			func(c context.Context) error {
-				if strings.HasPrefix(summary.RemoteID, "eas:") {
-					return errEASOnlyTarget
-				}
-				return s.ewsClient.UpdateCategories(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID, clean)
-			},
-			func(c context.Context) error {
-				easSecret := s.ensureEASSecretReady(acc, secret)
-				folder, easMsgID, resolveErr := s.resolveEASMessageTarget(c, store, acc, easSecret, summary)
-				if resolveErr != nil {
-					return resolveErr
-				}
-				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-					return s.getEASClient().UpdateCategories(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, clean, updater)
-				})
-			},
-		)
-	case ProviderExchangeEAS:
-		folder, fErr := store.GetFolder(summary.FolderID)
-		if fErr != nil {
-			syncErr = fmt.Errorf("未找到邮件所属目录：%w", fErr)
-			break
-		}
-		easMsgID := easMessageRemoteID(summary)
-		if easMsgID == "" {
-			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
-			break
-		}
-		syncErr = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
-			return s.getEASClient().UpdateCategories(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, clean, updater)
-		})
-	case ProviderIMAP:
-		keep := map[string]bool{}
-		var add []imap.Flag
-		for _, name := range clean {
-			keep[name] = true
-			if flag, fErr := imapCategoryFlag(name); fErr == nil {
-				add = append(add, flag)
-			}
-		}
-		var remove []imap.Flag
-		for _, name := range summary.Categories {
-			if keep[name] {
-				continue
-			}
-			if flag, fErr := imapCategoryFlag(name); fErr == nil {
-				remove = append(remove, flag)
-			}
-		}
-		if len(add) > 0 || len(remove) > 0 {
-			syncErr = s.getIMAPClient().SetFlags(ctx, imapAuthFor(acc, secret), imapRefFor(summary), add, remove)
-		}
-	}
-	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地分类，这里以用户本次修改为准重新落库
+	easWriteAttempted, syncErr := s.syncMessageCategoriesRemote(ctx, store, acc, secret, summary, effectiveRemoved, clean)
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地分类，这里在细粒度锁保护下以用户本次修改为准重新落库
 	_, _ = store.UpdateMessageCategories(messageID, clean)
-	if syncErr != nil {
-		return clean, fmt.Errorf("已更新本地标签，但同步至服务器失败：%w", syncErr)
-	}
-	return clean, nil
+	return clean, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地标签", syncErr)
 }
 
 // ListCategoryPresets 返回从服务器 CategoryList 同步及本地已使用的分类颜色列表。

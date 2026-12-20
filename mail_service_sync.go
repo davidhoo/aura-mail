@@ -97,6 +97,11 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 		return SyncResult{}, sErr
 	}
 	folders = alignFoldersToStoredIDs(storedFolders, folders)
+	// 非 EAS 的 Graph/EWS/IMAP 全量目录同步刚以服务器统计覆写各目录 unread_count（含非 primary 目录），
+	// 此处一次性按未同步 read 队列校准差值（后续 IMAP primary 文件夹会先 SetFolderCounts 覆写再按 serverSeen 校准一次）
+	if !viaEAS && (acc.Provider == ProviderExchangeGraph || acc.Provider == ProviderExchangeEWS || acc.Provider == ProviderIMAP) {
+		s.applyPendingReadDeltaToAccountFolders(store, acc.ID)
+	}
 
 	// 内网 EWS 通道顺带同步 Outlook/OWA 主分类颜色列表（CategoryList），失败静默忽略不阻断收信
 	if acc.Provider == ProviderExchangeEWS && !viaEAS {
@@ -199,6 +204,8 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 
 	now := time.Now().UnixMilli()
 	_ = store.UpdateAccountSyncStatus(accountID, "idle", "", now)
+	// 同步完成后自动安全补写该账号下到期的幂等状态写回队列（已读/星标/分类）
+	s.flushPendingStatusWrites(ctx, accountID)
 	msg := fmt.Sprintf("已完成只读同步：更新 %d 个文件夹、%d 封近 %d 天邮件元数据", len(folders), syncedTotal, acc.SyncWindowDays)
 	if viaEAS && acc.Provider == ProviderExchangeEWS {
 		msg = fmt.Sprintf("已通过免 VPN 通道 (EAS) 同步：更新 %d 个文件夹、%d 封近 %d 天邮件", len(folders), syncedTotal, acc.SyncWindowDays)
@@ -268,6 +275,8 @@ func (s *MailService) SyncFolder(ctx context.Context, accountID, folderID string
 		store.RecalculateFolderUnreadCount(folder.ID)
 	}
 	s.healExchangeAccountUnreadCounts(store, acc, folder.ID)
+	// 文件夹刷新完成后顺带补写该账号到期的幂等状态写回队列
+	s.flushPendingStatusWrites(ctx, acc.ID)
 	s.RefreshDockBadge()
 	return SyncResult{
 		AccountID:    accountID,
@@ -362,6 +371,7 @@ func (s *MailService) LoadOlderMessages(ctx context.Context, accountID, folderID
 				return SyncResult{}, err
 			}
 		}
+		s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
 		nextStoredCursor := encodeFolderCursor(acc.Provider, false, page.NextCursor)
 		_ = store.UpdateFolderCursor(folder.ID, nextStoredCursor, page.HasMore)
 	}
@@ -495,6 +505,7 @@ func (s *MailService) fetchEASOlderBatch(
 			if gErr != nil || latest.AccountID != acc.ID {
 				return RemoteMessagePage{}, errors.New("同步期间目录已变化，请重试")
 			}
+			folder = latest
 			fldEASID = easFolderRemoteID(latest)
 			if fldEASID == "" {
 				return RemoteMessagePage{}, errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先同步账号")
@@ -515,11 +526,19 @@ func (s *MailService) fetchEASOlderBatch(
 				_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, nextSK)
 				_ = store.SyncFolderEASCursorOnFullSync(folder.ID, fldEASID, windowDays, nextSK, page.HasMore)
 			}
+			// 必须在作废旧 EAS 映射前捕获「本地已读且带 EAS 身份」的目标，否则清空后无法命中
+			var localRead []string
 			if syncFromZero {
+				localRead = s.captureLocalReadOverEASTargets(store, acc, folder, page.Messages)
 				_ = store.InvalidateFolderEASRemoteIDs(acc.ID, folder.ID)
 			}
 			if len(page.Messages) > 0 {
 				_ = store.UpsertMessageSummariesDual(page.Messages, true)
+			}
+			s.restoreLocalReadOverEASTargets(store, localRead)
+			restoredRead := s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
+			if len(localRead) > 0 || restoredRead {
+				store.RecalculateFolderUnreadCount(folder.ID)
 			}
 			return page, nil
 		}()
@@ -637,6 +656,11 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 		if err == nil && onFetched != nil {
 			err = onFetched(p, false)
 		}
+		if err == nil {
+			if store, _ := s.ensureStore(); store != nil {
+				s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
+			}
+		}
 		return p, false, err
 	case ProviderExchangeEWS:
 		var p RemoteMessagePage
@@ -649,6 +673,11 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 				p, eErr = s.ewsClient.FetchFolderMessages(c, acc.ID, folder.ID, folder.RemoteID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, acc.SyncWindowDays, cursor, pageSize)
 				if eErr == nil && onFetched != nil {
 					eErr = onFetched(p, false)
+				}
+				if eErr == nil {
+					if store, _ := s.ensureStore(); store != nil {
+						s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
+					}
 				}
 				return eErr
 			},
@@ -666,6 +695,7 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 					if gErr != nil || latest.AccountID != acc.ID {
 						return errors.New("同步期间目录已变化，请重试")
 					}
+					folder = latest
 					fldEASID = easFolderRemoteID(latest)
 					if fldEASID == "" {
 						return errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先同步账号")
@@ -683,9 +713,21 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 							_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, nextSK)
 						}
 					}
+					// 仅在 SyncKey=0 全量重同步时，在清空旧 EAS 映射前捕获「本地已读且带 EAS 身份」的目标
+					var localRead []string
+					if trimmed := strings.TrimSpace(cursor); trimmed == "" || trimmed == "0" {
+						localRead = s.captureLocalReadOverEASTargets(store, acc, folder, p.Messages)
+					}
 					s.invalidateEASFolderMappingsOnFullSync(store, acc, folder, cursor)
 					if onFetched != nil {
 						eErr = onFetched(p, true)
+					}
+					if eErr == nil && store != nil {
+						s.restoreLocalReadOverEASTargets(store, localRead)
+						restoredRead := s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
+						if len(localRead) > 0 || restoredRead {
+							store.RecalculateFolderUnreadCount(folder.ID)
+						}
 					}
 				}
 				return eErr
@@ -705,6 +747,7 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 			if gErr != nil || latest.AccountID != acc.ID {
 				return RemoteMessagePage{}, true, errors.New("同步期间目录已变化，请重试")
 			}
+			folder = latest
 			fldEASID = easFolderRemoteID(latest)
 			if fldEASID == "" {
 				return RemoteMessagePage{}, true, errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先同步账号")
@@ -721,9 +764,21 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 					_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, nextSK)
 				}
 			}
+			// 仅在 SyncKey=0 全量重同步时，在清空旧 EAS 映射前捕获「本地已读且带 EAS 身份」的目标
+			var localRead []string
+			if trimmed := strings.TrimSpace(cursor); trimmed == "" || trimmed == "0" {
+				localRead = s.captureLocalReadOverEASTargets(store, acc, folder, p.Messages)
+			}
 			s.invalidateEASFolderMappingsOnFullSync(store, acc, folder, cursor)
 			if onFetched != nil {
 				err = onFetched(p, true)
+			}
+			if err == nil && store != nil {
+				s.restoreLocalReadOverEASTargets(store, localRead)
+				restoredRead := s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
+				if len(localRead) > 0 || restoredRead {
+					store.RecalculateFolderUnreadCount(folder.ID)
+				}
 			}
 		}
 		return p, true, err
@@ -735,6 +790,9 @@ func (s *MailService) fetchFolderPageDualWithPersist(
 		p, err := s.syncIMAPFolderPage(ctx, store, acc, secret, folder, 0, pageSize)
 		if err == nil && onFetched != nil {
 			err = onFetched(p, false)
+		}
+		if err == nil {
+			s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
 		}
 		return p, false, err
 	default:
@@ -907,6 +965,9 @@ func (s *MailService) syncEASFolderFirstPageLocked(
 		}
 	}
 	s.restoreLocalReadOverEASTargets(store, localRead)
+	// restorePendingStatusWritesForFolder 仅恢复本地行状态且不调整 unread_count；
+	// 此处不强行 RecalculateFolderUnreadCount，避免自愈刷新目录快照时误改非全量目录的未读计数。
+	s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
 	s.restorePureEASMessageServerIDs(store, acc, folder, page.Messages, inserted, stored, pinnedRows)
 	return page.Messages, nextSK, nil
 }
@@ -917,15 +978,12 @@ func (s *MailService) captureLocalReadOverEASTargets(store *MailStore, acc Accou
 	if store == nil || len(page) == 0 {
 		return nil
 	}
-	rows, err := store.ListMessages(MessageListQuery{AccountID: acc.ID, FolderID: folder.ID, View: "folder", Limit: 500})
+	rows, err := store.ListFolderEASLocalReadRows(acc.ID, folder.ID)
 	if err != nil {
 		return nil
 	}
 	var keep []string
 	for _, row := range rows {
-		if !row.HasEASIdentity || !row.IsRead {
-			continue
-		}
 		for _, cand := range page {
 			if cand.IsRead || !easSummaryMatchesFingerprint(cand, row) {
 				continue

@@ -64,9 +64,16 @@ type MailService struct {
 	easFolderSyncMu         sync.Mutex             // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
 	easFolderOpMu           sync.Mutex             // 保护 easFolderOpLocks map
 	easFolderOpLocks        map[string]*sync.Mutex // 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，锁序：folderOpLock -> easFolderSyncMu
+	outboxFlushMu           sync.Mutex             // 保护 outboxFlushLocks map
+	outboxFlushLocks        map[string]*sync.Mutex // 按 accountID 串行化状态写回重试队列消费（最外层锁）
+	statusWriteMu           sync.Mutex             // 保护 statusWriteLocks map
+	statusWriteLocks        map[string]*sync.Mutex // 按 (messageID, field) 串行化单邮件单字段写回
+	outboxNowFn             func() time.Time       // 可选时间源（默认 time.Now），便于单测确定性验证退避
 	pushMu                  sync.RWMutex
 	pushWorkers             map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
 	bgStarted               bool
 	bgPollMu                sync.Mutex // 串行化后台轮询与手动立即同步，避免重复计数
 	desktopReady            atomic.Bool
@@ -317,19 +324,28 @@ func (s *MailService) ensureStore() (*MailStore, error) {
 
 func (s *MailService) Close() error {
 	s.mu.Lock()
+	var pollCancel context.CancelFunc
 	if s.bgStopCh != nil {
 		close(s.bgStopCh)
 		s.bgStopCh = nil
 		s.bgStarted = false
 	}
+	if s.bgCancel != nil {
+		pollCancel = s.bgCancel
+		s.bgCancel = nil
+	}
 	bgCancel := s.imapBGCancel
 	s.imapBGCancel = nil
 	s.imapBGCtx = nil
 	s.mu.Unlock()
+	if pollCancel != nil {
+		pollCancel()
+	}
 	if bgCancel != nil {
 		bgCancel()
 	}
 	s.stopAllPushWorkers()
+	s.bgWG.Wait()
 	s.imapBG.Wait()
 	if s.imapClient != nil {
 		s.imapClient.CloseAll()
@@ -407,14 +423,18 @@ func (s *MailService) StartBackgroundSync() {
 		return
 	}
 	stopCh := make(chan struct{})
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s.bgStopCh = stopCh
+	s.bgCancel = bgCancel
 	s.bgStarted = true
 	s.mu.Unlock()
 
 	// 为使用 EAS 通道的活跃账号启动秒级实时新邮件推送（Ping 长连接）
 	go s.startEASPushSupervisor(stopCh)
 
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		lastRun := time.Now()
@@ -430,19 +450,29 @@ func (s *MailService) StartBackgroundSync() {
 				}
 				settings := store.GetSyncSettings()
 				if settings.AutoSyncMinutes <= 0 {
+					// 即使关闭了自动轮询，仍轻量检查是否有到期的本地状态写回重试任务
+					s.flushDuePendingStatusWritesSafe(bgCtx)
 					continue
 				}
 				if now.Sub(lastRun) < time.Duration(settings.AutoSyncMinutes)*time.Minute {
+					s.flushDuePendingStatusWritesSafe(bgCtx)
 					continue
 				}
 				lastRun = now
-				s.runBackgroundPollOnce(settings)
+				s.runBackgroundPollOnceWithContext(bgCtx, settings)
 			}
 		}
 	}()
 }
 
 func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
+	s.runBackgroundPollOnceWithContext(context.Background(), settings)
+}
+
+func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context, settings SyncSettings) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if !s.bgPollMu.TryLock() {
 		return
 	}
@@ -456,12 +486,15 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
 	defer cancel()
 
 	var newlyArrived []MessageSummary
 	healedAny := false
 	for _, acc := range accounts {
+		if ctx.Err() != nil {
+			break
+		}
 		if acc.Paused {
 			continue
 		}
@@ -532,8 +565,15 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			healedAny = true
 		}
 		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+		// 仅在轮询剩余超时预算充足时顺带补写，避免挤占后续账号轮询并误计超时失败
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) >= 2*time.Second {
+			s.flushPendingStatusWrites(ctx, acc.ID)
+		}
 	}
 
+	if parentCtx.Err() != nil {
+		return
+	}
 	if len(newlyArrived) > 0 {
 		_ = MailUpdated.Broadcast("background-sync")
 		s.notifyNewMessages(newlyArrived, false)
@@ -1205,7 +1245,12 @@ func (s *MailService) UpdateAccountProfile(input UpdateAccountProfileInput) (Acc
 		label = acc.Label
 	}
 	displayName := strings.TrimSpace(input.DisplayName)
-	return store.UpdateAccountProfile(input.AccountID, label, displayName, input.Signature, input.ReadOnlyMode)
+	updated, err := store.UpdateAccountProfile(input.AccountID, label, displayName, input.Signature, input.ReadOnlyMode)
+	if err == nil && input.ReadOnlyMode {
+		// 开启只读保护锁时立即清空该账号尚未写回的待同步队列，严守只读承诺
+		_ = store.ClearAccountPendingStatusWrites(input.AccountID)
+	}
+	return updated, err
 }
 
 // SetAccountPaused 暂停或恢复指定账号的使用（暂停后停止一切同步、排除出聚合视图并拦截写操作，同时完整保留本地缓存与钥匙串凭据）。

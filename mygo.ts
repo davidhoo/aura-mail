@@ -905,7 +905,7 @@ export const MailService = {
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
   /** BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。 */
   batchSetLocalArchived: bind<[string[], boolean], void>("MailService.BatchSetLocalArchived", (messageIDs: string[], archived: boolean) => [messageIDs, archived]),
-  /** BatchSetRead 批量标记邮件为已读或未读。 */
+  /** BatchSetRead 批量标记邮件为已读或未读；单封远端写回失败不会中断其余邮件的本地更新与重试入队。 */
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
   clearAccountEASFallback: bind<[string], Account>("MailService.ClearAccountEASFallback", (accountID: string) => [accountID]),

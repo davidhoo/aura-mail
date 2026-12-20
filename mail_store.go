@@ -258,6 +258,24 @@ CREATE TABLE IF NOT EXISTS message_ai_meta (
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS pending_status_writes (
+	message_id TEXT NOT NULL,
+	account_id TEXT NOT NULL,
+	field TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	revision INTEGER NOT NULL DEFAULT 1,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	next_retry_at INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(message_id, field),
+	FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_status_writes_due
+	ON pending_status_writes(account_id, next_retry_at ASC, updated_at ASC);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	message_id UNINDEXED,
 	account_id UNINDEXED,
