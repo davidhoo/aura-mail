@@ -381,48 +381,55 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	defer cancel()
 
 	inboxEASID := easFolderRemoteID(inbox)
-	unlock := s.lockEASFolderOp(acc.ID, inbox.ID)
-	page, err := s.getEASClient().FetchFolderMessages(
-		syncCtx,
-		acc.ID,
-		inbox.ID,
-		inboxEASID,
-		easEndpointForAccount(acc),
-		easSecret.Username,
-		easSecret.Password,
-		easSecret.DeviceID,
-		easSecret.ProtocolVersion,
-		easSecret.PolicyKey,
-		acc.SyncWindowDays,
-		"",
-		25,
-		s.makeEASPolicyUpdater(acc.ID, easSecret),
-	)
-	if err != nil {
-		unlock()
-		return
-	}
-	if strings.TrimSpace(page.NextCursor) != "" {
-		_ = store.UpdateFolderEASSyncKey(inbox.ID, inboxEASID, page.NextCursor)
-	}
-	// SyncKey 重置/重同步前记录「本地已读且带 EAS 身份」的目标，避免重同步把用户手动已读改回未读
-	localRead := s.captureLocalReadOverEASTargets(store, acc, inbox, page.Messages)
-	// SyncKey 重置/重同步后旧 ServerId 已失效，先清空目录映射再由响应按 Message-ID/内容指纹重绑定
-	_ = store.InvalidateFolderEASRemoteIDs(acc.ID, inbox.ID)
 	var newlyArrived []MessageSummary
-	if len(page.Messages) > 0 {
-		// 统一按稳定本地键 + 内容指纹合并入库，识别真正新到邮件，避免 ServerId 顺延/复用导致误判或重复通知
-		if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
-			for _, m := range inserted {
-				if !m.IsRead {
-					newlyArrived = append(newlyArrived, m)
+	ok := func() bool {
+		unlock := s.lockEASFolderOp(acc.ID, inbox.ID)
+		defer unlock()
+
+		page, err := s.getEASClient().FetchFolderMessages(
+			syncCtx,
+			acc.ID,
+			inbox.ID,
+			inboxEASID,
+			easEndpointForAccount(acc),
+			easSecret.Username,
+			easSecret.Password,
+			easSecret.DeviceID,
+			easSecret.ProtocolVersion,
+			easSecret.PolicyKey,
+			acc.SyncWindowDays,
+			"",
+			25,
+			s.makeEASPolicyUpdater(acc.ID, easSecret),
+		)
+		if err != nil {
+			return false
+		}
+		if nextSK := strings.TrimSpace(page.NextCursor); nextSK != "" && nextSK != "0" {
+			_ = store.UpdateFolderEASSyncKey(inbox.ID, inboxEASID, nextSK)
+			_ = store.SyncFolderEASCursorOnFullSync(inbox.ID, inboxEASID, acc.SyncWindowDays, nextSK, page.HasMore)
+		}
+		// SyncKey 重置/重同步前记录「本地已读且带 EAS 身份」的目标，避免重同步把用户手动已读改回未读
+		localRead := s.captureLocalReadOverEASTargets(store, acc, inbox, page.Messages)
+		// SyncKey 重置/重同步后旧 ServerId 已失效，先清空目录映射再由响应按 Message-ID/内容指纹重绑定
+		_ = store.InvalidateFolderEASRemoteIDs(acc.ID, inbox.ID)
+		if len(page.Messages) > 0 {
+			// 统一按稳定本地键 + 内容指纹合并入库，识别真正新到邮件，避免 ServerId 顺延/复用导致误判或重复通知
+			if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
+				for _, m := range inserted {
+					if !m.IsRead {
+						newlyArrived = append(newlyArrived, m)
+					}
 				}
 			}
+			s.restoreLocalReadOverEASTargets(store, localRead)
+			store.RecalculateFolderUnreadCount(inbox.ID)
 		}
-		s.restoreLocalReadOverEASTargets(store, localRead)
-		store.RecalculateFolderUnreadCount(inbox.ID)
+		return true
+	}()
+	if !ok {
+		return
 	}
-	unlock()
 
 	s.healExchangeAccountUnreadCounts(store, acc, inbox.ID)
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())

@@ -717,7 +717,11 @@ func (c *EASClient) FetchFolderMessages(
 		pageSize = 50
 	}
 	syncKey := strings.TrimSpace(cursor)
-	if syncKey == "" {
+	if syncKey == "0" {
+		syncKey = ""
+	}
+	isInitialPage := syncKey == ""
+	if isInitialPage {
 		// Step 1：发送 SyncKey=0 获取初始 SyncKey
 		initReq := wbElem(cpAirSync, "Sync",
 			wbElem(cpAirSync, "Collections",
@@ -733,6 +737,9 @@ func (c *EASClient) FetchFolderMessages(
 		}
 		if initTree == nil {
 			return RemoteMessagePage{}, errors.New("EAS Sync 初始化返回空响应")
+		}
+		if topSt := strings.TrimSpace(initTree.childText("Status")); topSt != "" && topSt != "1" {
+			return RemoteMessagePage{}, &easSyncStatusError{Op: "初始化目录", Status: topSt}
 		}
 		if cols := initTree.child("Collections"); cols != nil {
 			if col := cols.child("Collection"); col != nil {
@@ -775,7 +782,6 @@ func (c *EASClient) FetchFolderMessages(
 		)
 	}
 
-	isInitialPage := strings.TrimSpace(cursor) == ""
 	tree, err := c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, buildSyncReq(syncKey, isInitialPage), onPolicyUpdated)
 	if err != nil && isInitialPage && (strings.Contains(err.Error(), "响应异常") || isEOFLikeError(err)) {
 		// 仅在首页拉取遇到服务端摘要序列化截断时，重取 SyncKey 用纯元数据模式兜底；翻页绝不重置回 SyncKey=0
@@ -788,6 +794,9 @@ func (c *EASClient) FetchFolderMessages(
 			),
 		)
 		if retryInit, rErr := c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, initReq, onPolicyUpdated); rErr == nil && retryInit != nil {
+			if topSt := strings.TrimSpace(retryInit.childText("Status")); topSt != "" && topSt != "1" {
+				return RemoteMessagePage{}, &easSyncStatusError{Op: "初始化目录", Status: topSt}
+			}
 			if cols := retryInit.child("Collections"); cols != nil {
 				if col := cols.child("Collection"); col != nil {
 					if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
@@ -805,6 +814,9 @@ func (c *EASClient) FetchFolderMessages(
 	}
 	if tree == nil {
 		return RemoteMessagePage{Messages: []MessageSummary{}}, nil
+	}
+	if topSt := strings.TrimSpace(tree.childText("Status")); topSt != "" && topSt != "1" {
+		return RemoteMessagePage{}, &easSyncStatusError{Op: "拉取邮件", Status: topSt}
 	}
 
 	var col *wbNode
