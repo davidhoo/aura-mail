@@ -40,6 +40,10 @@ type TodayBriefingData struct {
 
 // GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。
 func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (TodayBriefingData, error) {
+	return s.getTodayBriefingInternal(ctx, accountID, true, false)
+}
+
+func (s *MailService) getTodayBriefingInternal(ctx context.Context, accountID string, allowRemoteAI, includePaused bool) (TodayBriefingData, error) {
 	store, err := s.ensureStore()
 	if err != nil {
 		return TodayBriefingData{}, err
@@ -161,8 +165,8 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 		actionList = kept
 	}
 
-	// 跟进雷达：扫描近 14 天内自己发出的邮件，结合 System 1 判定确实期待对方回复且超 FollowUpHours 无回复才浮现
-	waitingItems := s.computeWaitingFollowUps(ctx, store, cfg, accountID, cfg.FollowUpHours)
+	// 跟进雷达：扫描近 14 天内自己发出的邮件，MCP 路径走纯本地零网络模式
+	waitingItems := s.computeWaitingFollowUps(ctx, store, cfg, accountID, cfg.FollowUpHours, allowRemoteAI, includePaused)
 
 	noiseGroups := make([]AINoiseGroup, 0, 2)
 	if len(ccList) > 0 {
@@ -204,7 +208,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 	}, nil
 }
 
-func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailStore, cfg AIConfig, accountID string, thresholdHours int) []WaitingFollowUpItem {
+func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailStore, cfg AIConfig, accountID string, thresholdHours int, allowRemoteAI, includePaused bool) []WaitingFollowUpItem {
 	if thresholdHours <= 0 {
 		thresholdHours = 48
 	}
@@ -221,7 +225,7 @@ func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailSt
 	var sentKey string
 	sentKeyLoaded := false
 	for _, acc := range accounts {
-		if acc.Paused {
+		if !includePaused && acc.Paused {
 			continue
 		}
 		if accountID != "" && accountID != "all" && acc.ID != accountID {
@@ -273,16 +277,27 @@ func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailSt
 			if hasLaterReply {
 				continue
 			}
-			// 用 System 1（带本地缓存）判定该已发邮件是否确实期待对方回复，排除周报/日报/工作汇报等单向邮件
-			if !sentKeyLoaded && cfg.Enabled {
-				if resolvedCfg, key, rErr := s.resolveDecisionAIConfig(true); rErr == nil {
-					cfg = resolvedCfg
-					sentKey = key
+			if !allowRemoteAI {
+				// 纯本地零网络模式：仅读取既有 AI 缓存或本地周期汇报标题规则，绝不发起 HTTP 请求或读钥匙串
+				if existing, ok, mErr := store.GetMessageAIMeta(sm.ID); mErr == nil && ok && existing.DecidedAt > 0 {
+					if existing.Category != "waiting" {
+						continue
+					}
+				} else if isPeriodicReportSubject(sm.Subject) {
+					continue
 				}
-				sentKeyLoaded = true
-			}
-			if !s.evaluateSentExpectsReply(ctx, store, cfg, sentKey, sm) {
-				continue
+			} else {
+				// 用 System 1（带本地缓存）判定该已发邮件是否确实期待对方回复，排除周报/日报/工作汇报等单向邮件
+				if !sentKeyLoaded && cfg.Enabled {
+					if resolvedCfg, key, rErr := s.resolveDecisionAIConfig(true); rErr == nil {
+						cfg = resolvedCfg
+						sentKey = key
+					}
+					sentKeyLoaded = true
+				}
+				if !s.evaluateSentExpectsReply(ctx, store, cfg, sentKey, sm) {
+					continue
+				}
 			}
 			recipient := "收件人"
 			if len(sm.To) > 0 {

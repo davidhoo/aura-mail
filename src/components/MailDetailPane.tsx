@@ -1389,6 +1389,16 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
       disabled: !detail || exportingPdf,
       onSelect: () => void handleExportPDF(),
     },
+    {
+      id: 'more-copy-mcp-ref',
+      label: '复制 MCP 引用',
+      icon: <Copy className="h-3.5 w-3.5" />,
+      onSelect: () =>
+        handleCopyAddress(
+          `aura://mail/${current.id}`,
+          `已复制 MCP 引用：aura://mail/${current.id}`
+        ),
+    },
     { id: 'more-sep-2', separator: true },
     {
       id: 'more-delete',

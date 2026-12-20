@@ -214,6 +214,7 @@ func main() {
 		mailService.EnableDesktopIntegration()
 		menuBar.init()
 		mailService.StartBackgroundSync()
+		mailService.StartLocalMCPOnStartup()
 	})
 
 	if err := mygo.App.Run(); err != nil {

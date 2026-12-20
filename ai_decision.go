@@ -402,6 +402,21 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 	return meta
 }
 
+var periodicReportSubjectKeywords = []string{
+	"周报", "日报", "月报", "季报", "年报",
+	"weekly report", "daily report", "会议纪要", "工作总结", "工作汇报",
+}
+
+func isPeriodicReportSubject(subject string) bool {
+	lowerSubj := strings.ToLower(strings.TrimSpace(subject))
+	for _, kw := range periodicReportSubjectKeywords {
+		if strings.Contains(lowerSubj, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // evaluateSentExpectsReply 使用 System 1 判断一封已发邮件是否真的在等待对方回复（周报/汇报返回 false）。
 func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailStore, cfg AIConfig, decisionKey string, msg MessageSummary) bool {
 	if existing, ok, err := store.GetMessageAIMeta(msg.ID); err == nil && ok && existing.DecidedAt > 0 {
@@ -413,21 +428,18 @@ func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailS
 		}
 	}
 	// 快速本地兜底：常见周报/日报/月报/纪要标题直接排除（即使 AI 关闭或超时也能防误报）
-	lowerSubj := strings.ToLower(strings.TrimSpace(msg.Subject))
-	for _, kw := range []string{"周报", "日报", "月报", "季报", "年报", "weekly report", "daily report", "会议纪要", "工作总结", "工作汇报"} {
-		if strings.Contains(lowerSubj, kw) {
-			_ = store.UpsertMessageAIMeta(MessageAIMeta{
-				MessageID:     msg.ID,
-				Category:      "fyi_sent",
-				IntentLabel:   "周期汇报",
-				Priority:      "low",
-				Confidence:    95,
-				Reason:        "汇报/纪要类邮件，通常无需对方回复",
-				DecisionModel: "rule",
-				DecidedAt:     time.Now().UnixMilli(),
-			})
-			return false
-		}
+	if isPeriodicReportSubject(msg.Subject) {
+		_ = store.UpsertMessageAIMeta(MessageAIMeta{
+			MessageID:     msg.ID,
+			Category:      "fyi_sent",
+			IntentLabel:   "周期汇报",
+			Priority:      "low",
+			Confidence:    95,
+			Reason:        "汇报/纪要类邮件，通常无需对方回复",
+			DecisionModel: "rule",
+			DecidedAt:     time.Now().UnixMilli(),
+		})
+		return false
 	}
 	if !cfg.Enabled {
 		return true

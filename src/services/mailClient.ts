@@ -35,6 +35,9 @@ import {
   MailService,
   MailTranslation,
   MainWindowCommandPayload,
+  MCPAuditLog,
+  MCPConfig,
+  MCPPermissions,
   MeetingInfo,
   MenuBarActionItem,
   MenuBarOverview,
@@ -100,6 +103,9 @@ export type {
   LocalDraft,
   MailTranslation,
   MainWindowCommandPayload,
+  MCPAuditLog,
+  MCPConfig,
+  MCPPermissions,
   MeetingInfo,
   MenuBarActionItem,
   MenuBarOverview,
@@ -732,6 +738,56 @@ export const mailClient = {
   onMainWindowCommand(listener: (cmd: MainWindowCommandPayload) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.appCommand.on(listener);
+  },
+
+  async getMCPConfig(): Promise<MCPConfig> {
+    if (!isMyGo()) {
+      return {
+        enabled: false,
+        host: '127.0.0.1',
+        port: 41327,
+        piiRedaction: true,
+        permissions: {
+          readEmails: true,
+          readAttachments: false,
+          createDrafts: true,
+          blockSensitiveHR: true,
+        },
+        hasToken: false,
+        running: false,
+      };
+    }
+    return MailService.getMCPConfig();
+  },
+
+  async saveMCPConfig(cfg: MCPConfig): Promise<MCPConfig> {
+    if (!isMyGo()) return cfg;
+    return MailService.saveMCPConfig(cfg);
+  },
+
+  async rotateMCPToken(): Promise<MCPConfig> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中轮换 MCP 密钥');
+    return MailService.rotateMCPToken();
+  },
+
+  async buildMCPClientSnippet(format: 'json' | 'claude-cli' | 'codex-toml'): Promise<string> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中复制接入配置');
+    return MailService.buildMCPClientSnippet(format);
+  },
+
+  async setAccountMCPAccessible(accountId: string, accessible: boolean): Promise<Account> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中设置账号 MCP 授权');
+    return MailService.setAccountMCPAccessible(accountId, accessible);
+  },
+
+  async listMCPAuditLogs(limit = 100): Promise<MCPAuditLog[]> {
+    if (!isMyGo()) return [];
+    return MailService.listMCPAuditLogs(limit);
+  },
+
+  async clearMCPAuditLogs(): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.clearMCPAuditLogs();
   },
 };
 

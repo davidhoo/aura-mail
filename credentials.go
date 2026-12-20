@@ -223,3 +223,38 @@ func (s *CredentialStore) deleteChunks(accountID string) error {
 	}
 	return nil
 }
+
+// SaveRawSecret 将任意短密钥（如 Local MCP Bearer Token）写入系统钥匙串。
+func (s *CredentialStore) SaveRawSecret(key, value string) error {
+	if s == nil || s.backend == nil {
+		return errors.New("钥匙串存储未初始化")
+	}
+	if key == "" {
+		return errors.New("钥匙串键名不能为空")
+	}
+	return s.backend.Set(key, []byte(value))
+}
+
+// LoadRawSecret 从系统钥匙串读取任意短密钥；未找到时返回 mygo.ErrSecretNotFound。
+func (s *CredentialStore) LoadRawSecret(key string) (string, error) {
+	if s == nil || s.backend == nil {
+		return "", errors.New("钥匙串存储未初始化")
+	}
+	raw, err := s.backend.Get(key)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// DeleteRawSecret 从系统钥匙串删除指定短密钥（不存在时视为成功）。
+func (s *CredentialStore) DeleteRawSecret(key string) error {
+	if s == nil || s.backend == nil || key == "" {
+		return nil
+	}
+	err := s.backend.Delete(key)
+	if errors.Is(err, mygo.ErrSecretNotFound) {
+		return nil
+	}
+	return err
+}

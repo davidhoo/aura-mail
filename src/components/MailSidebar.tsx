@@ -55,7 +55,7 @@ export type SidebarView =
   | 'archived'
   | 'folder';
 
-export type SettingsSection = 'accounts' | 'appearance' | 'cache' | 'safety' | 'ai-roadmap' | 'updates';
+export type SettingsSection = 'accounts' | 'appearance' | 'cache' | 'safety' | 'ai-roadmap' | 'mcp' | 'updates';
 
 interface MailSidebarProps {
   activeView: SidebarView;

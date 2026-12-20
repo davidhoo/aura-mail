@@ -89,6 +89,8 @@ type MailService struct {
 	menuBarBadParseFP       string    // 最近一次返回非法 JSON 的指纹（短时负缓存防重复消耗 Token）
 	menuBarBadParseUntil    time.Time // 非法 JSON 负缓存到期时间
 	menuBarNowFn            func() time.Time
+	mcpInitOnce             sync.Once
+	mcpRuntime              *mcpServerRuntime
 }
 
 func newMailService() *MailService {
@@ -323,6 +325,7 @@ func (s *MailService) ensureStore() (*MailStore, error) {
 }
 
 func (s *MailService) Close() error {
+	s.stopMCPServer()
 	s.mu.Lock()
 	var pollCancel context.CancelFunc
 	if s.bgStopCh != nil {

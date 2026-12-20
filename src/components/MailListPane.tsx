@@ -907,6 +907,18 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                           <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-900">
                             <FileEdit className="h-3.5 w-3.5 shrink-0 text-blue-500" />
                             <span className="truncate">{d.subject || '（无主题草稿）'}</span>
+                            {d.source === 'mcp-agent' && (
+                              <span
+                                title={
+                                  d.sourceAgent
+                                    ? `由本机 Agent（${d.sourceAgent}）通过 Local MCP 生成`
+                                    : '由本机 Agent 通过 Local MCP 生成'
+                                }
+                                className="shrink-0 rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700"
+                              >
+                                Agent 拟稿
+                              </span>
+                            )}
                             {d.syncedToServer ? (
                               <span className="shrink-0 rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                                 已同步服务器

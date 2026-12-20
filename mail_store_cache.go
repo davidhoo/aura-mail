@@ -624,6 +624,110 @@ LIMIT ?`, args...)
 	}
 	defer rows.Close()
 
+	return s.scanSearchRows(rows)
+}
+
+// SearchLocalForMCP 是专供 Local MCP Server 使用的受控本地检索：
+// 1. 排除 b.bcc_json，消除密送人关键词枚举侧信道；
+// 2. 在 SQL 层强制限定 a.mcp_accessible = 1，防止未授权账号邮件挤压候选导致饥饿；
+// 3. 无论是否指定 accountID，统一包含本地已缓存的暂停账号（与 list_accounts / get_today_briefing 口径一致）。
+func (s *MailStore) SearchLocalForMCP(accountID, query string, limit int) ([]MessageSummary, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return []MessageSummary{}, nil
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cols := []string{
+		"m.subject",
+		"m.sender_name",
+		"m.sender_email",
+		"m.to_json",
+		"m.cc_json",
+		"m.body_preview",
+		"COALESCE(b.body_text, '')",
+	}
+	var parts []string
+	var matchArgs []any
+	if emailLikeSearchQuery(q) {
+		escaped := escapeLikePattern(q)
+		patterns := []string{
+			escaped + "%",
+			"%\"" + escaped + "%",
+			"%<" + escaped + "%",
+			"% " + escaped + "%",
+			"%," + escaped + "%",
+			"%;" + escaped + "%",
+			"%(" + escaped + "%",
+			"%:" + escaped + "%",
+			"%\n" + escaped + "%",
+			"%\t" + escaped + "%",
+		}
+		for _, col := range cols {
+			for _, pattern := range patterns {
+				parts = append(parts, col+" LIKE ? ESCAPE '\\'")
+				matchArgs = append(matchArgs, pattern)
+			}
+		}
+	} else {
+		like := "%" + q + "%"
+		for _, col := range cols {
+			parts = append(parts, col+" LIKE ?")
+			matchArgs = append(matchArgs, like)
+		}
+	}
+	predicate := strings.Join(parts, " OR ")
+
+	const searchColumns = `
+SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
+	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
+	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+FROM messages m
+JOIN accounts a ON a.id = m.account_id
+LEFT JOIN message_bodies b ON b.message_id = m.id
+WHERE a.mcp_accessible = 1`
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	accID := strings.TrimSpace(accountID)
+	if accID != "" && accID != "all" {
+		args := make([]any, 0, 2+len(matchArgs))
+		args = append(args, accID)
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
+	AND m.account_id = ?
+	AND (`+predicate+`)
+ORDER BY m.received_at DESC
+LIMIT ?`, args...)
+	} else {
+		args := make([]any, 0, 1+len(matchArgs))
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
+	AND (`+predicate+`)
+ORDER BY m.received_at DESC
+LIMIT ?`, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return s.scanSearchRows(rows)
+}
+
+func (s *MailStore) scanSearchRows(rows *sql.Rows) ([]MessageSummary, error) {
 	result := make([]MessageSummary, 0)
 	for rows.Next() {
 		m, err := scanMessageSummary(rows)
@@ -701,7 +805,7 @@ func (s *MailStore) ListDrafts() ([]LocalDraft, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`
-SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json
+SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json
 FROM local_drafts ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -713,10 +817,13 @@ FROM local_drafts ORDER BY updated_at DESC`)
 		var d LocalDraft
 		var synced int
 		var attachmentsRaw string
-		if err := rows.Scan(&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.UpdatedAt, &attachmentsRaw); err != nil {
+		if err := rows.Scan(&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.Source, &d.SourceAgent, &d.UpdatedAt, &attachmentsRaw); err != nil {
 			return nil, err
 		}
 		d.SyncedToServer = synced != 0
+		if strings.TrimSpace(d.Source) == "" {
+			d.Source = "user"
+		}
 		if strings.TrimSpace(attachmentsRaw) != "" && attachmentsRaw != "[]" {
 			var atts []DraftAttachmentRef
 			if json.Unmarshal([]byte(attachmentsRaw), &atts) == nil && len(atts) > 0 {
@@ -735,14 +842,17 @@ func (s *MailStore) GetLocalDraft(draftID string) (LocalDraft, error) {
 	var synced int
 	var attachmentsRaw string
 	err := s.db.QueryRow(`
-SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json
+SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json
 FROM local_drafts WHERE id = ?`, draftID).Scan(
-		&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.UpdatedAt, &attachmentsRaw,
+		&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.Source, &d.SourceAgent, &d.UpdatedAt, &attachmentsRaw,
 	)
 	if err != nil {
 		return LocalDraft{}, err
 	}
 	d.SyncedToServer = synced != 0
+	if strings.TrimSpace(d.Source) == "" {
+		d.Source = "user"
+	}
 	if strings.TrimSpace(attachmentsRaw) != "" && attachmentsRaw != "[]" {
 		var atts []DraftAttachmentRef
 		if json.Unmarshal([]byte(attachmentsRaw), &atts) == nil && len(atts) > 0 {
@@ -764,6 +874,12 @@ func (s *MailStore) SaveDraft(d LocalDraft) (LocalDraft, error) {
 			d.RemoteID = existingRemoteID
 		}
 	}
+	d.Source = strings.TrimSpace(d.Source)
+	d.SourceAgent = strings.TrimSpace(d.SourceAgent)
+	insertSource := d.Source
+	if insertSource == "" {
+		insertSource = "user"
+	}
 	d.UpdatedAt = time.Now().UnixMilli()
 	attachmentsRaw := "[]"
 	if len(d.Attachments) > 0 {
@@ -771,10 +887,10 @@ func (s *MailStore) SaveDraft(d LocalDraft) (LocalDraft, error) {
 			attachmentsRaw = string(raw)
 		}
 	}
-	// 当本次保存未携带附件引用时，保留已有草稿的附件引用，避免自动保存静默丢弃服务器草稿的附件。
+	// 当本次保存未携带附件引用或来源信息时，保留已有记录对应字段，避免自动保存静默覆盖。
 	_, err := s.db.Exec(`
-INSERT INTO local_drafts (id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO local_drafts (id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	account_id = excluded.account_id,
 	reply_to_message_id = excluded.reply_to_message_id,
@@ -785,9 +901,20 @@ ON CONFLICT(id) DO UPDATE SET
 	body = excluded.body,
 	remote_id = excluded.remote_id,
 	synced_to_server = excluded.synced_to_server,
+	source = CASE WHEN ? != '' THEN ? ELSE local_drafts.source END,
+	source_agent = CASE WHEN ? != '' THEN ? ELSE local_drafts.source_agent END,
 	updated_at = excluded.updated_at,
 	attachments_json = CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE local_drafts.attachments_json END
-`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), d.UpdatedAt, attachmentsRaw)
+`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), insertSource, d.SourceAgent, d.UpdatedAt, attachmentsRaw, d.Source, d.Source, d.Source, d.SourceAgent)
+	if err == nil && d.Source == "" {
+		var savedSource, savedAgent string
+		if qErr := s.db.QueryRow(`SELECT source, source_agent FROM local_drafts WHERE id = ?`, d.ID).Scan(&savedSource, &savedAgent); qErr == nil {
+			d.Source = savedSource
+			d.SourceAgent = savedAgent
+		} else {
+			d.Source = insertSource
+		}
+	}
 	return d, err
 }
 

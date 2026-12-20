@@ -40,6 +40,7 @@ type Account struct {
 	MaxBodyCacheMB      int              `json:"maxBodyCacheMB"`
 	ReadOnlyMode        bool             `json:"readOnlyMode"`
 	Paused              bool             `json:"paused"`
+	MCPAccessible       bool             `json:"mcpAccessible"`
 	SyncStatus          string           `json:"syncStatus"` // idle | syncing | error
 	LastSyncAt          int64            `json:"lastSyncAt"`
 	LastSyncError       string           `json:"lastSyncError,omitempty"`
@@ -275,6 +276,8 @@ type LocalDraft struct {
 	Body             string               `json:"body"`
 	RemoteID         string               `json:"remoteId,omitempty"`
 	SyncedToServer   bool                 `json:"syncedToServer"`
+	Source           string               `json:"source,omitempty"`      // user | mcp-agent
+	SourceAgent      string               `json:"sourceAgent,omitempty"` // 写入草稿的本机 Agent 名称
 	UpdatedAt        int64                `json:"updatedAt"`
 	Attachments      []DraftAttachmentRef `json:"attachments,omitempty"`
 }

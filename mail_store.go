@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	max_body_cache_mb INTEGER NOT NULL DEFAULT 200,
 	read_only_mode INTEGER NOT NULL DEFAULT 1,
 	paused INTEGER NOT NULL DEFAULT 0,
+	mcp_accessible INTEGER NOT NULL DEFAULT 0,
 	sync_status TEXT NOT NULL DEFAULT 'idle',
 	last_sync_at INTEGER NOT NULL DEFAULT 0,
 	last_sync_error TEXT NOT NULL DEFAULT '',
@@ -199,6 +200,8 @@ CREATE TABLE IF NOT EXISTS local_drafts (
 	body TEXT NOT NULL DEFAULT '',
 	remote_id TEXT NOT NULL DEFAULT '',
 	synced_to_server INTEGER NOT NULL DEFAULT 0,
+	source TEXT NOT NULL DEFAULT 'user',
+	source_agent TEXT NOT NULL DEFAULT '',
 	updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -276,6 +279,21 @@ CREATE TABLE IF NOT EXISTS pending_status_writes (
 CREATE INDEX IF NOT EXISTS idx_pending_status_writes_due
 	ON pending_status_writes(account_id, next_retry_at ASC, updated_at ASC);
 
+CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+	id TEXT PRIMARY KEY,
+	created_at INTEGER NOT NULL,
+	client_name TEXT NOT NULL DEFAULT '',
+	method TEXT NOT NULL DEFAULT '',
+	tool_name TEXT NOT NULL DEFAULT '',
+	target_summary TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	latency_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_logs_created
+	ON mcp_audit_logs(created_at DESC);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	message_id UNINDEXED,
 	account_id UNINDEXED,
@@ -310,6 +328,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN eas_remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN conversation_guid TEXT NOT NULL DEFAULT ''`)
 	if err := ensureTableColumn(s.db, "messages", "normalized_message_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "accounts", "mcp_accessible", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "local_drafts", "source", "TEXT NOT NULL DEFAULT 'user'"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "local_drafts", "source_agent", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := ensureTableColumn(s.db, "eas_pending_mappings", "sync_generation", "INTEGER NOT NULL DEFAULT 1"); err != nil {
@@ -397,8 +424,8 @@ func (s *MailStore) UpsertAccount(acc Account) error {
 INSERT INTO accounts (
 	id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
-	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	read_only_mode, paused, mcp_accessible, sync_status, last_sync_at, last_sync_error, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	label = excluded.label,
 	email = excluded.email,
@@ -424,7 +451,7 @@ ON CONFLICT(id) DO UPDATE SET
 		acc.ID, acc.Label, acc.Email, acc.DisplayName, acc.Signature, string(acc.Provider),
 		acc.Endpoint, acc.EASFallbackEndpoint, acc.SMTPEndpoint, acc.TenantID, acc.ClientID, acc.AuthMode, acc.Username,
 		acc.ColorDot, acc.SyncWindowDays, acc.MaxBodyCacheMB,
-		boolToInt(acc.ReadOnlyMode), boolToInt(acc.Paused), acc.SyncStatus, acc.LastSyncAt,
+		boolToInt(acc.ReadOnlyMode), boolToInt(acc.Paused), boolToInt(acc.MCPAccessible), acc.SyncStatus, acc.LastSyncAt,
 		acc.LastSyncError, acc.CreatedAt,
 	)
 	return err
@@ -436,7 +463,7 @@ func (s *MailStore) ListAccounts() ([]Account, error) {
 	rows, err := s.db.Query(`
 SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
-	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
+	read_only_mode, paused, mcp_accessible, sync_status, last_sync_at, last_sync_error, created_at
 FROM accounts ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -460,7 +487,7 @@ func (s *MailStore) GetAccount(id string) (Account, error) {
 	row := s.db.QueryRow(`
 SELECT id, label, email, display_name, signature, provider, endpoint, eas_fallback_endpoint, smtp_endpoint, tenant_id, client_id,
 	auth_mode, username, color_dot, sync_window_days, max_body_cache_mb,
-	read_only_mode, paused, sync_status, last_sync_at, last_sync_error, created_at
+	read_only_mode, paused, mcp_accessible, sync_status, last_sync_at, last_sync_error, created_at
 FROM accounts WHERE id = ?`, id)
 	acc, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {

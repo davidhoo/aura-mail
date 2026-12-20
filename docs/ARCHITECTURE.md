@@ -107,7 +107,13 @@ Aura Mail 采用 **MyGo（纯 Go 零 CGO 原生桌面框架 + macOS WKWebView）
 - **后端服务（`update_service.go`）**：绑定 `UpdaterService` 封装 `mygo.Updater`，提供 `GetStatus` / `Check` / `DownloadAndInstall` / `RestartToUpdate`，通过 `update:progress` 事件广播下载进度，并把 mygo 的英文技术错误映射为清晰中文提示；安装失败不影响旧版本，新版本首次启动失败由 mygo 自动回滚。
 - **前端体验**：`useUpdater` 管理启动后静默检查（可在设置中关闭）、手动检查、进度与安装重启；设置页「软件更新」面板展示当前版本、检查结果、中文更新日志与下载/安装进度，原生菜单提供「检查更新…」入口。更新包仅在签名与完整性校验通过后才会替换 `.app`，替换在应用退出后完成并自动重启。
 
-## 六、后续演进规划
+## 六、Local MCP Server（本机受控上下文网关）
+
+- **监听与鉴权（`mcp_server.go`）**：纯 Go 标准库实现 Streamable HTTP（`POST http://127.0.0.1:<port>/mcp`，默认端口 `41327`），严禁绑定 `0.0.0.0`。入口依次强校验 `Host`（仅 `127.0.0.1`/`localhost`）、拒绝任意非空 `Origin` 头、常量时间校验 Keychain 中的 `mcp:bearer-token`，并限制请求体不超过 1MB。
+- **权限与隐私隔离（`mcp_config.go` + `mcp_redact.go`）**：服务总开关与账号级 `mcp_accessible` 均默认关闭（Deny-by-Default）；`read_message` 优先读取 L2 本地缓存，仅在显式传 `fetch_if_missing: true` 且账号未暂停时按需拉取远端；附件默认仅暴露元信息（无本地绝对路径），开启 `readAttachments` 后仅限受控目录内的已下载纯文本小附件（`.txt/.md/.json/.csv/.log`，≤64KB）；HR/薪资敏感邮件采用 AI 标记 + 本地关键词双层拦截；输出统一经确定性 PII 脱敏与防闭合标签逃逸的 `<untrusted_email_content>` 边界包裹。
+- **受控工具与永久 Draft-Only（`mcp_tools.go`）**：仅注册 `list_accounts`、`get_today_briefing`、`search_messages`、`read_message`、`create_draft`、`create_reply_draft` 6 个工具及 `aura://today/briefing`、`aura://mail/{messageId}` 只读资源；所有草稿仅写入本地 `local_drafts`（`source="mcp-agent"`），绝不自动发送、删除、移动或同步服务器；全量调用（放行/拦截/异常）写入 `mcp_audit_logs` 并自动滚动保留最近 500 条。
+
+## 七、后续演进规划
 
 - **更多邮箱协议**：扩展 Gmail API (OAuth 2.0) 与 JMAP (RFC 8620) 适配器。IMAP 已覆盖 IDLE、XOAUTH2、分类关键字与会议回执。
-- **Local MCP Server**：在客户端内托管仅绑定 `127.0.0.1` 的受控 MCP Server（Bearer Token + Origin 校验 + PII 脱敏 + HR 敏感拦截 + 审计日志 + 永久 Draft-Only），面向本机编码/办公 Agent 提供结构化邮件上下文。
+- **MCP 生态扩展**：按需评估轻量化 `stdio` 桥接支持（`v0.5.1`）与更细粒度的文件夹级授权策略。

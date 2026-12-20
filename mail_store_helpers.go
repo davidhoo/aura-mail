@@ -21,18 +21,19 @@ type rowScanner interface {
 func scanAccount(r rowScanner) (Account, error) {
 	var acc Account
 	var provider string
-	var readOnly, paused int
+	var readOnly, paused, mcpAccessible int
 	if err := r.Scan(
 		&acc.ID, &acc.Label, &acc.Email, &acc.DisplayName, &acc.Signature, &provider,
 		&acc.Endpoint, &acc.EASFallbackEndpoint, &acc.SMTPEndpoint, &acc.TenantID, &acc.ClientID, &acc.AuthMode, &acc.Username,
 		&acc.ColorDot, &acc.SyncWindowDays, &acc.MaxBodyCacheMB,
-		&readOnly, &paused, &acc.SyncStatus, &acc.LastSyncAt, &acc.LastSyncError, &acc.CreatedAt,
+		&readOnly, &paused, &mcpAccessible, &acc.SyncStatus, &acc.LastSyncAt, &acc.LastSyncError, &acc.CreatedAt,
 	); err != nil {
 		return Account{}, err
 	}
 	acc.Provider = MailProviderType(provider)
 	acc.ReadOnlyMode = readOnly != 0
 	acc.Paused = paused != 0
+	acc.MCPAccessible = mcpAccessible != 0
 	return acc, nil
 }
 

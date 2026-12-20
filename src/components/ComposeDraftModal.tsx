@@ -914,6 +914,16 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
         </div>
 
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+          {composeCtx?.draft?.source === 'mcp-agent' && (
+            <div className="flex items-center gap-2 rounded-xl border border-indigo-500/20 bg-indigo-50/75 px-3 py-1.5 text-[11.5px] text-indigo-900">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+              <span>
+                此草稿由本机 Agent
+                {composeCtx.draft.sourceAgent ? `（${composeCtx.draft.sourceAgent}）` : ''}
+                通过 Local MCP 生成，请核对收件人与正文后再手动发送。
+              </span>
+            </div>
+          )}
           {/* 发件人行 */}
           <div className="flex items-center justify-between gap-2 rounded-xl border border-black/[0.07] bg-zinc-50/85 px-3 py-1.5 text-[12px]">
             <div className="flex min-w-0 flex-1 items-center gap-2">

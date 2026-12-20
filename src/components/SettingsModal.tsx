@@ -12,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   Mail,
+  Plug,
   Plus,
   Server,
   ShieldAlert,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import { AccountConfigCard } from './AccountConfigCard';
 import { AISettingsPanel } from './AISettingsPanel';
+import { MCPSettingsPanel } from './MCPSettingsPanel';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { UpdateSettingsPanel } from './UpdateSettingsPanel';
 import type { UseUpdaterResult } from '../hooks/useUpdater';
@@ -367,6 +369,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const navTabs: { id: SettingsSection; label: string; icon: React.ReactNode }[] = [
     { id: 'accounts', label: '邮箱账号', icon: <Mail className="h-4 w-4" /> },
     { id: 'ai-roadmap', label: 'AI 助手', icon: <Sparkles className="h-4 w-4" /> },
+    { id: 'mcp', label: 'MCP 与 Agent', icon: <Plug className="h-4 w-4" /> },
     { id: 'appearance', label: '外观与字体', icon: <Type className="h-4 w-4" /> },
     { id: 'cache', label: '同步与空间', icon: <HardDrive className="h-4 w-4" /> },
     { id: 'safety', label: '隐私与安全', icon: <ShieldCheck className="h-4 w-4" /> },
@@ -1650,6 +1653,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Tab 3: AI 双层推理引擎配置 */}
             {section === 'ai-roadmap' && <AISettingsPanel onToast={onToast} />}
+
+            {/* Tab: Local MCP Server 与 Agent 接入 */}
+            {section === 'mcp' && (
+              <MCPSettingsPanel
+                accounts={accounts}
+                onAccountUpdated={onAccountUpdated}
+                onToast={onToast}
+              />
+            )}
 
             {/* Tab 4: 应用内自动更新 */}
             {section === 'updates' && <UpdateSettingsPanel updater={updater} onToast={onToast} />}

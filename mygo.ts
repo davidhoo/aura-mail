@@ -134,6 +134,7 @@ export interface Account {
   maxBodyCacheMB: number;
   readOnlyMode: boolean;
   paused: boolean;
+  mcpAccessible: boolean;
   /** idle | syncing | error */
   syncStatus: string;
   lastSyncAt: number;
@@ -412,8 +413,55 @@ export interface LocalDraft {
   body: string;
   remoteId?: string;
   syncedToServer: boolean;
+  /** user | mcp-agent */
+  source?: string;
+  /** 写入草稿的本机 Agent 名称 */
+  sourceAgent?: string;
   updatedAt: number;
   attachments?: DraftAttachmentRef[];
+}
+
+/**
+ * MCPAuditLog 记录每次 Local MCP Server 调用（含放行、拦截、鉴权失败与异常）。
+ * 严禁在日志中写入邮件正文或明文 Token。
+ */
+export interface MCPAuditLog {
+  id: string;
+  createdAt: number;
+  clientName: string;
+  method: string;
+  toolName?: string;
+  targetSummary?: string;
+  /** allowed | blocked | error */
+  status: string;
+  reason?: string;
+  latencyMs: number;
+}
+
+/** MCPConfig 表示 Local MCP Server 的配置与派生运行状态，严禁包含明文 Bearer Token。 */
+export interface MCPConfig {
+  enabled: boolean;
+  /** 恒定为 127.0.0.1（只读，后端强覆盖） */
+  host: string;
+  port: number;
+  piiRedaction: boolean;
+  permissions: MCPPermissions;
+  hasToken: boolean;
+  tokenHint?: string;
+  running: boolean;
+  listenAddr?: string;
+  lastError?: string;
+}
+
+/**
+ * MCPPermissions 控制 Local MCP Server 允许向本机 Agent 暴露的细粒度能力。
+ * 永久不包含任何发送、回复外发、删除、移动或目录变更权限（Draft-Only）。
+ */
+export interface MCPPermissions {
+  readEmails: boolean;
+  readAttachments: boolean;
+  createDrafts: boolean;
+  blockSensitiveHR: boolean;
 }
 
 /** MailProviderType 表示支持的邮件协议类型。 */
@@ -907,10 +955,14 @@ export const MailService = {
   batchSetLocalArchived: bind<[string[], boolean], void>("MailService.BatchSetLocalArchived", (messageIDs: string[], archived: boolean) => [messageIDs, archived]),
   /** BatchSetRead 批量标记邮件为已读或未读；单封远端写回失败不会中断其余邮件的本地更新与重试入队。 */
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
+  /** BuildMCPClientSnippet 按需从钥匙串读取 Token 并组装客户端接入片段，仅供用户点击复制时一次性写入剪贴板。 */
+  buildMCPClientSnippet: bind<[string], string>("MailService.BuildMCPClientSnippet", (format: string) => [format]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
   clearAccountEASFallback: bind<[string], Account>("MailService.ClearAccountEASFallback", (accountID: string) => [accountID]),
   clearAttachmentCache: bind<[], CacheStats>("MailService.ClearAttachmentCache", () => []),
   clearBodyCache: bind<[], CacheStats>("MailService.ClearBodyCache", () => []),
+  /** ClearMCPAuditLogs 清空本地 MCP 审计日志。 */
+  clearMCPAuditLogs: bind<[], void>("MailService.ClearMCPAuditLogs", () => []),
   close: bind<[], void>("MailService.Close", () => []),
   /** ConfigureAccountEASFallback 为已有自建 Exchange EWS 账号测试并绑定外网免 VPN ActiveSync 备用通道（共享同一账号凭据与本地缓存）。 */
   configureAccountEASFallback: bind<[ConfigureEASFallbackInput], Account>("MailService.ConfigureAccountEASFallback", (input: ConfigureEASFallbackInput) => [input]),
@@ -951,6 +1003,8 @@ export const MailService = {
   getCacheStats: bind<[], CacheStats>("MailService.GetCacheStats", () => []),
   /** GetCachedMailTranslation 返回本次运行里已经得到的译文。没有记录时返回空结果，绝不调用模型。 */
   getCachedMailTranslation: bind<[string], MailTranslation>("MailService.GetCachedMailTranslation", (messageID: string) => [messageID]),
+  /** GetMCPConfig 返回当前 Local MCP Server 配置与派生运行态（严禁包含明文 Token）。 */
+  getMCPConfig: bind<[], MCPConfig>("MailService.GetMCPConfig", () => []),
   /** GetMenuBarSettings 返回 macOS 顶部菜单栏与后台常驻偏好。 */
   getMenuBarSettings: bind<[], MenuBarSettings>("MailService.GetMenuBarSettings", () => []),
   /**
@@ -979,6 +1033,8 @@ export const MailService = {
   listDrafts: bind<[], LocalDraft[]>("MailService.ListDrafts", () => []),
   /** ListFolders 返回指定账号（或全部账号）的文件夹列表。 */
   listFolders: bind<[string], Folder[]>("MailService.ListFolders", (accountID: string) => [accountID]),
+  /** ListMCPAuditLogs 返回最近的 MCP 审计日志。 */
+  listMCPAuditLogs: bind<[number], MCPAuditLog[]>("MailService.ListMCPAuditLogs", (limit: number) => [limit]),
   /** ListMessages 从本地 SQLite 毫秒级读取邮件列表并附带双层 AI 决策元数据。 */
   listMessages: bind<[MessageListQuery], MessageSummary[]>("MailService.ListMessages", (query: MessageListQuery) => [query]),
   /** ListServerDrafts 返回已同步到本地索引的服务器「草稿箱（drafts）」邮件列表，用于与本地草稿合并展示并支持直接续写。 */
@@ -1032,6 +1088,8 @@ export const MailService = {
   retryAIDecision: bind<[string], Record<string, string>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
   /** RevealAttachment 在访达中定位已下载的本地附件缓存文件。 */
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
+  /** RotateMCPToken 生成全新的高熵 Bearer Token 写入钥匙串，热更新运行中服务并清空旧会话。 */
+  rotateMCPToken: bind<[], MCPConfig>("MailService.RotateMCPToken", () => []),
   /**
    * SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。
    * 环境变量预填态下仅保存用户显式变更的字段，不把环境变量的临时地址/模型/Key 污染写入 SQLite 或钥匙串。
@@ -1041,12 +1099,19 @@ export const MailService = {
   /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */
   saveAttachmentAs: bind<[string], string>("MailService.SaveAttachmentAs", (attachmentID: string) => [attachmentID]),
   saveDraft: bind<[LocalDraft], LocalDraft>("MailService.SaveDraft", (draft: LocalDraft) => [draft]),
+  /**
+   * SaveMCPConfig 原子校验、切换本机 127.0.0.1 监听器并持久化配置。
+   * 若目标端口已被占用，则保持旧监听与旧持久化配置完全不变并返回错误。
+   */
+  saveMCPConfig: bind<[MCPConfig], MCPConfig>("MailService.SaveMCPConfig", (cfg: MCPConfig) => [cfg]),
   /** SavePastedImage 将前端粘贴或插入的 Base64 图片安全落盘至本地缓存目录，用于撰写内联图预览与发信附件上传。 */
   savePastedImage: bind<[string, string], OutgoingAttachment>("MailService.SavePastedImage", (base64Data: string, mimeType: string) => [base64Data, mimeType]),
   /** SearchMessages 先在本地 SQLite 中秒级匹配，可选并发调用 Exchange 服务端全文检索覆盖多年历史邮件。 */
   searchMessages: bind<[SearchRequest], SearchResult>("MailService.SearchMessages", (req: SearchRequest) => [req]),
   /** SendMail 由用户在界面显式触发发送新邮件（支持 Markdown 渲染 HTML、内联截图、抄送、密送与附件），并自动保存副本到服务器「已发送邮件」。 */
   sendMail: bind<[SendMailInput], void>("MailService.SendMail", (input: SendMailInput) => [input]),
+  /** SetAccountMCPAccessible 显式授权或撤销单个账号的 MCP 读取权限。 */
+  setAccountMCPAccessible: bind<[string, boolean], Account>("MailService.SetAccountMCPAccessible", (accountID: string, accessible: boolean) => [accountID, accessible]),
   /** SetAccountPaused 暂停或恢复指定账号的使用（暂停后停止一切同步、排除出聚合视图并拦截写操作，同时完整保留本地缓存与钥匙串凭据）。 */
   setAccountPaused: bind<[string, boolean], Account>("MailService.SetAccountPaused", (accountID: string, paused: boolean) => [accountID, paused]),
   setLocalArchived: bind<[string, boolean], void>("MailService.SetLocalArchived", (messageID: string, archived: boolean) => [messageID, archived]),
@@ -1057,6 +1122,8 @@ export const MailService = {
   setOofSettings: bind<[string, OofSettings], OofSettings>("MailService.SetOofSettings", (accountID: string, settings: OofSettings) => [accountID, settings]),
   /** StartBackgroundSync 启动轻量后台定时增量同步（受 SyncSettings.AutoSyncMinutes 控制）。 */
   startBackgroundSync: bind<[], void>("MailService.StartBackgroundSync", () => []),
+  /** StartLocalMCPOnStartup 在桌面应用就绪时按持久化配置按需启动 Local MCP Server。 */
+  startLocalMCPOnStartup: bind<[], void>("MailService.StartLocalMCPOnStartup", () => []),
   /** SuggestContacts 合并本地往来联系人与公司 Exchange/Graph 通讯录，提供收件人自动补全。 */
   suggestContacts: bind<[string, string], ContactSuggestion[]>("MailService.SuggestContacts", (accountID: string, query: string) => [accountID, query]),
   /** SummarizeMessageWithAI 调用 System 2 (DeepSeek) 对单封邮件（及同主题脉络）生成一句话诉求、3条要点与快捷意图回复草稿，并持久化缓存。 */
