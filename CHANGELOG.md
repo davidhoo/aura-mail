@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-20
+
+### 🐛 问题修复
+- **修复外网 EAS 标已读/星标/分类回写报状态码 8（Object not found）**（#66 / PR #67，关联 #40）：目录级持久化 `folders.eas_sync_key`（不改前端契约），移除 `applySyncChange` 每次写回前的 `SyncKey="0"` 重置，改为直接复用并推进有效 `SyncKey`；按 `(accountID, folderID)` 增加轻量互斥锁统一串行化同步、Ping 推送、翻页与状态回写，补齐顶层/集合级 `Status=12` 自愈、锁内重读 `currentEASTarget` 防串信、目录重映射与 `Status=3` 失效游标清理，以及 `LoadOlderMessages` 锁外重复入库与目录映射二次校验，并新增严格 ActiveSync 状态机回归测试。
+
 ## [0.4.1] - 2026-12-20
 
 ### 🐛 问题修复
