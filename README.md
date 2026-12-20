@@ -4,6 +4,9 @@
 
 [![Docs](https://img.shields.io/badge/Docs-新手完全指南-2563eb?logo=gitbook&logoColor=white)](https://liuweifeng.github.io/aura-mail/)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-000000?logo=apple)](https://github.com/liuweifeng/aura-mail/releases)
+[![CI](https://github.com/liuweifeng/aura-mail/actions/workflows/ci.yml/badge.svg)](https://github.com/liuweifeng/aura-mail/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/liuweifeng/aura-mail?label=release&logo=github&logoColor=white)](https://github.com/liuweifeng/aura-mail/releases)
+[![Downloads](https://img.shields.io/github/downloads/liuweifeng/aura-mail/total?logo=github&logoColor=white)](https://github.com/liuweifeng/aura-mail/releases)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
