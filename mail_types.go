@@ -52,6 +52,7 @@ type Folder struct {
 	AccountID        string `json:"accountId"`
 	RemoteID         string `json:"remoteId"`
 	EASRemoteID      string `json:"easRemoteId,omitempty"`
+	EASSyncKey       string `json:"-"` // 最近一次已完成 EAS Sync 的有效 SyncKey（供状态回写复用，不暴露给前端契约）
 	ParentRemoteID   string `json:"parentRemoteId,omitempty"`
 	DisplayName      string `json:"displayName"`
 	FolderType       string `json:"folderType"` // inbox | sent | drafts | archive | junk | deleted | custom

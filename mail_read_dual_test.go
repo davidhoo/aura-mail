@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -67,7 +68,7 @@ func newEASReadTestServer(t *testing.T, onChange func(rec easReadTestRecord) str
 				writeWB(wbElem(cpAirSync, "Sync",
 					wbElem(cpAirSync, "Collections",
 						wbElem(cpAirSync, "Collection",
-							wbText(cpAirSync, "SyncKey", "sk-1"),
+							wbText(cpAirSync, "SyncKey", "sk-init"),
 							wbText(cpAirSync, "CollectionId", colID),
 							wbText(cpAirSync, "Status", "1"),
 						),
@@ -76,6 +77,11 @@ func newEASReadTestServer(t *testing.T, onChange func(rec easReadTestRecord) str
 				return
 			}
 			if cmds := col.child("Commands"); cmds != nil {
+				reqSK := strings.TrimSpace(col.childText("SyncKey"))
+				if reqSK == "" || reqSK == "0" {
+					http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
+					return
+				}
 				if ch := cmds.child("Change"); ch != nil {
 					rec.collectionID = colID
 					rec.serverID = ch.childText("ServerId")
@@ -104,7 +110,7 @@ func newEASReadTestServer(t *testing.T, onChange func(rec easReadTestRecord) str
 					writeWB(wbElem(cpAirSync, "Sync",
 						wbElem(cpAirSync, "Collections",
 							wbElem(cpAirSync, "Collection",
-								wbText(cpAirSync, "SyncKey", "sk-2"),
+								wbText(cpAirSync, "SyncKey", fmt.Sprintf("sk-next-%d", rec.syncCalls)),
 								wbText(cpAirSync, "CollectionId", colID),
 								wbText(cpAirSync, "Status", "1"),
 								wbElem(cpAirSync, "Responses",
@@ -215,6 +221,9 @@ func newDualReadFixture(t *testing.T, easURL string) dualReadFixture {
 	_ = store.UpsertFolders([]Folder{inbox})
 	if _, err := store.UpsertFoldersDual(acc.ID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true); err != nil {
 		t.Fatalf("写入 EAS 目录映射失败：%v", err)
+	}
+	if err := store.UpdateFolderEASSyncKey(inbox.ID, "17", "sk-ready-0"); err != nil {
+		t.Fatalf("写入目录初始 EASSyncKey 失败：%v", err)
 	}
 	if f, gErr := store.GetFolder(inbox.ID); gErr == nil {
 		inbox = f
@@ -356,6 +365,9 @@ func TestPureEASSetMessageReadUsesEASIDs(t *testing.T) {
 		t.Fatalf("纯 EAS 目录应按 eas: 前缀指纹存储：%+v err=%v", folders, err)
 	}
 	inbox := folders[0]
+	if err := store.UpdateFolderEASSyncKey(inbox.ID, "17", "sk-ready-0"); err != nil {
+		t.Fatalf("写入目录初始 EASSyncKey 失败：%v", err)
+	}
 
 	received := time.Date(2026, 12, 15, 12, 34, 48, 137000000, time.UTC)
 	if err := store.UpsertMessageSummariesDual([]MessageSummary{{
@@ -449,6 +461,13 @@ func newEASChangeResponseServer(t *testing.T, step2Response func(colID string) *
 				wbText(cpAirSync, "Status", "1"),
 			)))
 		} else {
+			if cmds := col.child("Commands"); cmds != nil {
+				reqSK := strings.TrimSpace(col.childText("SyncKey"))
+				if reqSK == "" || reqSK == "0" {
+					http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
+					return
+				}
+			}
 			node = step2Response(colID)
 		}
 		b, _ := wbxmlEncode(node)

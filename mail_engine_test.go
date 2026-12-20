@@ -1606,6 +1606,10 @@ func TestMailServiceExchangeEASWriteAndGALFlow(t *testing.T) {
 				return
 			}
 			if cmds := col.child("Commands"); cmds != nil {
+				if sk == "" || sk == "0" {
+					http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
+					return
+				}
 				if ch := cmds.child("Change"); ch != nil {
 					if appData := ch.child("ApplicationData"); appData != nil {
 						if rv := appData.childText("Read"); rv != "" {
@@ -1710,6 +1714,7 @@ func TestMailServiceExchangeEASWriteAndGALFlow(t *testing.T) {
 	deleted := Folder{ID: folderLocalID(acc.ID, "4"), AccountID: acc.ID, RemoteID: "4", DisplayName: "已删除邮件", FolderType: "deleted"}
 	archive := Folder{ID: folderLocalID(acc.ID, "8"), AccountID: acc.ID, RemoteID: "8", DisplayName: "归档", FolderType: "custom"}
 	_ = store.UpsertFolders([]Folder{inbox, deleted, archive})
+	_ = store.UpdateFolderEASSyncKey(inbox.ID, "5", "sk-ready-0")
 
 	msg := MessageSummary{
 		ID:          messageLocalID(acc.ID, "5:100"),

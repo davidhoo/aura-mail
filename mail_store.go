@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS folders (
 	account_id TEXT NOT NULL,
 	remote_id TEXT NOT NULL,
 	eas_remote_id TEXT NOT NULL DEFAULT '',
+	eas_sync_key TEXT NOT NULL DEFAULT '',
 	parent_remote_id TEXT NOT NULL DEFAULT '',
 	display_name TEXT NOT NULL,
 	folder_type TEXT NOT NULL DEFAULT 'custom',
@@ -292,6 +293,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN eas_fallback_endpoint TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE accounts ADD COLUMN smtp_endpoint TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE folders ADD COLUMN eas_remote_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE folders ADD COLUMN eas_sync_key TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN eas_remote_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE messages ADD COLUMN conversation_guid TEXT NOT NULL DEFAULT ''`)
 	if err := ensureTableColumn(s.db, "messages", "normalized_message_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -1677,6 +1679,107 @@ func (s *MailStore) UpdateFolderCursor(folderID, nextCursor string, hasMore bool
 	return tx.Commit()
 }
 
+// UpdateFolderEASSyncKey 持久化目录最近一次已完成 EAS Sync 的有效 SyncKey；
+// 写入非空 SyncKey 时必须提供 expectedEASRemoteID，避免并发重映射把旧目录 SyncKey 写到新目录上；
+// 同时兼容老库 eas_remote_id 为空但 remote_id 为 "eas:<id>" 的记录。
+func (s *MailStore) UpdateFolderEASSyncKey(folderID, expectedEASRemoteID, syncKey string) error {
+	folderID = strings.TrimSpace(folderID)
+	expectedEASRemoteID = strings.TrimSpace(expectedEASRemoteID)
+	syncKey = strings.TrimSpace(syncKey)
+	if folderID == "" || syncKey == "0" {
+		return nil
+	}
+	if syncKey != "" && expectedEASRemoteID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if expectedEASRemoteID != "" {
+		_, err := s.db.Exec(`
+UPDATE folders
+SET eas_sync_key = ?
+WHERE id = ? AND (eas_remote_id = ? OR (eas_remote_id = '' AND (remote_id = ? OR remote_id = 'eas:' || ?)))`,
+			syncKey, folderID, expectedEASRemoteID, expectedEASRemoteID, expectedEASRemoteID)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE folders SET eas_sync_key = '' WHERE id = ?`, folderID)
+	return err
+}
+
+// AdvanceFolderEASCursor 在 EAS 状态回写成功后，同步推进仍指向 prevSyncKey 的翻页游标，
+// 避免后续 LoadOlderMessages 拿已过期的 SyncKey 触发 Status=3。
+func (s *MailStore) AdvanceFolderEASCursor(folderID, prevSyncKey, nextSyncKey string) error {
+	folderID = strings.TrimSpace(folderID)
+	prevSyncKey = strings.TrimSpace(prevSyncKey)
+	nextSyncKey = strings.TrimSpace(nextSyncKey)
+	if folderID == "" || prevSyncKey == "" || prevSyncKey == "0" || nextSyncKey == "" || nextSyncKey == "0" || prevSyncKey == nextSyncKey {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var current string
+	if err := s.db.QueryRow(`SELECT next_cursor FROM folders WHERE id = ?`, folderID).Scan(&current); err != nil {
+		return err
+	}
+	sk, winDays, hasWin, ok := parseEASCursorKey(current)
+	if !ok || sk != prevSyncKey {
+		return nil
+	}
+	updated := "eas:" + nextSyncKey
+	if hasWin {
+		updated = fmt.Sprintf("eas:w%d:%s", winDays, nextSyncKey)
+	}
+	_, err := s.db.Exec(`UPDATE folders SET next_cursor = ? WHERE id = ? AND next_cursor = ?`, updated, folderID, current)
+	return err
+}
+
+// ClearFolderEASCursorIfMatching 仅清理仍指向指定失效 SyncKey 的 eas: 翻页游标，
+// 不影响 EWS 游标，也不触发 UpdateFolderCursor 清空 eas_pending_mappings 的副作用。
+func (s *MailStore) ClearFolderEASCursorIfMatching(folderID, staleSyncKey string) error {
+	folderID = strings.TrimSpace(folderID)
+	staleSyncKey = strings.TrimSpace(staleSyncKey)
+	if folderID == "" || staleSyncKey == "" || staleSyncKey == "0" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var current string
+	if err := s.db.QueryRow(`SELECT next_cursor FROM folders WHERE id = ?`, folderID).Scan(&current); err != nil {
+		return err
+	}
+	sk, _, _, ok := parseEASCursorKey(current)
+	if !ok || sk != staleSyncKey {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE folders SET next_cursor = '', has_more = 0 WHERE id = ? AND next_cursor = ?`, folderID, current)
+	return err
+}
+
+// SyncFolderEASCursorOnFullSync 在 SyncKey=0 全量重同步成功后，仅在目录映射匹配且
+// 当前 next_cursor 为空或 eas: 前缀时同步更新为最新首页游标，绝不覆盖 ews: 或其他协议游标。
+func (s *MailStore) SyncFolderEASCursorOnFullSync(folderID, expectedEASRemoteID string, windowDays int, nextSyncKey string, hasMore bool) error {
+	folderID = strings.TrimSpace(folderID)
+	expectedEASRemoteID = strings.TrimSpace(expectedEASRemoteID)
+	nextSyncKey = strings.TrimSpace(nextSyncKey)
+	if folderID == "" || expectedEASRemoteID == "" || nextSyncKey == "" || nextSyncKey == "0" {
+		return nil
+	}
+	if windowDays < 0 {
+		windowDays = 0
+	}
+	cursor := fmt.Sprintf("eas:w%d:%s", windowDays, nextSyncKey)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+UPDATE folders
+SET next_cursor = ?, has_more = ?
+WHERE id = ?
+  AND (eas_remote_id = ? OR (eas_remote_id = '' AND (remote_id = ? OR remote_id = 'eas:' || ?)))
+  AND (next_cursor = '' OR next_cursor LIKE 'eas:%')`,
+		cursor, boolToInt(hasMore), folderID, expectedEASRemoteID, expectedEASRemoteID, expectedEASRemoteID)
+	return err
+}
+
 func (s *MailStore) ListFolders(accountID string) ([]Folder, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1686,7 +1789,7 @@ func (s *MailStore) ListFolders(accountID string) ([]Folder, error) {
 	)
 	if accountID == "" || accountID == "all" {
 		rows, err = s.db.Query(`
-SELECT id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
+SELECT id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
 FROM folders
 ORDER BY
 	CASE folder_type
@@ -1700,7 +1803,7 @@ ORDER BY
 	END, display_name ASC`)
 	} else {
 		rows, err = s.db.Query(`
-SELECT id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
+SELECT id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
 FROM folders
 WHERE account_id = ?
 ORDER BY
@@ -1724,7 +1827,7 @@ ORDER BY
 		var f Folder
 		var hasMore int
 		if err := rows.Scan(
-			&f.ID, &f.AccountID, &f.RemoteID, &f.EASRemoteID, &f.ParentRemoteID, &f.DisplayName, &f.FolderType,
+			&f.ID, &f.AccountID, &f.RemoteID, &f.EASRemoteID, &f.EASSyncKey, &f.ParentRemoteID, &f.DisplayName, &f.FolderType,
 			&f.UnreadCount, &f.TotalCount, &f.ChildFolderCount, &f.NextCursor, &hasMore,
 		); err != nil {
 			return nil, err
@@ -1745,9 +1848,9 @@ func (s *MailStore) getFolderLocked(folderID string) (Folder, error) {
 	var f Folder
 	var hasMore int
 	err := s.db.QueryRow(`
-SELECT id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
+SELECT id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more
 FROM folders WHERE id = ?`, folderID).Scan(
-		&f.ID, &f.AccountID, &f.RemoteID, &f.EASRemoteID, &f.ParentRemoteID, &f.DisplayName, &f.FolderType,
+		&f.ID, &f.AccountID, &f.RemoteID, &f.EASRemoteID, &f.EASSyncKey, &f.ParentRemoteID, &f.DisplayName, &f.FolderType,
 		&f.UnreadCount, &f.TotalCount, &f.ChildFolderCount, &f.NextCursor, &hasMore,
 	)
 	if err != nil {
@@ -1881,10 +1984,24 @@ func (s *MailStore) UpsertFoldersDual(accountID string, incoming []Folder, viaEA
 				matched, found = ef, true
 			}
 			if found {
-				_, err := tx.Exec(`UPDATE folders SET eas_remote_id = ?, display_name = ? WHERE id = ?`,
-					easID, inc.DisplayName, matched.ID)
+				_, err := tx.Exec(`
+UPDATE folders
+SET eas_remote_id = ?,
+	eas_sync_key = CASE WHEN eas_remote_id != ? THEN '' ELSE eas_sync_key END,
+	next_cursor = CASE WHEN eas_remote_id != ? AND next_cursor LIKE 'eas:%' THEN '' ELSE next_cursor END,
+	has_more = CASE WHEN eas_remote_id != ? AND next_cursor LIKE 'eas:%' THEN 0 ELSE has_more END,
+	display_name = ?
+WHERE id = ?`,
+					easID, easID, easID, easID, inc.DisplayName, matched.ID)
 				if err != nil {
 					return nil, err
+				}
+				if matched.EASRemoteID != easID {
+					matched.EASSyncKey = ""
+					if strings.HasPrefix(matched.NextCursor, "eas:") {
+						matched.NextCursor = ""
+						matched.HasMore = false
+					}
 				}
 				matched.EASRemoteID = easID
 				matched.DisplayName = inc.DisplayName
@@ -1902,10 +2019,13 @@ func (s *MailStore) UpsertFoldersDual(accountID string, incoming []Folder, viaEA
 			newRemote := "eas:" + easID
 			newID := folderLocalID(accountID, newRemote)
 			_, err := tx.Exec(`
-INSERT INTO folders (id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)
+INSERT INTO folders (id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, '', 0)
 ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	eas_remote_id = excluded.eas_remote_id,
+	eas_sync_key = CASE WHEN folders.eas_remote_id != excluded.eas_remote_id THEN '' ELSE folders.eas_sync_key END,
+	next_cursor = CASE WHEN folders.eas_remote_id != excluded.eas_remote_id AND folders.next_cursor LIKE 'eas:%' THEN '' ELSE folders.next_cursor END,
+	has_more = CASE WHEN folders.eas_remote_id != excluded.eas_remote_id AND folders.next_cursor LIKE 'eas:%' THEN 0 ELSE folders.has_more END,
 	parent_remote_id = excluded.parent_remote_id,
 	display_name = excluded.display_name,
 	folder_type = excluded.folder_type
