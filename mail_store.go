@@ -1984,29 +1984,23 @@ func (s *MailStore) UpsertFoldersDual(accountID string, incoming []Folder, viaEA
 				matched, found = ef, true
 			}
 			if found {
-				if matched.EASRemoteID != easID {
-					_, err := tx.Exec(`
+				_, err := tx.Exec(`
 UPDATE folders
 SET eas_remote_id = ?,
-	eas_sync_key = '',
-	next_cursor = CASE WHEN next_cursor LIKE 'eas:%' THEN '' ELSE next_cursor END,
-	has_more = CASE WHEN next_cursor LIKE 'eas:%' THEN 0 ELSE has_more END,
+	eas_sync_key = CASE WHEN eas_remote_id != ? THEN '' ELSE eas_sync_key END,
+	next_cursor = CASE WHEN eas_remote_id != ? AND next_cursor LIKE 'eas:%' THEN '' ELSE next_cursor END,
+	has_more = CASE WHEN eas_remote_id != ? AND next_cursor LIKE 'eas:%' THEN 0 ELSE has_more END,
 	display_name = ?
 WHERE id = ?`,
-						easID, inc.DisplayName, matched.ID)
-					if err != nil {
-						return nil, err
-					}
+					easID, easID, easID, easID, inc.DisplayName, matched.ID)
+				if err != nil {
+					return nil, err
+				}
+				if matched.EASRemoteID != easID {
 					matched.EASSyncKey = ""
 					if strings.HasPrefix(matched.NextCursor, "eas:") {
 						matched.NextCursor = ""
 						matched.HasMore = false
-					}
-				} else {
-					_, err := tx.Exec(`UPDATE folders SET eas_remote_id = ?, display_name = ? WHERE id = ?`,
-						easID, inc.DisplayName, matched.ID)
-					if err != nil {
-						return nil, err
 					}
 				}
 				matched.EASRemoteID = easID

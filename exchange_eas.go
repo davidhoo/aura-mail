@@ -752,7 +752,7 @@ func (c *EASClient) FetchFolderMessages(
 				syncKey = strings.TrimSpace(col.childText("SyncKey"))
 			}
 		}
-		if syncKey == "" {
+		if syncKey == "" || syncKey == "0" {
 			return RemoteMessagePage{}, errors.New("EAS Sync 未返回初始 SyncKey")
 		}
 	}
@@ -802,7 +802,10 @@ func (c *EASClient) FetchFolderMessages(
 					if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
 						return RemoteMessagePage{}, errors.New("EAS Sync 重试响应目录不匹配")
 					}
-					if freshKey := strings.TrimSpace(col.childText("SyncKey")); freshKey != "" {
+					if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
+						return RemoteMessagePage{}, &easSyncStatusError{Op: "初始化目录", Status: st}
+					}
+					if freshKey := strings.TrimSpace(col.childText("SyncKey")); freshKey != "" && freshKey != "0" {
 						tree, err = c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, buildSyncReq(freshKey, false), onPolicyUpdated)
 					}
 				}

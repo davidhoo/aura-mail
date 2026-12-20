@@ -788,6 +788,13 @@ func newStrictEASSyncServer(t *testing.T, folderID string, items []easStrictItem
 				st.syncZeroCalls++
 				st.knownServerIDs = map[string]bool{}
 				st.initialSyncPending = true
+				if colID != st.folderID {
+					writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+						wbText(cpAirSync, "CollectionId", colID),
+						wbText(cpAirSync, "Status", "8"),
+					))))
+					return
+				}
 				st.seq++
 				st.currentSyncKey = fmt.Sprintf("sk-init-%d", st.seq)
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
@@ -855,6 +862,13 @@ func newStrictEASSyncServer(t *testing.T, folderID string, items []easStrictItem
 			ch := cmds.child("Change")
 			sid := ch.childText("ServerId")
 			st.changeIDs = append(st.changeIDs, sid)
+			if colID != st.folderID {
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "8"),
+				))))
+				return
+			}
 			if reqSK != st.currentSyncKey {
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
 					wbText(cpAirSync, "CollectionId", colID),
@@ -1577,6 +1591,7 @@ func TestEASSetMessageReadStatus3ClearsStaleCursorOnRetryFailure(t *testing.T) {
 
 	f, _ := newStrictEASFixture(t, srv.URL)
 	f.svc.easClient = newEASClient(srv.Client())
+	_ = f.store.UpdateFolderEASSyncKey(f.folder.ID, "17", "sk-bad-old")
 	_ = f.store.UpdateFolderCursor(f.folder.ID, "eas:w30:sk-bad-old", true)
 	d1 := time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC)
 	_ = f.store.UpsertMessageSummariesDual([]MessageSummary{{
@@ -1708,5 +1723,146 @@ func TestEASSyncAccountAndSyncFolderPersistSyncKeyForWrite(t *testing.T) {
 	defer st.mu.Unlock()
 	if st.syncZeroCalls != afterFldZero {
 		t.Fatalf("SyncFolder 后标未读不得再发 SyncKey=0（%d -> %d）", afterFldZero, st.syncZeroCalls)
+	}
+}
+
+// TestEASBootstrappedStatus3ClearsInvalidKeyAndCursor 回归：
+// 冷启动建链后回写命中 Status=3 时，提前返回仍必须清空刚落库的失效 eas_sync_key 与 eas: 游标，且不重复发 SyncKey=0。
+func TestEASBootstrappedStatus3ClearsInvalidKeyAndCursor(t *testing.T) {
+	d1 := time.Date(2026, 4, 13, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	syncZeroCalls := 0
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("MS-ASProtocolVersions", "14.1")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("Cmd") != "Sync" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		tree, _ := wbxmlDecode(raw)
+		col := tree.child("Collections").child("Collection")
+		colID := col.childText("CollectionId")
+		reqSK := strings.TrimSpace(col.childText("SyncKey"))
+		writeWB := func(node *wbNode) {
+			b, _ := wbxmlEncode(node)
+			w.Header().Set("Content-Type", "application/vnd.ms-sync.wbxml")
+			_, _ = w.Write(b)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if reqSK == "0" {
+			syncZeroCalls++
+			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+				wbText(cpAirSync, "SyncKey", "sk-init-1"),
+				wbText(cpAirSync, "CollectionId", colID),
+				wbText(cpAirSync, "Status", "1"),
+			))))
+			return
+		}
+		if col.child("Commands") == nil {
+			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+				wbText(cpAirSync, "SyncKey", "sk-ready-1"),
+				wbText(cpAirSync, "CollectionId", colID),
+				wbText(cpAirSync, "Status", "1"),
+				wbElem(cpAirSync, "Commands",
+					wbElem(cpAirSync, "Add",
+						wbText(cpAirSync, "ServerId", "17:1"),
+						wbElem(cpAirSync, "ApplicationData",
+							wbText(cpEmail, "Subject", "冷启动 3 清理测试"),
+							wbText(cpEmail, "From", `"甲" <sender-a@example.org>`),
+							wbText(cpEmail, "DateReceived", d1.Format("2006-01-02T15:04:05.000Z")),
+							wbText(cpEmail, "Read", "0"),
+						),
+					),
+				),
+			))))
+			return
+		}
+		// 模拟刚建链完就被其他设备重置，Change 返回 Status=3
+		writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+			wbText(cpAirSync, "CollectionId", colID),
+			wbText(cpAirSync, "Status", "3"),
+		))))
+	}))
+	defer srv.Close()
+
+	f, _ := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	_ = f.store.UpsertMessageSummariesDual([]MessageSummary{{
+		AccountID: f.acc.ID, FolderID: f.folder.ID, EASRemoteID: "17:1",
+		Subject: "冷启动 3 清理测试", SenderName: "甲", SenderEmail: "sender-a@example.org", ReceivedAt: d1.UnixMilli(),
+	}}, true)
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+
+	err := f.svc.SetMessageRead(context.Background(), msgs[0].ID, true)
+	if err == nil || !strings.Contains(err.Error(), "状态码 3") {
+		t.Fatalf("应返回状态码 3 错误，实际：%v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if syncZeroCalls != 1 {
+		t.Fatalf("冷启动建链后命中 Status=3 不应重复发第二轮 SyncKey=0，实际 %d", syncZeroCalls)
+	}
+	after, _ := f.store.GetFolder(f.folder.ID)
+	if after.EASSyncKey != "" || after.NextCursor != "" || after.HasMore {
+		t.Fatalf("冷启动建链后命中 Status=3 应清空失效 eas_sync_key 与游标，实际：%+v", after)
+	}
+}
+
+// TestEASRetryInitCollectionStatus12PreservesError 回归：
+// 首页摘要截断触发 retryInit 后若集合级 Status=12，必须保留 easSyncStatusError 供上层识别刷新目录。
+func TestEASRetryInitCollectionStatus12PreservesError(t *testing.T) {
+	step := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("MS-ASProtocolVersions", "14.1")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("Cmd") != "Sync" {
+			http.NotFound(w, r)
+			return
+		}
+		step++
+		raw, _ := io.ReadAll(r.Body)
+		tree, _ := wbxmlDecode(raw)
+		colID := tree.child("Collections").child("Collection").childText("CollectionId")
+		writeWB := func(node *wbNode) {
+			b, _ := wbxmlEncode(node)
+			w.Header().Set("Content-Type", "application/vnd.ms-sync.wbxml")
+			_, _ = w.Write(b)
+		}
+		switch step {
+		case 1:
+			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+				wbText(cpAirSync, "SyncKey", "sk-init-1"),
+				wbText(cpAirSync, "CollectionId", colID),
+				wbText(cpAirSync, "Status", "1"),
+			))))
+		case 2:
+			// 触发 EOF 截断兜底进入 retryInit
+			w.Header().Set("Content-Type", "application/vnd.ms-sync.wbxml")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0x03, 0x01})
+		default:
+			// retryInit 返回集合级 Status=12
+			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+				wbText(cpAirSync, "CollectionId", colID),
+				wbText(cpAirSync, "Status", "12"),
+			))))
+		}
+	}))
+	defer srv.Close()
+
+	client := newEASClient(srv.Client())
+	_, err := client.FetchFolderMessages(context.Background(), "acc", "fld", "17", srv.URL, "u", "p", "DEV", "14.1", "PK", 30, "", 50, nil)
+	if !isEASFolderHierarchyChangedError(err) {
+		t.Fatalf("retryInit 集合级 Status=12 必须返回可识别的目录变更错误，实际：%v", err)
 	}
 }

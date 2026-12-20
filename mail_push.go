@@ -386,6 +386,17 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		unlock := s.lockEASFolderOp(acc.ID, inbox.ID)
 		defer unlock()
 
+		// 持锁后重读目录映射，避免 Ping 长挂起期间目录重映射后仍用旧 CollectionId 拉取并误清新目录映射
+		latest, gErr := store.GetFolder(inbox.ID)
+		if gErr != nil || latest.AccountID != acc.ID {
+			return false
+		}
+		inbox = latest
+		inboxEASID = easFolderRemoteID(inbox)
+		if inboxEASID == "" {
+			return false
+		}
+
 		page, err := s.getEASClient().FetchFolderMessages(
 			syncCtx,
 			acc.ID,
@@ -403,6 +414,10 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 			s.makeEASPolicyUpdater(acc.ID, easSecret),
 		)
 		if err != nil {
+			return false
+		}
+		current, cErr := store.GetFolder(inbox.ID)
+		if cErr != nil || current.AccountID != acc.ID || easFolderRemoteID(current) != inboxEASID {
 			return false
 		}
 		if nextSK := strings.TrimSpace(page.NextCursor); nextSK != "" && nextSK != "0" {
