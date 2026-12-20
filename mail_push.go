@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -379,11 +380,13 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
+	inboxEASID := easFolderRemoteID(inbox)
+	unlock := s.lockEASFolderOp(acc.ID, inbox.ID)
 	page, err := s.getEASClient().FetchFolderMessages(
 		syncCtx,
 		acc.ID,
 		inbox.ID,
-		easFolderRemoteID(inbox),
+		inboxEASID,
 		easEndpointForAccount(acc),
 		easSecret.Username,
 		easSecret.Password,
@@ -396,8 +399,14 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		s.makeEASPolicyUpdater(acc.ID, easSecret),
 	)
 	if err != nil {
+		unlock()
 		return
 	}
+	if strings.TrimSpace(page.NextCursor) != "" {
+		_ = store.UpdateFolderEASSyncKey(inbox.ID, inboxEASID, page.NextCursor)
+	}
+	// SyncKey 重置/重同步前记录「本地已读且带 EAS 身份」的目标，避免重同步把用户手动已读改回未读
+	localRead := s.captureLocalReadOverEASTargets(store, acc, inbox, page.Messages)
 	// SyncKey 重置/重同步后旧 ServerId 已失效，先清空目录映射再由响应按 Message-ID/内容指纹重绑定
 	_ = store.InvalidateFolderEASRemoteIDs(acc.ID, inbox.ID)
 	var newlyArrived []MessageSummary
@@ -410,8 +419,11 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 				}
 			}
 		}
+		s.restoreLocalReadOverEASTargets(store, localRead)
 		store.RecalculateFolderUnreadCount(inbox.ID)
 	}
+	unlock()
+
 	s.healExchangeAccountUnreadCounts(store, acc, inbox.ID)
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	_ = MailUpdated.Broadcast("eas-push")

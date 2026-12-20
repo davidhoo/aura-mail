@@ -72,7 +72,9 @@ type MailService struct {
 	autoUnavailableScope string                     // 最近一次广播的不可用服务（decision / llm）
 	transportMu          sync.RWMutex
 	transportState       map[string]*ewsFallbackState
-	easFolderSyncMu      sync.Mutex // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
+	easFolderSyncMu      sync.Mutex             // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
+	easFolderOpMu        sync.Mutex             // 保护 easFolderOpLocks map
+	easFolderOpLocks     map[string]*sync.Mutex // 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，锁序：folderOpLock -> easFolderSyncMu
 	pushMu               sync.RWMutex
 	pushWorkers          map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
@@ -1959,8 +1961,8 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 				if resolveErr != nil {
 					return resolveErr
 				}
-				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-					return s.getEASClient().SetReadStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, isRead, updater)
+				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+					return s.getEASClient().SetReadStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, isRead, updater)
 				})
 				return wErr
 			},
@@ -1977,8 +1979,8 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 			syncErr = errors.New("该邮件缺少服务器索引，请先同步账号后重试")
 			break
 		}
-		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-			return s.getEASClient().SetReadStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, isRead, updater)
+		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, prevSummary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+			return s.getEASClient().SetReadStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, isRead, updater)
 		})
 	case ProviderIMAP:
 		if acc.Paused {
@@ -2898,12 +2900,14 @@ func (s *MailService) fetchEASOlderBatch(
 	// 最多跨越 8 页（每页 50 封），一旦发现超出当前本地已有历史的新邮件即立刻停止返回，兼顾连贯性与响应速度
 	for step := 0; step < 8; step++ {
 		syncFromZero := strings.TrimSpace(cursor) == ""
+		unlock := s.lockEASFolderOp(acc.ID, folder.ID)
 		p, err := s.getEASClient().FetchFolderMessages(
 			ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc),
 			secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey,
 			windowDays, cursor, 50, s.makeEASPolicyUpdater(acc.ID, secret),
 		)
 		if err != nil {
+			unlock()
 			if step == 0 && cursor != "" {
 				// 旧 SyncKey 失效（Status 3 等）时自动重置为全历史从头翻页
 				cursor = ""
@@ -2915,6 +2919,9 @@ func (s *MailService) fetchEASOlderBatch(
 			}
 			return RemoteMessagePage{}, err
 		}
+		if strings.TrimSpace(p.NextCursor) != "" {
+			_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, p.NextCursor)
+		}
 		lastPage = p
 		combined = append(combined, p.Messages...)
 		if syncFromZero {
@@ -2923,6 +2930,7 @@ func (s *MailService) fetchEASOlderBatch(
 		if len(p.Messages) > 0 {
 			_ = store.UpsertMessageSummariesDual(p.Messages, true)
 		}
+		unlock()
 		if store.CountLocalFolderMessages(folder.ID) > knownLocalBefore {
 			break
 		}
@@ -4364,8 +4372,8 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 				if resolveErr != nil {
 					return resolveErr
 				}
-				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-					return s.getEASClient().SetFlagStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, next, updater)
+				_, wErr := s.easItemWriteWithSelfHealResult(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+					return s.getEASClient().SetFlagStatus(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, next, updater)
 				})
 				return wErr
 			},
@@ -4382,8 +4390,8 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
 			break
 		}
-		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-			return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, next, updater)
+		_, syncErr = s.easItemWriteWithSelfHealResult(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+			return s.getEASClient().SetFlagStatus(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, next, updater)
 		})
 	case ProviderIMAP:
 		if next {
@@ -4453,8 +4461,8 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 				if resolveErr != nil {
 					return resolveErr
 				}
-				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-					return s.getEASClient().UpdateCategories(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, msgID, clean, updater)
+				return s.easItemWriteWithSelfHeal(c, store, acc, easSecret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+					return s.getEASClient().UpdateCategories(cc, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, fldID, syncKey, msgID, clean, updater)
 				})
 			},
 		)
@@ -4469,8 +4477,8 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 			syncErr = errors.New("该邮件缺少外网通道索引，请先同步账号后重试")
 			break
 		}
-		syncErr = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, msgID string, updater func(string)) error {
-			return s.getEASClient().UpdateCategories(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, msgID, clean, updater)
+		syncErr = s.easItemWriteWithSelfHeal(ctx, store, acc, secret, folder, summary, easMsgID, func(cc context.Context, fldID, syncKey, msgID string, updater func(string)) (string, error) {
+			return s.getEASClient().UpdateCategories(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, clean, updater)
 		})
 	case ProviderIMAP:
 		keep := map[string]bool{}
@@ -5181,19 +5189,38 @@ func (s *MailService) fetchFolderPageDual(ctx context.Context, acc Account, secr
 				if fldEASID == "" {
 					return errors.New("该文件夹尚未与外网免 VPN 目录对齐，请先同步账号")
 				}
+				unlock := s.lockEASFolderOp(acc.ID, folder.ID)
+				defer unlock()
 				var eErr error
 				p, eErr = s.getEASClient().FetchFolderMessages(c, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, easSecret))
 				if eErr == nil {
-					s.invalidateEASFolderMappingsOnFullSync(nil, acc, folder, cursor)
+					store := s.store
+					if store == nil {
+						store, _ = s.ensureStore()
+					}
+					if store != nil && strings.TrimSpace(p.NextCursor) != "" {
+						_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, p.NextCursor)
+					}
+					s.invalidateEASFolderMappingsOnFullSync(store, acc, folder, cursor)
 				}
 				return eErr
 			},
 		)
 		return p, viaEAS, err
 	case ProviderExchangeEAS:
-		p, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, easFolderRemoteID(folder), acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, secret))
+		fldEASID := easFolderRemoteID(folder)
+		unlock := s.lockEASFolderOp(acc.ID, folder.ID)
+		defer unlock()
+		p, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, acc.SyncWindowDays, cursor, pageSize, s.makeEASPolicyUpdater(acc.ID, secret))
 		if err == nil {
-			s.invalidateEASFolderMappingsOnFullSync(nil, acc, folder, cursor)
+			store := s.store
+			if store == nil {
+				store, _ = s.ensureStore()
+			}
+			if store != nil && strings.TrimSpace(p.NextCursor) != "" {
+				_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, p.NextCursor)
+			}
+			s.invalidateEASFolderMappingsOnFullSync(store, acc, folder, cursor)
 		}
 		return p, true, err
 	case ProviderIMAP:
@@ -5303,6 +5330,24 @@ func (s *MailService) restorePureEASMessageServerIDs(store *MailStore, acc Accou
 	}
 }
 
+// lockEASFolderOp 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，避免并发 SyncKey 踩踏。
+// 锁序铁律：严格单向 folderOpLock -> easFolderSyncMu，绝不在持有 easFolderSyncMu 时请求本锁。
+func (s *MailService) lockEASFolderOp(accountID, folderID string) func() {
+	key := accountID + "\x00" + folderID
+	s.easFolderOpMu.Lock()
+	if s.easFolderOpLocks == nil {
+		s.easFolderOpLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.easFolderOpLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.easFolderOpLocks[key] = mu
+	}
+	s.easFolderOpMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 // syncEASFolderFirstPage 轻量刷新单个目录的 EAS 首页快照（SyncKey=0 重同步），并按 Message-ID/内容指纹合并回本地映射。
 func (s *MailService) syncEASFolderFirstPage(
 	ctx context.Context,
@@ -5312,20 +5357,40 @@ func (s *MailService) syncEASFolderFirstPage(
 	folder Folder,
 	fldEASID string,
 ) ([]MessageSummary, error) {
+	unlock := s.lockEASFolderOp(acc.ID, folder.ID)
+	defer unlock()
+	msgs, _, err := s.syncEASFolderFirstPageLocked(ctx, store, acc, easSecret, folder, fldEASID)
+	return msgs, err
+}
+
+// syncEASFolderFirstPageLocked 同 syncEASFolderFirstPage，要求调用方已持有 lockEASFolderOp(acc.ID, folder.ID)；
+// 返回本次拉取的摘要列表及可用于后续状态回写的最新有效 SyncKey（同步落库 eas_sync_key）。
+func (s *MailService) syncEASFolderFirstPageLocked(
+	ctx context.Context,
+	store *MailStore,
+	acc Account,
+	easSecret AccountSecret,
+	folder Folder,
+	fldEASID string,
+) ([]MessageSummary, string, error) {
 	pinnedRows, prevEASByID := s.pinPureEASMessageServerIDs(store, acc, folder)
 	page, err := s.getEASClient().FetchFolderMessages(ctx, acc.ID, folder.ID, fldEASID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, acc.SyncWindowDays, "", 50, s.makeEASPolicyUpdater(acc.ID, easSecret))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	current, err := store.GetFolder(folder.ID)
 	if err != nil || current.AccountID != acc.ID || easFolderRemoteID(current) != fldEASID {
-		return nil, errors.New("同步期间目录映射已变化")
+		return nil, "", errors.New("同步期间目录映射已变化")
+	}
+	nextSK := strings.TrimSpace(page.NextCursor)
+	if nextSK != "" && nextSK != "0" {
+		_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, nextSK)
 	}
 	// 记录「本地已读且带 EAS 身份」的行：重同步会清空并重绑 eas_remote_id，必须在清空前读取
 	localRead := s.captureLocalReadOverEASTargets(store, acc, folder, page.Messages)
 	// 本次请求从 SyncKey=0 开始，旧同步状态下的 ServerId 全部失效，必须先清空再由响应重映射
 	if err := store.InvalidateFolderEASRemoteIDs(acc.ID, folder.ID); err != nil {
-		return nil, err
+		return nil, nextSK, err
 	}
 	var inserted, stored []MessageSummary
 	if len(page.Messages) > 0 {
@@ -5333,12 +5398,12 @@ func (s *MailService) syncEASFolderFirstPage(
 		var uErr error
 		inserted, stored, uErr = store.upsertMessageSummariesDualWithHints(page.Messages, true, prevEASByID)
 		if uErr != nil {
-			return page.Messages, uErr
+			return page.Messages, nextSK, uErr
 		}
 	}
 	s.restoreLocalReadOverEASTargets(store, localRead)
 	s.restorePureEASMessageServerIDs(store, acc, folder, page.Messages, inserted, stored, pinnedRows)
-	return page.Messages, nil
+	return page.Messages, nextSK, nil
 }
 
 // captureLocalReadOverEASTargets 在 EAS 目录重同步入库前，记录「服务器仍报未读、但本地已是已读且行带 EAS 身份」的目标：
@@ -5436,19 +5501,20 @@ func (s *MailService) easItemWriteWithSelfHeal(
 	folder Folder,
 	summary MessageSummary,
 	easMsgID string,
-	write func(c context.Context, folderRemoteID, itemRemoteID string, onPolicyUpdated func(string)) error,
+	write func(c context.Context, folderRemoteID, syncKey, itemRemoteID string, onPolicyUpdated func(string)) (string, error),
 ) error {
 	_, err := s.easItemWriteWithSelfHealResult(ctx, store, acc, easSecret, folder, summary, easMsgID, write)
 	return err
 }
 
 // easItemWriteWithSelfHealResult 同 easItemWriteWithSelfHeal，并额外返回自愈是否已尝试，便于上层给出准确提示。
-// 命中状态码 6/8（ServerId 失效 / Object not found）时的自愈顺序：
-//  1. 先按 FolderSync 刷新目录映射：目录 CollectionId 过期时，只刷新目录内 ServerId 而仍用旧 CollectionId 重试必然继续失败；
-//  2. 再按 SyncKey=0 重同步该目录，用本次响应按内容指纹把邮件重定位到当前 ServerId（直接使用响应，不依赖是否写回本地映射）。
+// 每次回写复用目录持久化的有效 eas_sync_key（严禁发 SyncKey=0 清空服务端 IdMapping），并在成功后推进落库。
+// 当本地尚无有效 SyncKey 或命中状态码 3/6/8/12 时的自愈顺序：
+//  1. 必要时按 FolderSync 刷新目录映射（CollectionId 变化后直接用新 CollectionId 重建 SyncState）；
+//  2. 按 SyncKey=0 重同步该目录以建立有效 SyncState（freshSK），直接复用 freshSK 并用本次响应按内容指纹重定位 ServerId 后重试。
 //
-// 两条合法路径都定位不到该邮件时，保留原始状态码 6/8 错误如实上报：AirSync Sync/Change 只接受真实 CollectionId +
-// 目录内 ServerId，Search 换来的 LongId 不能用于 Sync 回写，绝不为此发起协议上必然失败的请求。
+// 两条合法路径都定位不到该邮件时，保留原始状态码错误如实上报：AirSync Sync/Change 只接受真实 CollectionId +
+// 有效 SyncKey + 目录内 ServerId，Search 换来的 LongId 不能用于 Sync 回写，绝不为此发起协议上必然失败的请求。
 func (s *MailService) easItemWriteWithSelfHealResult(
 	ctx context.Context,
 	store *MailStore,
@@ -5457,45 +5523,101 @@ func (s *MailService) easItemWriteWithSelfHealResult(
 	folder Folder,
 	summary MessageSummary,
 	easMsgID string,
-	write func(c context.Context, folderRemoteID, itemRemoteID string, onPolicyUpdated func(string)) error,
+	write func(c context.Context, folderRemoteID, syncKey, itemRemoteID string, onPolicyUpdated func(string)) (string, error),
 ) (easWriteReport, error) {
+	unlock := s.lockEASFolderOp(acc.ID, folder.ID)
+	defer unlock()
+
 	updater := s.makeEASPolicyUpdater(acc.ID, easSecret)
+	if latest, gErr := store.GetFolder(folder.ID); gErr == nil {
+		folder = latest
+	}
 	fldEASID := easFolderRemoteID(folder)
-	wErr := write(ctx, fldEASID, easMsgID, updater)
+	syncKey := strings.TrimSpace(folder.EASSyncKey)
+	if syncKey == "0" {
+		syncKey = ""
+	}
+	// 兼容老库升级平滑迁移：若 eas_sync_key 尚为空，则尝试复用已存的 EAS 翻页游标中的 SyncKey
+	if syncKey == "" {
+		if k, _, _, ok := parseEASCursorKey(folder.NextCursor); ok && k != "" && k != "0" {
+			syncKey = k
+		}
+	}
+	commitSyncKey := func(usedSK, nextSK string) {
+		nextSK = strings.TrimSpace(nextSK)
+		if nextSK == "" || nextSK == "0" {
+			return
+		}
+		_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, nextSK)
+		_ = store.AdvanceFolderEASCursor(folder.ID, usedSK, nextSK)
+	}
+
+	// 本地尚无有效目录 SyncKey：先执行一次完整建链同步（0 -> sk_init -> 内容拉取 -> freshSK），
+	// 并按内容指纹重定位 ServerId 后再直接复用 freshSK 回写（绝不拿旧 ServerId 盲写）。
+	if syncKey == "" {
+		report := easWriteReport{healed: true}
+		pageMsgs, freshSK, pErr := s.syncEASFolderFirstPageLocked(ctx, store, acc, easSecret, folder, fldEASID)
+		if pErr != nil && (isEASStaleServerIDError(pErr) || isEASFolderHierarchyChangedError(pErr)) {
+			if refreshedFolder, ok := s.refreshEASFolderMapping(ctx, store, acc, easSecret, folder); ok {
+				if newFldID := easFolderRemoteID(refreshedFolder); newFldID != "" && newFldID != fldEASID {
+					folder, fldEASID = refreshedFolder, newFldID
+					pageMsgs, freshSK, pErr = s.syncEASFolderFirstPageLocked(ctx, store, acc, easSecret, folder, fldEASID)
+				}
+			}
+		}
+		if pErr != nil {
+			return report, pErr
+		}
+		if freshSK == "" || freshSK == "0" {
+			return report, errors.New("无法建立有效的 EAS 目录同步状态")
+		}
+		syncKey = freshSK
+		newEASID := matchEASRefreshedSummary(pageMsgs, summary)
+		if newEASID == "" {
+			return report, &easWriteStatusError{Status: "8"}
+		}
+		if strings.TrimSpace(summary.EASRemoteID) == "" {
+			_ = store.BindMessageEASRemoteID(summary.ID, newEASID)
+		}
+		easMsgID = newEASID
+	}
+
+	nextSK, wErr := write(ctx, fldEASID, syncKey, easMsgID, updater)
 	if wErr == nil {
+		commitSyncKey(syncKey, nextSK)
 		return easWriteReport{}, nil
 	}
-	if !isEASStaleServerIDError(wErr) {
+	if !isEASStaleServerIDError(wErr) && !isEASInvalidSyncKeyError(wErr) && !isEASFolderHierarchyChangedError(wErr) {
 		return easWriteReport{}, wErr
 	}
+
 	report := easWriteReport{healed: true}
 	lastErr := wErr
-	// 阶段 1：目录映射可能已过期（服务器重建集合后 CollectionId 变化），刷新后按新 CollectionId 再试
-	if refreshedFolder, ok := s.refreshEASFolderMapping(ctx, store, acc, easSecret, folder); ok {
-		if newFldID := easFolderRemoteID(refreshedFolder); newFldID != "" && newFldID != fldEASID {
-			folder, fldEASID = refreshedFolder, newFldID
-			if rErr := write(ctx, fldEASID, easMsgID, updater); rErr == nil {
-				return report, nil
-			} else if isEASStaleServerIDError(rErr) {
-				lastErr = rErr
+	if isEASInvalidSyncKeyError(wErr) {
+		_ = store.UpdateFolderEASSyncKey(folder.ID, fldEASID, "")
+	}
+	// 阶段 1：目录映射可能已过期（Status 6/8/12），先用 FolderSync 刷新 CollectionId；
+	// 刷新后不拿旧目录的 SyncKey 去试新目录，直接进入阶段 2 重建有效 SyncState。
+	if isEASStaleServerIDError(wErr) || isEASFolderHierarchyChangedError(wErr) {
+		if refreshedFolder, ok := s.refreshEASFolderMapping(ctx, store, acc, easSecret, folder); ok {
+			if newFldID := easFolderRemoteID(refreshedFolder); newFldID != "" && newFldID != fldEASID {
+				folder, fldEASID = refreshedFolder, newFldID
 			}
 		}
 	}
-	// 阶段 2：目录内 ServerId 已失效，按 SyncKey=0 重同步并按内容指纹重定位后重试一次
-	if pageMsgs, pErr := s.syncEASFolderFirstPage(ctx, store, acc, easSecret, folder, fldEASID); pErr == nil && len(pageMsgs) > 0 {
+	// 阶段 2：重建有效目录 SyncState（保留 freshSK），按内容指纹重定位 ServerId 后直接携 freshSK 重试一次
+	if pageMsgs, freshSK, pErr := s.syncEASFolderFirstPageLocked(ctx, store, acc, easSecret, folder, fldEASID); pErr == nil && freshSK != "" && freshSK != "0" && len(pageMsgs) > 0 {
 		// 只看本次重同步的响应：本地映射可能已被并发清理，不能依赖入库后再读
 		if newEASID := matchEASRefreshedSummary(pageMsgs, summary); newEASID != "" {
 			// 仅给原本没有 EAS 身份的行补写映射；已有身份的行由目录重同步按指纹更新，避免覆盖并发结果
 			if strings.TrimSpace(summary.EASRemoteID) == "" {
 				_ = store.BindMessageEASRemoteID(summary.ID, newEASID)
 			}
-			if rErr := write(ctx, fldEASID, newEASID, updater); rErr == nil {
+			if rNextSK, rErr := write(ctx, fldEASID, freshSK, newEASID, updater); rErr == nil {
+				commitSyncKey(freshSK, rNextSK)
 				return report, nil
 			} else {
 				lastErr = rErr
-				if !isEASStaleServerIDError(rErr) {
-					return report, lastErr
-				}
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,11 +26,18 @@ type easStatus8Server struct {
 	mu sync.Mutex
 
 	folderSyncCalls   int
+	syncZeroCalls     int
+	changeSyncKeys    []string // 每次 Change 携带的 SyncKey
 	collectionChanges []string // 每次 Change/MoveItems 使用的 CollectionId
 	writeServerIDs    []string // 每次 Change 使用的 ServerId
 	lastRead          string
 	lastFlag          string
 	lastCategories    []string
+
+	currentSyncKey     string
+	initialSyncPending bool
+	knownServerIDs     map[string]bool
+	seq                int
 
 	restoreServerID string // 目录重同步响应里该邮件的当前 ServerId（为空表示服务器汇总窗口已不含该邮件）
 	reuseServerID   bool   // 重同步后当前 ServerId 仍指向别的邮件（确实无法按内容指纹定位）
@@ -37,7 +45,12 @@ type easStatus8Server struct {
 
 func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID bool) (*httptest.Server, *easStatus8Server) {
 	t.Helper()
-	st := &easStatus8Server{restoreServerID: restoreServerID, reuseServerID: reuseServerID}
+	st := &easStatus8Server{
+		restoreServerID: restoreServerID,
+		reuseServerID:   reuseServerID,
+		currentSyncKey:  "sk-ready-0",
+		knownServerIDs:  map[string]bool{},
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			w.Header().Set("MS-ASProtocolVersions", "14.1")
@@ -71,7 +84,12 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 		case "Sync":
 			col := tree.child("Collections").child("Collection")
 			colID := col.childText("CollectionId")
-			if col.childText("SyncKey") == "0" {
+			reqSK := strings.TrimSpace(col.childText("SyncKey"))
+			if reqSK == "0" {
+				st.syncZeroCalls++
+				// 真实 Exchange ActiveSync 语义：SyncKey=0 会立刻清空 IdMapping 与 SyncState
+				st.knownServerIDs = map[string]bool{}
+				st.initialSyncPending = true
 				// 只有当前目录映射（21）才能拿到 SyncKey；旧映射一律对象不存在
 				if colID != "21" {
 					writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
@@ -80,8 +98,10 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 					))))
 					return
 				}
+				st.seq++
+				st.currentSyncKey = fmt.Sprintf("sk-init-%d", st.seq)
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
-					wbText(cpAirSync, "SyncKey", "sk-1"),
+					wbText(cpAirSync, "SyncKey", st.currentSyncKey),
 					wbText(cpAirSync, "CollectionId", colID),
 					wbText(cpAirSync, "Status", "1"),
 				))))
@@ -89,13 +109,15 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 			}
 			cmds := col.child("Commands")
 			if cmds == nil {
-				// 目录首页刷新：只返回仍有效的邮件（重发时 ServerId 已顺延；被复用时不返回旧邮件）
+				// 目录首页刷新：完成内容同步后才退出 initialSyncPending 并填充 IdMapping
 				var adds []*wbNode
 				serverID := ""
 				if !st.reuseServerID {
 					serverID = st.restoreServerID
 				}
+				st.knownServerIDs = map[string]bool{}
 				if serverID != "" && colID == "21" {
+					st.knownServerIDs[serverID] = true
 					adds = append(adds, wbElem(cpAirSync, "Add",
 						wbText(cpAirSync, "ServerId", serverID),
 						wbElem(cpAirSync, "ApplicationData",
@@ -106,12 +128,19 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 						),
 					))
 				}
+				st.initialSyncPending = false
+				st.seq++
+				st.currentSyncKey = fmt.Sprintf("sk-ready-%d", st.seq)
 				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
-					wbText(cpAirSync, "SyncKey", "sk-2"),
+					wbText(cpAirSync, "SyncKey", st.currentSyncKey),
 					wbText(cpAirSync, "CollectionId", colID),
 					wbText(cpAirSync, "Status", "1"),
 					wbElem(cpAirSync, "Commands", adds...),
 				))))
+				return
+			}
+			if reqSK == "" || reqSK == "0" {
+				http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
 				return
 			}
 			ch := cmds.child("Change")
@@ -119,8 +148,16 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 			if ch != nil {
 				serverID = ch.childText("ServerId")
 			}
+			st.changeSyncKeys = append(st.changeSyncKeys, reqSK)
 			st.collectionChanges = append(st.collectionChanges, colID)
 			st.writeServerIDs = append(st.writeServerIDs, serverID)
+			if reqSK != st.currentSyncKey {
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "3"),
+				))))
+				return
+			}
 			if ad := ch.child("ApplicationData"); ad != nil {
 				if v := ad.childText("Read"); v != "" {
 					st.lastRead = v
@@ -136,13 +173,16 @@ func newEASStatus8Server(t *testing.T, restoreServerID string, reuseServerID boo
 					st.lastCategories = names
 				}
 			}
-			// 只有当前目录映射 + 当前有效 ServerId 才能写成功，其余一律对象不存在
+			// 只有完成内容同步、当前目录映射 + 当前有效 IdMapping 内 ServerId 才能写成功，其余一律状态码 8
 			status := "1"
-			if colID != "21" || serverID == "" || serverID != st.restoreServerID {
+			if st.initialSyncPending || colID != "21" || serverID == "" || !st.knownServerIDs[serverID] {
 				status = "8"
+			} else {
+				st.seq++
+				st.currentSyncKey = fmt.Sprintf("sk-next-%d", st.seq)
 			}
 			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
-				wbText(cpAirSync, "SyncKey", "sk-3"),
+				wbText(cpAirSync, "SyncKey", st.currentSyncKey),
 				wbText(cpAirSync, "CollectionId", colID),
 				wbText(cpAirSync, "Status", "1"),
 				wbElem(cpAirSync, "Responses",
@@ -184,6 +224,7 @@ func newStatus8Fixture(t *testing.T, easURL string) dualReadFixture {
 		t.Fatalf("写入邮件失败：%v", err)
 	}
 	_ = f.store.UpsertFolders([]Folder{{ID: f.folder.ID, AccountID: f.acc.ID, RemoteID: f.folder.RemoteID, EASRemoteID: "17", DisplayName: "收件箱", FolderType: "inbox", UnreadCount: 1}})
+	_ = f.store.UpdateFolderEASSyncKey(f.folder.ID, "17", "sk-ready-0")
 	f.msg = msg
 	f.received = received
 	return f
@@ -206,6 +247,9 @@ func TestSetMessageReadEASStatus8StaleFolderAndServerIDSelfHeals(t *testing.T) {
 	}
 	if st.folderSyncCalls == 0 {
 		t.Fatalf("状态码 8 时必须触发 FolderSync 刷新目录映射")
+	}
+	if st.syncZeroCalls != 1 {
+		t.Fatalf("自愈重建 SyncState 后应直接复用新 SyncKey 回写，严禁再次发 SyncKey=0，实际 SyncKey=0 次数：%d", st.syncZeroCalls)
 	}
 	if len(st.collectionChanges) == 0 || st.collectionChanges[len(st.collectionChanges)-1] != "21" {
 		t.Fatalf("自愈重试必须使用刷新后的 CollectionId=21，实际 %v", st.collectionChanges)
@@ -314,6 +358,14 @@ func TestSetMessageReadEASStatus8NoInvalidLongIDWritePreservesError(t *testing.T
 				return
 			}
 			if cmds := col.child("Commands"); cmds != nil {
+				reqSK := strings.TrimSpace(col.childText("SyncKey"))
+				if reqSK == "" || reqSK == "0" {
+					mu.Lock()
+					invalidRequests = append(invalidRequests, "empty-or-zero-synckey")
+					mu.Unlock()
+					http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
+					return
+				}
 				sid := cmds.child("Change").childText("ServerId")
 				mu.Lock()
 				seenWrites = append(seenWrites, colID+"/"+sid)
@@ -652,5 +704,511 @@ func TestSyncEASFolderFirstPageRebindsPureEASRowWhenServerIDShifts(t *testing.T)
 	}
 	if afterPure.EASRemoteID != "17:5" {
 		t.Fatalf("ServerId 顺延后纯 EAS 指纹行应绑定新 ServerId=17:5，实际 %q", afterPure.EASRemoteID)
+	}
+}
+
+// strictEASSyncState 严格模拟真实 Exchange ActiveSync (MS-ASCMD) 状态机：
+// 1. SyncKey=0 立即清空服务端 IdMapping 并置 initialSyncPending=true；
+// 2. 只有完成内容拉取后才退出 initialSyncPending 并填充 knownServerIDs；
+// 3. Change 必须携带与当前状态一致的非零 SyncKey，否则返回 Status=3；
+// 4. 在 initialSyncPending==true 或 ServerId 不在 knownServerIDs 中时返回 Status=8；
+// 5. 每次成功 Sync 推进 currentSyncKey。
+type strictEASSyncState struct {
+	mu                 sync.Mutex
+	folderID           string
+	items              []easStrictItem
+	currentSyncKey     string
+	initialSyncPending bool
+	knownServerIDs     map[string]bool
+	seq                int
+	moreAvailable      bool
+
+	syncZeroCalls  int
+	changeSyncKeys []string
+	changeIDs      []string
+	lastRead       map[string]string
+	lastFlag       map[string]string
+	lastCategories map[string][]string
+	invalidCalls   []string
+}
+
+type easStrictItem struct {
+	serverID string
+	subject  string
+	from     string
+	date     string
+	read     string
+}
+
+func newStrictEASSyncServer(t *testing.T, folderID string, items []easStrictItem, moreAvailable bool) (*httptest.Server, *strictEASSyncState) {
+	t.Helper()
+	st := &strictEASSyncState{
+		folderID:       folderID,
+		items:          items,
+		knownServerIDs: map[string]bool{},
+		moreAvailable:  moreAvailable,
+		lastRead:       map[string]string{},
+		lastFlag:       map[string]string{},
+		lastCategories: map[string][]string{},
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("MS-ASProtocolVersions", "14.1")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		cmd := r.URL.Query().Get("Cmd")
+		raw, _ := io.ReadAll(r.Body)
+		tree, _ := wbxmlDecode(raw)
+		writeWB := func(node *wbNode) {
+			b, _ := wbxmlEncode(node)
+			w.Header().Set("Content-Type", "application/vnd.ms-sync.wbxml")
+			_, _ = w.Write(b)
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		switch cmd {
+		case "FolderSync":
+			writeWB(wbElem(cpFolderHierarchy, "FolderSync",
+				wbText(cpFolderHierarchy, "Status", "1"),
+				wbElem(cpFolderHierarchy, "Changes",
+					wbElem(cpFolderHierarchy, "Add",
+						wbText(cpFolderHierarchy, "ServerId", st.folderID),
+						wbText(cpFolderHierarchy, "ParentId", "0"),
+						wbText(cpFolderHierarchy, "DisplayName", "收件箱"),
+						wbText(cpFolderHierarchy, "Type", "2"),
+					),
+				),
+			))
+		case "Sync":
+			col := tree.child("Collections").child("Collection")
+			colID := col.childText("CollectionId")
+			reqSK := strings.TrimSpace(col.childText("SyncKey"))
+			if reqSK == "0" {
+				st.syncZeroCalls++
+				st.knownServerIDs = map[string]bool{}
+				st.initialSyncPending = true
+				st.seq++
+				st.currentSyncKey = fmt.Sprintf("sk-init-%d", st.seq)
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+					wbText(cpAirSync, "SyncKey", st.currentSyncKey),
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "1"),
+				))))
+				return
+			}
+			cmds := col.child("Commands")
+			if cmds == nil {
+				if reqSK != st.currentSyncKey {
+					writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+						wbText(cpAirSync, "CollectionId", colID),
+						wbText(cpAirSync, "Status", "3"),
+					))))
+					return
+				}
+				st.knownServerIDs = map[string]bool{}
+				var adds []*wbNode
+				for _, it := range st.items {
+					st.knownServerIDs[it.serverID] = true
+					readVal := it.read
+					if readVal == "" {
+						readVal = "0"
+					}
+					adds = append(adds, wbElem(cpAirSync, "Add",
+						wbText(cpAirSync, "ServerId", it.serverID),
+						wbElem(cpAirSync, "ApplicationData",
+							wbText(cpEmail, "Subject", it.subject),
+							wbText(cpEmail, "From", it.from),
+							wbText(cpEmail, "DateReceived", it.date),
+							wbText(cpEmail, "Read", readVal),
+						),
+					))
+				}
+				st.initialSyncPending = false
+				st.seq++
+				st.currentSyncKey = fmt.Sprintf("sk-ready-%d", st.seq)
+				colChildren := []*wbNode{
+					wbText(cpAirSync, "SyncKey", st.currentSyncKey),
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "1"),
+				}
+				if st.moreAvailable {
+					colChildren = append(colChildren, wbElem(cpAirSync, "MoreAvailable"))
+				}
+				colChildren = append(colChildren, wbElem(cpAirSync, "Commands", adds...))
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection", colChildren...))))
+				return
+			}
+			if reqSK == "" || reqSK == "0" {
+				st.invalidCalls = append(st.invalidCalls, "empty-or-zero-synckey")
+				http.Error(w, "invalid SyncKey for Sync Change", http.StatusBadRequest)
+				return
+			}
+			st.changeSyncKeys = append(st.changeSyncKeys, reqSK)
+			ch := cmds.child("Change")
+			sid := ch.childText("ServerId")
+			st.changeIDs = append(st.changeIDs, sid)
+			if reqSK != st.currentSyncKey {
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "3"),
+				))))
+				return
+			}
+			if st.initialSyncPending || !st.knownServerIDs[sid] {
+				writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+					wbText(cpAirSync, "SyncKey", st.currentSyncKey),
+					wbText(cpAirSync, "CollectionId", colID),
+					wbText(cpAirSync, "Status", "1"),
+					wbElem(cpAirSync, "Responses",
+						wbElem(cpAirSync, "Change",
+							wbText(cpAirSync, "ServerId", sid),
+							wbText(cpAirSync, "Status", "8"),
+						),
+					),
+				))))
+				return
+			}
+			if ad := ch.child("ApplicationData"); ad != nil {
+				if v := ad.childText("Read"); v != "" {
+					st.lastRead[sid] = v
+				}
+				if fl := ad.child("Flag"); fl != nil {
+					st.lastFlag[sid] = fl.childText("FlagStatus")
+				}
+				if cats := ad.child("Categories"); cats != nil {
+					var names []string
+					for _, c := range cats.children("Category") {
+						names = append(names, strings.TrimSpace(c.Text))
+					}
+					st.lastCategories[sid] = names
+				}
+			}
+			st.seq++
+			st.currentSyncKey = fmt.Sprintf("sk-next-%d", st.seq)
+			writeWB(wbElem(cpAirSync, "Sync", wbElem(cpAirSync, "Collections", wbElem(cpAirSync, "Collection",
+				wbText(cpAirSync, "SyncKey", st.currentSyncKey),
+				wbText(cpAirSync, "CollectionId", colID),
+				wbText(cpAirSync, "Status", "1"),
+				wbElem(cpAirSync, "Responses",
+					wbElem(cpAirSync, "Change",
+						wbText(cpAirSync, "ServerId", sid),
+						wbText(cpAirSync, "Status", "1"),
+					),
+				),
+			))))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return srv, st
+}
+
+func newStrictEASFixture(t *testing.T, easURL string) (dualReadFixture, AccountSecret) {
+	t.Helper()
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败：%v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	acc := Account{
+		ID: "acc-strict-eas", Label: "公司 Exchange", Email: "owner@example.org",
+		Provider: ProviderExchangeEAS, Endpoint: easURL, AuthMode: "eas-basic", SyncWindowDays: 30,
+	}
+	_ = store.UpsertAccount(acc)
+	sec := AccountSecret{
+		AuthMode: "eas-basic", Username: "owner@example.org", Password: "secret",
+		DeviceID: "APPLTESTDEVICE123456789012", ProtocolVersion: "14.1", PolicyKey: "PK-1",
+	}
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	_ = creds.SaveAccountSecret(acc.ID, sec)
+	folders, err := store.UpsertFoldersDual(acc.ID, []Folder{{DisplayName: "收件箱", FolderType: "inbox", EASRemoteID: "17"}}, true)
+	if err != nil || len(folders) != 1 {
+		t.Fatalf("创建目录失败：%+v err=%v", folders, err)
+	}
+	svc := &MailService{store: store, creds: creds}
+	return dualReadFixture{svc: svc, store: store, acc: acc, inboxID: folders[0].ID, folder: folders[0]}, sec
+}
+
+// TestEASSetMessageReadReusesSyncedKeyWithoutReset 回归 #66 核心路径：
+// 目录完成首次同步后，连续标已读（2 封邮件）、标星、设分类都必须复用并推进 eas_sync_key，0 次 SyncKey=0。
+func TestEASSetMessageReadReusesSyncedKeyWithoutReset(t *testing.T) {
+	d1 := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z")
+	d2 := time.Date(2026, 4, 1, 9, 5, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z")
+	srv, st := newStrictEASSyncServer(t, "17", []easStrictItem{
+		{serverID: "17:1", subject: "邮件一", from: `"甲" <sender-a@example.org>`, date: d1},
+		{serverID: "17:2", subject: "邮件二", from: `"乙" <sender-b@example.org>`, date: d2},
+	}, false)
+	defer srv.Close()
+
+	f, sec := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	ctx := context.Background()
+
+	// 首次同步建立 SyncState
+	page, viaEAS, err := f.svc.fetchFolderPageDual(ctx, f.acc, sec, f.folder, "", 50)
+	if err != nil || !viaEAS {
+		t.Fatalf("首次同步失败：viaEAS=%v err=%v", viaEAS, err)
+	}
+	if err := f.store.UpsertMessageSummariesDual(page.Messages, true); err != nil {
+		t.Fatalf("入库失败：%v", err)
+	}
+	st.mu.Lock()
+	afterSyncZero := st.syncZeroCalls
+	st.mu.Unlock()
+	if afterSyncZero != 1 {
+		t.Fatalf("首次同步应发 1 次 SyncKey=0，实际 %d", afterSyncZero)
+	}
+
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+	if len(msgs) != 2 {
+		t.Fatalf("期望 2 封邮件，实际 %d", len(msgs))
+	}
+	var m1, m2 MessageSummary
+	for _, m := range msgs {
+		if m.EASRemoteID == "17:1" {
+			m1 = m
+		} else if m.EASRemoteID == "17:2" {
+			m2 = m
+		}
+	}
+
+	if err := f.svc.SetMessageRead(ctx, m1.ID, true); err != nil {
+		t.Fatalf("第 1 封标已读失败：%v", err)
+	}
+	if err := f.svc.SetMessageRead(ctx, m2.ID, true); err != nil {
+		t.Fatalf("第 2 封标已读失败：%v", err)
+	}
+	if starred, err := f.svc.ToggleLocalStar(ctx, m1.ID); err != nil || !starred {
+		t.Fatalf("标星失败：starred=%v err=%v", starred, err)
+	}
+	if _, err := f.svc.UpdateMessageCategories(ctx, m2.ID, []string{"重要"}); err != nil {
+		t.Fatalf("设分类失败：%v", err)
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.syncZeroCalls != afterSyncZero {
+		t.Fatalf("已有有效 eas_sync_key 时回写不得再发 SyncKey=0，同步后=%d 当前=%d", afterSyncZero, st.syncZeroCalls)
+	}
+	if len(st.invalidCalls) != 0 {
+		t.Fatalf("不得发出非法 SyncKey 请求：%v", st.invalidCalls)
+	}
+	if st.lastRead["17:1"] != "1" || st.lastRead["17:2"] != "1" || st.lastFlag["17:1"] != "2" || len(st.lastCategories["17:2"]) != 1 {
+		t.Fatalf("回写状态异常：read=%v flag=%v cat=%v", st.lastRead, st.lastFlag, st.lastCategories)
+	}
+	folderAfter, _ := f.store.GetFolder(f.folder.ID)
+	if folderAfter.EASSyncKey != st.currentSyncKey {
+		t.Fatalf("本地 eas_sync_key 应推进到 %q，实际 %q", st.currentSyncKey, folderAfter.EASSyncKey)
+	}
+}
+
+// TestEASPushThenSetMessageReadReusesPushedSyncKey 回归：EAS Ping 推送拉新后立即标已读，
+// 应直接复用推送落库的 eas_sync_key 一次成功，不发 SyncKey=0。
+func TestEASPushThenSetMessageReadReusesPushedSyncKey(t *testing.T) {
+	d1 := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z")
+	srv, st := newStrictEASSyncServer(t, "17", []easStrictItem{
+		{serverID: "17:10", subject: "实时推送新邮件", from: `"甲" <sender-a@example.org>`, date: d1},
+	}, false)
+	defer srv.Close()
+
+	f, sec := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	f.svc.handleEASPushFolderChange(context.Background(), f.store, f.acc, sec, f.folder)
+
+	st.mu.Lock()
+	afterPushZero := st.syncZeroCalls
+	st.mu.Unlock()
+	if afterPushZero != 1 {
+		t.Fatalf("推送拉新应触发 1 次 SyncKey=0，实际 %d", afterPushZero)
+	}
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+	if len(msgs) != 1 {
+		t.Fatalf("推送后应入库 1 封邮件，实际 %d", len(msgs))
+	}
+	if err := f.svc.SetMessageRead(context.Background(), msgs[0].ID, true); err != nil {
+		t.Fatalf("推送后立即标已读应直接成功，实际：%v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.syncZeroCalls != afterPushZero {
+		t.Fatalf("推送后标已读应复用 eas_sync_key，不得再发 SyncKey=0（%d -> %d）", afterPushZero, st.syncZeroCalls)
+	}
+	if st.lastRead["17:10"] != "1" {
+		t.Fatalf("服务端应收到 17:10 Read=1，实际 %v", st.lastRead)
+	}
+}
+
+// TestEASSetMessageReadStatus3InvalidSyncKeySelfHeals 回归：服务端返回 Status=3（Invalid SyncKey）时，
+// 应自动清空失效 key、重同步建链获取 freshSK 并直接携 freshSK 重试成功，且推进落库新 SyncKey。
+func TestEASSetMessageReadStatus3InvalidSyncKeySelfHeals(t *testing.T) {
+	d1 := time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z")
+	srv, st := newStrictEASSyncServer(t, "17", []easStrictItem{
+		{serverID: "17:1", subject: "SyncKey 失效恢复", from: `"甲" <sender-a@example.org>`, date: d1},
+	}, false)
+	defer srv.Close()
+
+	f, sec := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	ctx := context.Background()
+
+	// 先完成一次同步，然后把本地 eas_sync_key 故意改为过期值触发 Status=3
+	page, _, err := f.svc.fetchFolderPageDual(ctx, f.acc, sec, f.folder, "", 50)
+	if err != nil {
+		t.Fatalf("首次同步失败：%v", err)
+	}
+	_ = f.store.UpsertMessageSummariesDual(page.Messages, true)
+	_ = f.store.UpdateFolderEASSyncKey(f.folder.ID, "17", "sk-stale-999")
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+
+	if err := f.svc.SetMessageRead(ctx, msgs[0].ID, true); err != nil {
+		t.Fatalf("Status=3 应自动重同步并携新 SyncKey 自愈成功，实际：%v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.lastRead["17:1"] != "1" {
+		t.Fatalf("自愈后服务端应收到 17:1 Read=1，实际 %v", st.lastRead)
+	}
+	folderAfter, _ := f.store.GetFolder(f.folder.ID)
+	if folderAfter.EASSyncKey != st.currentSyncKey {
+		t.Fatalf("自愈后本地 eas_sync_key 应更新为 %q，实际 %q", st.currentSyncKey, folderAfter.EASSyncKey)
+	}
+}
+
+// TestEASSetMessageReadColdStartWithoutSyncKeyBootstrapsAndSucceeds 回归：
+// 老库升级后目录 eas_sync_key 为空时，首次标已读自动完成建链同步再回写成功。
+func TestEASSetMessageReadColdStartWithoutSyncKeyBootstrapsAndSucceeds(t *testing.T) {
+	d1 := time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC)
+	srv, st := newStrictEASSyncServer(t, "17", []easStrictItem{
+		{serverID: "17:7", subject: "冷启动邮件", from: `"甲" <sender-a@example.org>`, date: d1.Format("2006-01-02T15:04:05.000Z")},
+	}, false)
+	defer srv.Close()
+
+	f, _ := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	if err := f.store.UpsertMessageSummariesDual([]MessageSummary{{
+		AccountID: f.acc.ID, FolderID: f.folder.ID, EASRemoteID: "17:3",
+		Subject: "冷启动邮件", SenderName: "甲", SenderEmail: "sender-a@example.org", ReceivedAt: d1.UnixMilli(),
+	}}, true); err != nil {
+		t.Fatalf("入库失败：%v", err)
+	}
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+	if err := f.svc.SetMessageRead(context.Background(), msgs[0].ID, true); err != nil {
+		t.Fatalf("冷启动缺 eas_sync_key 应自动建链并重定位后成功，实际：%v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.syncZeroCalls != 1 {
+		t.Fatalf("冷启动建链只应发 1 次 SyncKey=0，实际 %d", st.syncZeroCalls)
+	}
+	if st.lastRead["17:7"] != "1" {
+		t.Fatalf("应按指纹重定位到 17:7 并写 Read=1，实际 %v", st.lastRead)
+	}
+}
+
+// TestEASConcurrentSetMessageReadSerializesSyncKey 回归：并发对同目录多封邮件标已读时，
+// 按目录互斥锁串行推进 SyncKey，全部成功无竞态、无 Status=3/8。
+func TestEASConcurrentSetMessageReadSerializesSyncKey(t *testing.T) {
+	base := time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC)
+	items := make([]easStrictItem, 0, 5)
+	for i := 0; i < 5; i++ {
+		items = append(items, easStrictItem{
+			serverID: fmt.Sprintf("17:%d", i+1),
+			subject:  fmt.Sprintf("并发测试邮件 %d", i+1),
+			from:     `"甲" <sender-a@example.org>`,
+			date:     base.Add(time.Duration(i) * time.Minute).Format("2006-01-02T15:04:05.000Z"),
+		})
+	}
+	srv, st := newStrictEASSyncServer(t, "17", items, false)
+	defer srv.Close()
+
+	f, sec := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	ctx := context.Background()
+	page, _, err := f.svc.fetchFolderPageDual(ctx, f.acc, sec, f.folder, "", 50)
+	if err != nil {
+		t.Fatalf("首次同步失败：%v", err)
+	}
+	_ = f.store.UpsertMessageSummariesDual(page.Messages, true)
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+	if len(msgs) != 5 {
+		t.Fatalf("期望 5 封邮件，实际 %d", len(msgs))
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(msgs))
+	for i, m := range msgs {
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			errs[idx] = f.svc.SetMessageRead(ctx, id, true)
+		}(i, m.ID)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("并发标已读第 %d 封失败：%v", i, e)
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.syncZeroCalls != 1 {
+		t.Fatalf("并发标已读不应触发额外 SyncKey=0 重置，实际 %d", st.syncZeroCalls)
+	}
+	if len(st.lastRead) != 5 {
+		t.Fatalf("5 封邮件应全部回写成功，实际 %v", st.lastRead)
+	}
+}
+
+// TestEASApplySyncChangeRejectsEmptyOrZeroSyncKey 回归：协议层拒绝空或 "0" SyncKey，不发 HTTP 请求。
+func TestEASApplySyncChangeRejectsEmptyOrZeroSyncKey(t *testing.T) {
+	called := false
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	client := newEASClient(srv.Client())
+	for _, badKey := range []string{"", " ", "0"} {
+		if _, err := client.SetReadStatus(context.Background(), srv.URL, "u", "p", "DEV", "14.1", "PK", "17", badKey, "17:1", true, nil); err == nil {
+			t.Fatalf("syncKey=%q 必须被本地拒绝", badKey)
+		}
+	}
+	if called {
+		t.Fatalf("传入空或 0 syncKey 时不得发出任何 HTTP 请求")
+	}
+}
+
+// TestEASWriteAdvancesFolderNextCursorForLoadOlder 回归：标已读推进 SyncKey 后，
+// folders.next_cursor 中指向旧 SyncKey 的 eas: 游标同步推进，保证后续 LoadOlderMessages 连续。
+func TestEASWriteAdvancesFolderNextCursorForLoadOlder(t *testing.T) {
+	d1 := time.Date(2026, 4, 6, 10, 0, 0, 0, time.UTC).Format("2006-01-02T15:04:05.000Z")
+	srv, st := newStrictEASSyncServer(t, "17", []easStrictItem{
+		{serverID: "17:1", subject: "游标推进测试", from: `"甲" <sender-a@example.org>`, date: d1},
+	}, true)
+	defer srv.Close()
+
+	f, sec := newStrictEASFixture(t, srv.URL)
+	f.svc.easClient = newEASClient(srv.Client())
+	ctx := context.Background()
+
+	page, _, err := f.svc.fetchFolderPageDual(ctx, f.acc, sec, f.folder, "", 50)
+	if err != nil || !page.HasMore {
+		t.Fatalf("首页同步失败：hasMore=%v err=%v", page.HasMore, err)
+	}
+	_ = f.store.UpsertMessageSummariesDual(page.Messages, true)
+	f.svc.saveFirstPageCursor(f.store, f.acc.Provider, f.folder, page.NextCursor, page.HasMore, true)
+
+	msgs, _ := f.store.ListMessages(MessageListQuery{AccountID: f.acc.ID, FolderID: f.folder.ID, View: "folder"})
+	if err := f.svc.SetMessageRead(ctx, msgs[0].ID, true); err != nil {
+		t.Fatalf("标已读失败：%v", err)
+	}
+	folderAfter, _ := f.store.GetFolder(f.folder.ID)
+	st.mu.Lock()
+	wantSK := st.currentSyncKey
+	st.mu.Unlock()
+	if folderAfter.NextCursor != "eas:"+wantSK || !folderAfter.HasMore {
+		t.Fatalf("标已读后翻页游标应推进为 %q 且保留 hasMore=true，实际 cursor=%q hasMore=%v",
+			"eas:"+wantSK, folderAfter.NextCursor, folderAfter.HasMore)
 	}
 }

@@ -739,8 +739,8 @@ func (c *EASClient) FetchFolderMessages(
 				if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
 					return RemoteMessagePage{}, errors.New("EAS Sync 初始化响应目录不匹配")
 				}
-				if st := col.childText("Status"); st != "" && st != "1" {
-					return RemoteMessagePage{}, fmt.Errorf("EAS Sync 初始化目录失败（状态码 %s）", st)
+				if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
+					return RemoteMessagePage{}, &easSyncStatusError{Op: "初始化目录", Status: st}
 				}
 				syncKey = strings.TrimSpace(col.childText("SyncKey"))
 			}
@@ -814,9 +814,9 @@ func (c *EASClient) FetchFolderMessages(
 	if col == nil {
 		return RemoteMessagePage{Messages: []MessageSummary{}}, nil
 	}
-	if st := col.childText("Status"); st != "" && st != "1" {
+	if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
 		// Status 3 = Invalid SyncKey，交由调用方重置
-		return RemoteMessagePage{}, fmt.Errorf("EAS Sync 拉取邮件失败（状态码 %s）", st)
+		return RemoteMessagePage{}, &easSyncStatusError{Op: "拉取邮件", Status: st}
 	}
 
 	if id := strings.TrimSpace(col.childText("CollectionId")); id != "" && id != folderRemoteID {
@@ -1647,64 +1647,74 @@ func (e *easWriteStatusError) Error() string {
 	return fmt.Sprintf("EAS 回写邮件状态失败（状态码 %s）", e.Status)
 }
 
-// isEASStaleServerIDError 判断错误是否为 EAS ServerId 失效（状态码 6 Not found / 8 Object not found）。
-func isEASStaleServerIDError(err error) bool {
-	var se *easWriteStatusError
-	return errors.As(err, &se) && (se.Status == "6" || se.Status == "8")
+// easSyncStatusError 表示 EAS AirSync:Sync 拉取/初始化目录返回非成功状态码。
+type easSyncStatusError struct {
+	Op     string
+	Status string
 }
 
-// applySyncChange 通过 EAS AirSync:Sync Commands/Change 回写已读或星标状态。
+func (e *easSyncStatusError) Error() string {
+	return fmt.Sprintf("EAS Sync %s失败（状态码 %s）", e.Op, e.Status)
+}
+
+func easSyncOrWriteStatus(err error) (string, bool) {
+	var we *easWriteStatusError
+	if errors.As(err, &we) {
+		return we.Status, true
+	}
+	var se *easSyncStatusError
+	if errors.As(err, &se) {
+		return se.Status, true
+	}
+	return "", false
+}
+
+// isEASStaleServerIDError 判断错误是否为 EAS ServerId/对象失效（状态码 6 Not found / 8 Object not found）。
+func isEASStaleServerIDError(err error) bool {
+	st, ok := easSyncOrWriteStatus(err)
+	return ok && (st == "6" || st == "8")
+}
+
+// isEASInvalidSyncKeyError 判断错误是否为 EAS SyncKey 失效（状态码 3 Invalid synchronization key）。
+func isEASInvalidSyncKeyError(err error) bool {
+	st, ok := easSyncOrWriteStatus(err)
+	return ok && st == "3"
+}
+
+// isEASFolderHierarchyChangedError 判断错误是否为 EAS 目录层级变更（状态码 12 Folder hierarchy changed）。
+func isEASFolderHierarchyChangedError(err error) bool {
+	st, ok := easSyncOrWriteStatus(err)
+	return ok && st == "12"
+}
+
+// applySyncChange 通过 EAS AirSync:Sync Commands/Change 回写已读、星标或分类状态。
+// 调用方必须传入该目录最近一次已完成内容同步的有效 syncKey（严禁传空或 "0"，避免清空服务端 SyncState/IdMapping 导致状态码 8），
+// 成功时返回服务端推进后的 nextSyncKey 供上层持久化。
 func (c *EASClient) applySyncChange(
 	ctx context.Context,
 	endpoint, username, password, deviceID, protocolVersion, policyKey string,
-	folderRemoteID, itemRemoteID string,
+	folderRemoteID, syncKey, itemRemoteID string,
 	appDataChildren []*wbNode,
 	onPolicyUpdated func(string),
-) error {
-	// MS-ASCMD：AirSync Sync/Change 必须携带真实目录 CollectionId 与目录内 ServerId；
-	// 缺任一项（尤其是用 Search 换来的 LongId 代替 ServerId）在真实服务器上必然失败，这里直接拒绝，不发出非法请求。
+) (string, error) {
+	// MS-ASCMD：AirSync Sync/Change 必须携带真实目录 CollectionId、有效非零 SyncKey 与目录内 ServerId；
+	// 缺任一项（尤其是发送 SyncKey=0 重置同步状态或用 Search LongId 代替 ServerId）在真实服务器上必然失败。
 	if strings.TrimSpace(folderRemoteID) == "" {
-		return errors.New("EAS Sync 回写缺少目录 CollectionId，已拒绝发起非法协议请求")
+		return "", errors.New("EAS Sync 回写缺少目录 CollectionId，已拒绝发起非法协议请求")
 	}
 	if strings.TrimSpace(itemRemoteID) == "" {
-		return errors.New("EAS Sync 回写缺少邮件 ServerId，已拒绝发起非法协议请求")
+		return "", errors.New("EAS Sync 回写缺少邮件 ServerId，已拒绝发起非法协议请求")
 	}
-	// Step 1：获取当前目录有效 SyncKey
-	initReq := wbElem(cpAirSync, "Sync",
-		wbElem(cpAirSync, "Collections",
-			wbElem(cpAirSync, "Collection",
-				wbText(cpAirSync, "SyncKey", "0"),
-				wbText(cpAirSync, "CollectionId", folderRemoteID),
-			),
-		),
-	)
-	initTree, err := c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, initReq, onPolicyUpdated)
-	if err != nil {
-		return err
-	}
-	syncKey := ""
-	if initTree != nil {
-		if topSt := strings.TrimSpace(initTree.childText("Status")); topSt != "" && topSt != "1" {
-			return &easWriteStatusError{Status: topSt}
-		}
-		if cols := initTree.child("Collections"); cols != nil {
-			if col := cols.child("Collection"); col != nil {
-				if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
-					return &easWriteStatusError{Status: st}
-				}
-				syncKey = strings.TrimSpace(col.childText("SyncKey"))
-			}
-		}
-	}
-	if syncKey == "" {
-		return errors.New("EAS 获取目录 SyncKey 失败")
+	sk := strings.TrimSpace(syncKey)
+	if sk == "" || sk == "0" {
+		return "", errors.New("EAS Sync 回写缺少有效目录 SyncKey，已拒绝发起 SyncKey=0 重置请求")
 	}
 
-	// Step 2：发送单条 Change 指令（GetChanges=0，不拉增量只提交状态回写）
+	// 直接复用有效 SyncKey 发送单条 Change 指令（GetChanges=0，不拉增量只提交状态回写）
 	changeReq := wbElem(cpAirSync, "Sync",
 		wbElem(cpAirSync, "Collections",
 			wbElem(cpAirSync, "Collection",
-				wbText(cpAirSync, "SyncKey", syncKey),
+				wbText(cpAirSync, "SyncKey", sk),
 				wbText(cpAirSync, "CollectionId", folderRemoteID),
 				wbText(cpAirSync, "GetChanges", "0"),
 				wbElem(cpAirSync, "Commands",
@@ -1718,63 +1728,63 @@ func (c *EASClient) applySyncChange(
 	)
 	tree, err := c.doWBXMLWithReprovision(ctx, endpoint, "Sync", username, password, deviceID, protocolVersion, policyKey, changeReq, onPolicyUpdated)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if tree == nil {
-		return errors.New("EAS 回写邮件状态未收到服务器响应，无法确认是否成功")
+		return "", errors.New("EAS 回写邮件状态未收到服务器响应，无法确认是否成功")
 	}
 	// 顶层全局错误（如 Status=12/110 目录结构变更）时响应不含 Collections，必须显式判错，不能静默当作成功
 	topSt := strings.TrimSpace(tree.childText("Status"))
 	if topSt != "" && topSt != "1" {
-		return &easWriteStatusError{Status: topSt}
+		return "", &easWriteStatusError{Status: topSt}
 	}
 	cols := tree.child("Collections")
 	if cols == nil || cols.child("Collection") == nil {
 		if topSt == "1" {
-			return nil
+			return "", nil
 		}
-		return errors.New("EAS 回写邮件状态未收到目录响应，无法确认是否成功")
+		return "", errors.New("EAS 回写邮件状态未收到目录响应，无法确认是否成功")
 	}
 	col := cols.child("Collection")
 	if st := strings.TrimSpace(col.childText("Status")); st != "" && st != "1" {
-		return &easWriteStatusError{Status: st}
+		return "", &easWriteStatusError{Status: st}
 	}
 	// 集合级 Status=1 不代表单条 Change 成功：必须检查 Responses/Change/Status（状态码 6/8 表示 ServerId 已失效）
 	if resps := col.child("Responses"); resps != nil {
 		for _, ch := range resps.children("Change") {
 			if st := strings.TrimSpace(ch.childText("Status")); st != "" && st != "1" {
-				return &easWriteStatusError{Status: st}
+				return "", &easWriteStatusError{Status: st}
 			}
 		}
 	}
-	return nil
+	return strings.TrimSpace(col.childText("SyncKey")), nil
 }
 
-// SetReadStatus 将邮件已读/未读状态同步至 Exchange ActiveSync 服务器。
+// SetReadStatus 将邮件已读/未读状态同步至 Exchange ActiveSync 服务器，返回服务端推进后的 SyncKey。
 func (c *EASClient) SetReadStatus(
 	ctx context.Context,
 	endpoint, username, password, deviceID, protocolVersion, policyKey string,
-	folderRemoteID, itemRemoteID string,
+	folderRemoteID, syncKey, itemRemoteID string,
 	isRead bool,
 	onPolicyUpdated func(string),
-) error {
+) (string, error) {
 	val := "0"
 	if isRead {
 		val = "1"
 	}
-	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, itemRemoteID, []*wbNode{
+	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, syncKey, itemRemoteID, []*wbNode{
 		wbText(cpEmail, "Read", val),
 	}, onPolicyUpdated)
 }
 
-// SetFlagStatus 将邮件星标/旗标状态同步至 Exchange ActiveSync 服务器。
+// SetFlagStatus 将邮件星标/旗标状态同步至 Exchange ActiveSync 服务器，返回服务端推进后的 SyncKey。
 func (c *EASClient) SetFlagStatus(
 	ctx context.Context,
 	endpoint, username, password, deviceID, protocolVersion, policyKey string,
-	folderRemoteID, itemRemoteID string,
+	folderRemoteID, syncKey, itemRemoteID string,
 	flagged bool,
 	onPolicyUpdated func(string),
-) error {
+) (string, error) {
 	var flagNode *wbNode
 	if flagged {
 		flagNode = wbElem(cpEmail, "Flag",
@@ -1784,25 +1794,25 @@ func (c *EASClient) SetFlagStatus(
 	} else {
 		flagNode = wbElem(cpEmail, "Flag")
 	}
-	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, itemRemoteID, []*wbNode{
+	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, syncKey, itemRemoteID, []*wbNode{
 		flagNode,
 	}, onPolicyUpdated)
 }
 
-// UpdateCategories 将邮件的颜色分类标签列表同步回 Exchange ActiveSync 服务器。
+// UpdateCategories 将邮件的颜色分类标签列表同步回 Exchange ActiveSync 服务器，返回服务端推进后的 SyncKey。
 func (c *EASClient) UpdateCategories(
 	ctx context.Context,
 	endpoint, username, password, deviceID, protocolVersion, policyKey string,
-	folderRemoteID, itemRemoteID string,
+	folderRemoteID, syncKey, itemRemoteID string,
 	categories []string,
 	onPolicyUpdated func(string),
-) error {
+) (string, error) {
 	clean := nonNilStrings(categories)
 	children := make([]*wbNode, 0, len(clean))
 	for _, name := range clean {
 		children = append(children, wbText(cpEmail, "Category", name))
 	}
-	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, itemRemoteID, []*wbNode{
+	return c.applySyncChange(ctx, endpoint, username, password, deviceID, protocolVersion, policyKey, folderRemoteID, syncKey, itemRemoteID, []*wbNode{
 		wbElem(cpEmail, "Categories", children...),
 	}, onPolicyUpdated)
 }
