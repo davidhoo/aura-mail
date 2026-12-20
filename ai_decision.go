@@ -403,7 +403,7 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 }
 
 // evaluateSentExpectsReply 使用 System 1 判断一封已发邮件是否真的在等待对方回复（周报/汇报返回 false）。
-func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailStore, cfg AIConfig, msg MessageSummary) bool {
+func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailStore, cfg AIConfig, decisionKey string, msg MessageSummary) bool {
 	if existing, ok, err := store.GetMessageAIMeta(msg.ID); err == nil && ok && existing.DecidedAt > 0 {
 		if existing.Category == "waiting" {
 			return true
@@ -454,7 +454,7 @@ func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailS
 		"content_snippet": snippet,
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	resp, _, callErr := s.callSystemOne(qCtx, cfg, state, buildSentFollowUpQuestions())
+	resp, _, callErr := s.callSystemOneWithKey(qCtx, cfg, decisionKey, state, buildSentFollowUpQuestions())
 	cancel()
 	if callErr != nil {
 		return false
@@ -532,7 +532,7 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := s.GetAIConfig()
+	cfg, decisionKey, err := s.resolveDecisionAIConfig(true)
 	if err != nil {
 		return nil, err
 	}
@@ -706,7 +706,7 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 			}
 
 			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			resp, _, callErr := s.callSystemOne(qCtx, cfg, state, questions)
+			resp, _, callErr := s.callSystemOneWithKey(qCtx, cfg, decisionKey, state, questions)
 			cancel()
 			if callErr != nil {
 				fail := newAICallFailure(AIModelDecision, callErr, nil, nil)
@@ -762,11 +762,10 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 // 单飞：同一时间只允许一个自动分流任务（同步/后台轮询/EAS push/IMAP 同步会频繁重复触发）。
 // 熔断：决策服务连续失败进入退避期后直接跳过，不再向不可达的网关发起任何请求。
 func (s *MailService) triggerAutoDecisionAsync(accountID string) {
-	store, err := s.ensureStore()
+	cfg, _, err := s.resolveDecisionAIConfig(false)
 	if err != nil {
 		return
 	}
-	cfg := store.GetAIConfig()
 	if !cfg.Enabled || !cfg.AutoAnalyzeOnSync {
 		return
 	}

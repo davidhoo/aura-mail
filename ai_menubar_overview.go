@@ -336,7 +336,7 @@ func (s *MailService) buildMenuBarSnapshotLocal(ctx context.Context) (MenuBarSna
 	if err != nil {
 		return MenuBarSnapshot{}, TodayBriefingData{}, AIConfig{}, MenuBarSettings{}, err
 	}
-	cfg := store.GetAIConfig()
+	cfg := s.currentAIConfig()
 	mbSettings := store.GetMenuBarSettings()
 	unread := store.GetInboxUnreadCount()
 	accounts, _ := store.ListAccounts()
@@ -763,7 +763,7 @@ func (s *MailService) triggerAutoMenuBarOverviewAsync() {
 	if !mbSettings.Enabled || !mbSettings.AutoOverviewOnSync {
 		return
 	}
-	cfg := store.GetAIConfig()
+	cfg := s.currentAIConfig()
 	if !cfg.Enabled || strings.TrimSpace(cfg.LLMEndpoint) == "" {
 		return
 	}

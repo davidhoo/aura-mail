@@ -44,7 +44,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 	if err != nil {
 		return TodayBriefingData{}, err
 	}
-	cfg := store.GetAIConfig()
+	cfg := s.currentAIConfig()
 	inboxMsgs, err := store.ListMessages(MessageListQuery{
 		AccountID: accountID,
 		View:      "inbox",
@@ -217,6 +217,9 @@ func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailSt
 	cutoffMs := now.Add(-time.Duration(thresholdHours) * time.Hour).UnixMilli()
 
 	items := make([]WaitingFollowUpItem, 0)
+	// 仅在确实需要调用 System 1 判定已发邮件时懒加载一次决策配置与密钥，跨账号复用避免无效读钥匙串
+	var sentKey string
+	sentKeyLoaded := false
 	for _, acc := range accounts {
 		if acc.Paused {
 			continue
@@ -271,7 +274,14 @@ func (s *MailService) computeWaitingFollowUps(ctx context.Context, store *MailSt
 				continue
 			}
 			// 用 System 1（带本地缓存）判定该已发邮件是否确实期待对方回复，排除周报/日报/工作汇报等单向邮件
-			if !s.evaluateSentExpectsReply(ctx, store, cfg, sm) {
+			if !sentKeyLoaded && cfg.Enabled {
+				if resolvedCfg, key, rErr := s.resolveDecisionAIConfig(true); rErr == nil {
+					cfg = resolvedCfg
+					sentKey = key
+				}
+				sentKeyLoaded = true
+			}
+			if !s.evaluateSentExpectsReply(ctx, store, cfg, sentKey, sm) {
 				continue
 			}
 			recipient := "收件人"

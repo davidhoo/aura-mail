@@ -7,9 +7,20 @@ import { bind, event } from "mygo-runtime";
 /** AIConfig 保存双层 AI 模型（System 1 决策模型 + System 2 大模型）与隐私护栏配置，严禁包含明文 API Key。 */
 export interface AIConfig {
   enabled: boolean;
+  decisionProvider?: string;
   decisionEndpoint: string;
   decisionModel: string;
   decisionHasKey: boolean;
+  /** env | settings | default（只读派生，不落盘） */
+  decisionConfigSource?: string;
+  /** env | keychain | none（只读派生，不落盘） */
+  decisionKeySource?: string;
+  /** 生效的密钥环境变量名（只读派生，不落盘） */
+  decisionEnvVar?: string;
+  /** 环境变量配置异常警示（只读派生，不落盘） */
+  decisionEnvWarning?: string;
+  /** 预设清单（只读派生，不落盘） */
+  decisionPresets?: AIDecisionPreset[];
   llmEndpoint: string;
   llmModel: string;
   llmHasKey: boolean;
@@ -21,6 +32,17 @@ export interface AIConfig {
   followUpHours: number;
   /** 新邮件同步后自动执行 System 1 毫秒级分流 */
   autoAnalyzeOnSync: boolean;
+}
+
+/** AIDecisionPreset 描述内置的 System One 决策模型供应商预设，供前端一键填入并便于后续扩展。 */
+export interface AIDecisionPreset {
+  id: string;
+  label: string;
+  endpoint: string;
+  model: string;
+  envVar: string;
+  isPublic: boolean;
+  hint: string;
 }
 
 /** AIDraftInput 用于在撰写/回复弹窗内调用 System 2 (DeepSeek) 扩写意图或润色草稿（严格 Draft-Only，仅返回文本）。 */
@@ -697,6 +719,7 @@ export interface RespondMeetingInput {
 /** SaveAIConfigInput 用于从前端保存 AI 模型配置；非空 API Key 将加密写入 macOS 钥匙串。 */
 export interface SaveAIConfigInput {
   enabled: boolean;
+  decisionProvider?: string;
   decisionEndpoint: string;
   decisionModel: string;
   decisionApiKey?: string;
@@ -1009,7 +1032,11 @@ export const MailService = {
   retryAIDecision: bind<[string], Record<string, string>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
   /** RevealAttachment 在访达中定位已下载的本地附件缓存文件。 */
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
-  /** SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。 */
+  /**
+   * SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。
+   * 环境变量预填态下仅保存用户显式变更的字段，不把环境变量的临时地址/模型/Key 污染写入 SQLite 或钥匙串。
+   * 注意：若 ClearDecisionKey 为 true 且当前仍符合原生 TYPESAFE_API_KEY 注入条件，清空钥匙串后会自动回落至环境变量 Key。
+   */
   saveAIConfig: bind<[SaveAIConfigInput], AIConfig>("MailService.SaveAIConfig", (input: SaveAIConfigInput) => [input]),
   /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */
   saveAttachmentAs: bind<[string], string>("MailService.SaveAttachmentAs", (attachmentID: string) => [attachmentID]),

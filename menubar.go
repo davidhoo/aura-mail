@@ -402,7 +402,7 @@ func (c *menuBarController) refreshAsync() {
 				return
 			}
 			unread := store.GetInboxUnreadCount()
-			aiEnabled := store.GetAIConfig().Enabled
+			aiEnabled := c.mailService.currentAIConfig().Enabled
 			actionCount := 0
 			if aiEnabled {
 				if briefing, bErr := c.mailService.GetTodayBriefing(ctx, "all"); bErr == nil {
