@@ -6,7 +6,7 @@
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-000000?logo=apple)](https://github.com/liuweifeng/aura-mail/releases)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 
 > **📖 完整图文新手指南与配置教程（零基础上手）**：[https://liuweifeng.github.io/aura-mail/](https://liuweifeng.github.io/aura-mail/)
 
@@ -171,4 +171,6 @@ aura-mail/
 
 ## License
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目基于 [MITNC-1.0（MIT + NO CLAUDE License）](./LICENSE) 源码可用许可（source-available，非 OSI 开源许可）发布。
+
+该许可沿用 MIT 式条款，允许使用、复制、修改、合并、发布、分发、再许可与销售本项目；但明确排除 **Anthropic, PBC** 及其关联方（含代表其行事的个人与自动化系统）的一切权利，并保留文本与数据挖掘权利。具体条款以 [LICENSE](./LICENSE) 为准，许可文本来自上游仓库 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
