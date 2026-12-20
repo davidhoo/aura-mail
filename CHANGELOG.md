@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### ✨ 新增功能
+- **内置 Local MCP Server（本机受控邮件上下文网关）**（#75 / PR #76）：
+  - 纯 Go 标准库实现 Streamable HTTP（`POST http://127.0.0.1:<port>/mcp`，默认端口 `41327`，严禁绑定 `0.0.0.0`），提供 `Host` 回环与纯数字端口强校验、拒绝任意 `Origin` 头、常量时间校验钥匙串 Bearer 密钥、1MB 请求体上限、先监听新端口成功后再停旧服务并落盘（监听失败时保留旧服务与旧配置）与一键密钥轮换（旧会话立即失效）；
+  - 严格默认最小授权（服务总开关与账号级授权均默认关闭），提供 `list_accounts`、`get_today_briefing`、`search_messages`、`read_message`、`create_draft`、`create_reply_draft` 6 个受控工具与 `aura://today/briefing`、`aura://mail/{messageId}` 只读资源；搜索与简报严格走本地 SQLite 检索（零远端网络请求，排除密送人侧信道，统一包含已缓存的暂停账号），`read_message` 优先读取 L2 本地缓存（仅显式 `fetch_if_missing: true` 且未暂停时按需拉取远端），附件默认仅暴露元信息（开启权限后仅限当前邮件受控目录内 ≤64KB 已下载纯文本小附件）；
+  - 永久 Draft-Only 与多重隐私护栏：物理不注册发信、删信、移信或改目录工具，Agent 生成的草稿仅落盘本地 `local_drafts`（标注 `Agent 拟稿` 与来源提示条）并实时刷新草稿箱；AI 标记 + 已缓存/完整正文及纯文本小附件关键词双层拦截 HR/薪资敏感邮件；确定性本地 PII 预脱敏（手机号、身份证号、Luhn 银行卡号、私钥、JSON/文本凭据与 API 密钥）与防闭合标签逃逸的 `<untrusted_email_content>` 边界包裹；核心与受控工具/资源调用（含鉴权/来源拦截及异常）脱敏写入本地审计日志（自动滚动保留最近 500 条）；
+  - 桌面交互闭环：在「设置 → MCP 与 Agent」管理启停、端口、账号授权、细粒度权限、审计日志与一键复制配置（通用 JSON / Claude Code CLI / Codex TOML，界面不常驻明文密钥）；在阅读区「⋯ 更多」菜单新增「复制 MCP 引用」。
+
 ## [0.4.3] - 2026-12-20
 
 ### ✨ 新增功能
