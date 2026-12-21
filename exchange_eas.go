@@ -219,7 +219,7 @@ func (c *EASClient) doWBXML(ctx context.Context, endpoint, cmd, username, passwo
 
 		resp, err = c.httpClient.Do(req)
 		if err != nil {
-			if attempt == 0 && isEOFLikeError(err) {
+			if attempt == 0 && cmd != "MoveItems" && isEOFLikeError(err) {
 				continue
 			}
 			if isEOFLikeError(err) {
@@ -235,7 +235,7 @@ func (c *EASClient) doWBXML(ctx context.Context, endpoint, cmd, username, passwo
 		raw, err = io.ReadAll(io.LimitReader(resp.Body, 40<<20))
 		resp.Body.Close()
 		if err != nil {
-			if attempt == 0 && isEOFLikeError(err) {
+			if attempt == 0 && cmd != "MoveItems" && isEOFLikeError(err) {
 				continue
 			}
 			if isEOFLikeError(err) {
@@ -523,7 +523,7 @@ func easFolderTypeToLocal(typeCode, displayName string) (string, bool) {
 	case "6":
 		return "custom", true // Outbox
 	case "12":
-		return classifyFolderName(displayName), true // 用户自建邮件文件夹
+		return "custom", true // 用户自建目录不能冒充协议定义的系统夹
 	case "1":
 		// 通用文件夹需排除常见非邮件系统杂项
 		lower := strings.ToLower(strings.TrimSpace(displayName))
@@ -532,7 +532,7 @@ func easFolderTypeToLocal(typeCode, displayName string) (string, bool) {
 				return "", false
 			}
 		}
-		return classifyFolderName(displayName), true
+		return "custom", true
 	default:
 		// 7=Tasks, 8=Calendar, 9=Contacts, 10=Notes, 11=Journal 等非邮件目录直接跳过
 		return "", false
@@ -1604,52 +1604,106 @@ func (c *EASClient) ForwardMessage(
 
 // MoveMessages 通过 EAS Move:MoveItems 移动单封或批量邮件到目标文件夹，返回旧 ServerId -> 新 ServerId 映射。
 // 注意：[MS-ASCMD] 规范中 MoveItems Status=3 表示移动成功。
+// easMoveKey 绑定源目录和目录内身份，不能跨目录用裸 ServerId 查找响应。
+type easMoveUnconfirmed struct{ err error }
+
+func (e *easMoveUnconfirmed) Error() string {
+	return "EAS 移动结果未确认，请同步核对：" + e.err.Error()
+}
+
+func easMoveKey(folder, id string) string { return folder + "\x00" + id }
+
 func (c *EASClient) MoveMessages(
 	ctx context.Context,
 	endpoint, username, password, deviceID, protocolVersion, policyKey string,
-	items []struct{ SrcMsgID, SrcFldID string },
-	dstFldID string,
-	onPolicyUpdated func(string),
+	items []struct{ SrcMsgID, SrcFldID string }, dstFldID string, onPolicyUpdated func(string),
 ) (map[string]string, error) {
-	if len(items) == 0 {
-		return map[string]string{}, nil
-	}
-	moves := make([]*wbNode, 0, len(items))
+	groups := make(map[string][]string)
+	var folders []string
 	for _, it := range items {
-		if strings.TrimSpace(it.SrcMsgID) == "" || strings.TrimSpace(it.SrcFldID) == "" {
+		if it.SrcMsgID == "" || it.SrcFldID == "" || dstFldID == "" {
+			return nil, errors.New("EAS 移动邮件缺少目录或邮件标识")
+		}
+		if it.SrcFldID == dstFldID {
 			continue
 		}
-		moves = append(moves, wbElem(cpMove, "Move",
-			wbText(cpMove, "SrcMsgId", it.SrcMsgID),
-			wbText(cpMove, "SrcFldId", it.SrcFldID),
-			wbText(cpMove, "DstFldId", dstFldID),
-		))
-	}
-	if len(moves) == 0 {
-		return map[string]string{}, nil
-	}
-	reqTree := wbElem(cpMove, "MoveItems", moves...)
-	tree, err := c.doWBXMLWithReprovision(ctx, endpoint, "MoveItems", username, password, deviceID, protocolVersion, policyKey, reqTree, onPolicyUpdated)
-	if err != nil {
-		return nil, err
-	}
-	if tree == nil {
-		return nil, errors.New("EAS MoveItems 返回空响应")
-	}
-	mapping := make(map[string]string, len(moves))
-	for _, resp := range tree.children("Response") {
-		srcID := strings.TrimSpace(resp.childText("SrcMsgId"))
-		dstID := strings.TrimSpace(resp.childText("DstMsgId"))
-		st := strings.TrimSpace(resp.childText("Status"))
-		// Status 3 = Success, 4 = Source and destination are the same
-		if st != "3" && st != "4" {
-			return nil, fmt.Errorf("EAS 移动邮件失败（状态码 %s）", st)
+		if groups[it.SrcFldID] == nil {
+			folders = append(folders, it.SrcFldID)
 		}
-		if srcID != "" && dstID != "" {
-			mapping[srcID] = dstID
+		groups[it.SrcFldID] = append(groups[it.SrcFldID], it.SrcMsgID)
+	}
+	mapping := make(map[string]string, len(items))
+	var firstErr error
+	destinationOwners := make(map[string]string)
+	ambiguousDestinations := make(map[string]bool)
+	for _, folder := range folders {
+		requested := make(map[string]bool)
+		moves := make([]*wbNode, 0, len(groups[folder]))
+		for _, id := range groups[folder] {
+			if requested[id] {
+				return mapping, errors.New("EAS 源目录中有重复邮件标识，无法确认移动结果")
+			}
+			requested[id] = true
+			moves = append(moves, wbElem(cpMove, "Move", wbText(cpMove, "SrcMsgId", id), wbText(cpMove, "SrcFldId", folder), wbText(cpMove, "DstFldId", dstFldID)))
+		}
+		tree, err := c.doWBXMLWithReprovision(ctx, endpoint, "MoveItems", username, password, deviceID, protocolVersion, policyKey, wbElem(cpMove, "MoveItems", moves...), func(key string) {
+			policyKey = key
+			if onPolicyUpdated != nil {
+				onPolicyUpdated(key)
+			}
+		})
+		if err != nil {
+			// 请求已按源夹拆分，不允许上层在任何后续组失败时重放整批。
+			return mapping, &easMoveUnconfirmed{err}
+		}
+		if tree == nil {
+			return mapping, errors.New("EAS 移动未返回逐项结果，请同步核对")
+		}
+		seen := make(map[string]int)
+		destinations := make(map[string]int)
+		candidates := make(map[string]string)
+		for _, resp := range tree.children("Response") {
+			id := strings.TrimSpace(resp.childText("SrcMsgId"))
+			dst := strings.TrimSpace(resp.childText("DstMsgId"))
+			status := strings.TrimSpace(resp.childText("Status"))
+			if !requested[id] {
+				firstErr = errors.New("EAS 移动返回未知源邮件，请同步核对")
+				continue
+			}
+			seen[id]++
+			switch {
+			case status == "3" && dst != "":
+				candidates[id] = dst
+				destinations[dst]++
+			case status == "4": // 服务器确认同夹，不迁移本地行。
+			default:
+				if firstErr == nil {
+					firstErr = fmt.Errorf("EAS 未确认邮件已移动（状态码 %s），请同步核对", status)
+				}
+			}
+		}
+		for id := range requested {
+			dst := candidates[id]
+			if seen[id] != 1 || destinations[dst] > 1 {
+				firstErr = errors.New("EAS 移动响应缺项或重复，请同步核对")
+				continue
+			}
+			if dst != "" {
+				key := easMoveKey(folder, id)
+				if owner, exists := destinationOwners[dst]; exists {
+					delete(mapping, owner)
+					ambiguousDestinations[dst] = true
+				}
+				if ambiguousDestinations[dst] {
+					firstErr = errors.New("EAS 多封邮件返回同一目标标识，请同步核对")
+					continue
+				}
+				destinationOwners[dst] = key
+				mapping[key] = dst
+			}
 		}
 	}
-	return mapping, nil
+	return mapping, firstErr
 }
 
 // easWriteStatusError 表示 EAS 单条回写（Sync Commands/Change）返回非成功状态码，

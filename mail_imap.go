@@ -178,8 +178,13 @@ func (s *MailService) ConnectIMAP(ctx context.Context, input IMAPConnectInput) (
 // 返回的 Messages 只含本地尚不存在的新邮件，由调用方落库。
 func (s *MailService) syncIMAPFolderPage(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, folder Folder, beforeUID uint32, pageSize int) (RemoteMessagePage, error) {
 	unlock := s.lockIMAPAccount(acc.ID)
-	defer unlock()
-	return s.syncIMAPFolderPageLocked(ctx, store, acc, secret, folder, beforeUID, pageSize, nil)
+	page, changed, err := s.syncIMAPFolderPageLocked(ctx, store, acc, secret, folder, beforeUID, pageSize, nil)
+	unlock()
+	// 释放 IMAP 账号锁后再广播，避免 hook 重入自锁（P3-3）
+	if err == nil && changed {
+		s.emitMailUpdated("imap-reconcile")
+	}
+	return page, err
 }
 
 func (s *MailService) lockIMAPAccount(accountID string) func() {
@@ -206,7 +211,7 @@ func (s *MailService) imapBackgroundContext() context.Context {
 	return s.imapBGCtx
 }
 
-func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, folder Folder, beforeUID uint32, pageSize int, preloadedRefs []imapLocalRef) (RemoteMessagePage, error) {
+func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, folder Folder, beforeUID uint32, pageSize int, preloadedRefs []imapLocalRef) (RemoteMessagePage, bool, error) {
 	var (
 		refs []imapLocalRef
 		err  error
@@ -216,7 +221,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 	} else {
 		refs, err = store.ListIMAPFolderRefs(folder.ID)
 		if err != nil {
-			return RemoteMessagePage{}, err
+			return RemoteMessagePage{}, false, err
 		}
 	}
 	known := make(map[string]bool, len(refs))
@@ -226,9 +231,10 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		}
 	}
 	auth := imapAuthFor(acc, secret)
+	startedNS := time.Now().UnixNano()
 	res, err := s.getIMAPClient().FetchFolderMessages(ctx, auth, folder.ID, folder.RemoteID, beforeUID, pageSize, known)
 	if err != nil {
-		return RemoteMessagePage{}, err
+		return RemoteMessagePage{}, false, err
 	}
 	changed := false
 
@@ -242,7 +248,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 	}
 	if len(stale) > 0 && beforeUID > 0 {
 		// 翻页加载更早邮件时遇到 UIDVALIDITY 变更，不能把新旧两套 UID 混写，提示刷新首页对账
-		return RemoteMessagePage{}, errors.New("服务器邮件夹索引已重建，请先刷新当前文件夹后再加载更早邮件")
+		return RemoteMessagePage{}, false, errors.New("服务器邮件夹索引已重建，请先刷新当前文件夹后再加载更早邮件")
 	}
 	if len(stale) > 0 && beforeUID == 0 {
 		rebound := make(map[string]string) // Message-ID → 新远端 ID
@@ -261,7 +267,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		if len(lookups) > 0 {
 			found, lErr := s.getIMAPClient().ResolveByMessageIDs(ctx, auth, folder.RemoteID, lookups)
 			if lErr != nil {
-				return RemoteMessagePage{}, lErr
+				return RemoteMessagePage{}, false, lErr
 			}
 			for mid, remoteID := range found {
 				rebound[mid] = remoteID
@@ -271,11 +277,11 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		for _, ref := range stale {
 			newRemoteID := rebound[normalizeMessageID(ref.InternetMessageID)]
 			if newRemoteID == "" || reboundRemoteIDs[newRemoteID] {
-				_ = store.DeleteMessageLocal(ref.ID)
+				_ = store.DeleteMessageLocalIfInFolder(ref.ID, folder.ID, ref.RemoteID)
 				continue
 			}
 			if err := store.RebindMessageRemoteID(acc.ID, ref.RemoteID, newRemoteID); err != nil {
-				return RemoteMessagePage{}, err
+				return RemoteMessagePage{}, false, err
 			}
 			reboundRemoteIDs[newRemoteID] = true
 		}
@@ -289,31 +295,42 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		res.Messages = fresh
 		changed = true
 		if refs, err = store.ListIMAPFolderRefs(folder.ID); err != nil {
-			return RemoteMessagePage{}, err
+			return RemoteMessagePage{}, false, err
 		}
 	}
 
 	// 2) 标志对齐与消失回收：快照范围内（UID >= FromUID）不再存活的本地邮件已被其他客户端删除或移走
-	serverSeen := make(map[string]bool, len(refs))
+	states := make(map[string]folderRemoteUnreadState, len(refs))
 	for _, ref := range refs {
 		v, uid, _, ok := parseIMAPRemoteID(ref.RemoteID)
 		if !ok || v != res.UIDValidity {
 			continue
 		}
 		state, alive := res.Flags[uid]
+		if res.UnseenKnown {
+			if res.UnseenUIDs[uid] {
+				state.Seen = false
+				states[ref.RemoteID] = folderRemoteUnread
+			} else if alive {
+				state.Seen = true
+				states[ref.RemoteID] = folderRemoteRead
+			} else if uid >= res.FromUID {
+				states[ref.RemoteID] = folderRemoteAbsent
+			}
+		}
 		if !alive {
 			if beforeUID == 0 && uid >= res.FromUID {
-				_ = store.DeleteMessageLocal(ref.ID)
+				// 校验 folder_id 后再删，避免源夹对账误删刚重绑到目标夹的主键行
+				_ = store.DeleteMessageLocalIfInFolder(ref.ID, folder.ID, ref.RemoteID)
 				changed = true
 			}
 			continue
 		}
-		serverSeen[ref.ID] = state.Seen
 		readDiff := state.Seen != ref.IsRead
 		// 只读保护模式下本地星标不回写服务器，因此只补星标、不让服务器状态把本地星标冲掉
 		starDiff := state.Flagged != ref.Starred && (state.Flagged || !acc.ReadOnlyMode)
 		if readDiff || starDiff {
-			_ = store.ApplyRemoteFlags(ref.ID, state.Seen, state.Flagged, !acc.ReadOnlyMode)
+			_ = store.ApplyRemoteFlags(ref.ID, folder.ID, ref.RemoteID, state.Seen, state.Flagged, !acc.ReadOnlyMode, startedNS)
 			changed = true
 		}
 		if !sameStringSet(state.Categories, ref.Categories) {
@@ -323,18 +340,22 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		}
 	}
 
-	// 3) 未读数直接采用服务器统计后立即按 serverSeen + 待同步 read 队列校准一次差值，随后在广播前先恢复本地状态避免界面闪烁
+	// 统计证据与页是否含新邮件无关。
+	var countsCommitted bool
 	if beforeUID == 0 && res.UnseenKnown {
-		store.SetFolderCounts(folder.ID, res.Unseen, res.Total)
-		s.applyPendingReadDeltaToFolderUnreadCount(store, acc.ID, folder.ID, serverSeen)
+		var err error
+		var countChanged bool
+		countsCommitted, countChanged, err = store.CommitFolderUnreadObservation(acc.ID, folder.ID, folder.RemoteID, res.Unseen, res.Total, startedNS, states)
+		if err != nil {
+			return RemoteMessagePage{}, changed, err
+		}
+		changed = changed || countChanged
 	}
+	stampReadObservation(res.Messages, startedNS)
 	if s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID) {
 		changed = true
 	}
-	if changed {
-		_ = MailUpdated.Broadcast("imap-reconcile")
-	}
-	return RemoteMessagePage{Messages: res.Messages, HasMore: res.HasMore}, nil
+	return RemoteMessagePage{Messages: res.Messages, HasMore: res.HasMore, CountsCommitted: countsCommitted}, changed, nil
 }
 
 // imapOldestLocalUID 返回邮件夹内已正常同步的最早一封邮件的 UID，用于「加载更早邮件」。
@@ -422,16 +443,45 @@ func imapFolderByType(folders []Folder, folderType string) (Folder, bool) {
 
 // moveIMAPMessage 在服务器上移动一封邮件并同步本地归属。
 // 拿不到目标邮件夹中的新 UID 时移除本地行，待目标邮件夹下次同步时重新出现。
-func (s *MailService) moveIMAPMessage(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, m MessageSummary, target Folder) error {
-	newRemoteID, err := s.getIMAPClient().MoveMessage(ctx, imapAuthFor(acc, secret), imapRefFor(m), target.RemoteID)
+func (s *MailService) moveIMAPMessage(ctx context.Context, store *MailStore, acc Account, secret AccountSecret, m MessageSummary, target Folder) (MoveCommitResult, error) {
+	unlock := s.lockIMAPAccount(acc.ID)
+	current, err := store.GetMessageSummary(m.ID)
+	if err != nil || current.FolderID != m.FolderID || current.RemoteID != m.RemoteID {
+		unlock()
+		return MoveCommitResult{}, errors.New("邮件位置已变化，请刷新后重试")
+	}
+	newRemoteID, err := s.getIMAPClient().MoveMessage(ctx, imapAuthFor(acc, secret), imapRefFor(current), target.RemoteID)
 	if err != nil {
-		return err
+		unlock()
+		return MoveCommitResult{}, err
 	}
-	if newRemoteID == "" {
-		return store.DeleteMessageLocal(m.ID)
+	result, localErr := store.MoveAndRebindMessageLocalAtomic(acc.ID, m.ID, target.ID, newRemoteID)
+	unlock()
+	var reconcileErr error
+	if localErr != nil || result.PendingRebind || result.Moved {
+		// 不重复 MOVE；仅对账，原请求取消后也给已执行的操作一次短暂的核对机会。
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		for _, folder := range []struct{ id, label string }{{m.FolderID, "源文件夹"}, {target.ID, "目标文件夹"}} {
+			synced, err := s.SyncFolder(checkCtx, acc.ID, folder.id)
+			if err != nil {
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("%s同步失败：%w", folder.label, err))
+			} else if strings.HasSuffix(synced.Message, folderUnreadUnverifiedNote) {
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("%s未取得可确认的未读统计", folder.label))
+			}
+		}
+		if localErr != nil || result.PendingRebind {
+			s.RefreshDockBadge()
+			s.emitMailUpdated("move-messages")
+		}
 	}
-	// 单事务按主键原子更新 folder_id 与 remote_id，避免 onRebind 改写 m.RemoteID 后错位
-	return store.MoveAndRebindMessageLocal(acc.ID, m.ID, target.ID, newRemoteID)
+	if localErr != nil {
+		return result, fmt.Errorf("服务器已移动邮件，本地更新失败；请同步核对，不要重复移动：%w", errors.Join(localErr, reconcileErr))
+	}
+	if reconcileErr != nil {
+		return result, fmt.Errorf("服务器已完成移动，未读统计待同步核对；请同步源和目标文件夹，不要重复移动：%w", reconcileErr)
+	}
+	return result, nil
 }
 
 // deleteIMAPMessage 安全软删除：移入服务器「已删除」邮件夹；找不到该邮件夹时中止，绝不做不可逆清除。
@@ -1091,6 +1141,7 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	defer cancel()
 
 	var arrived []MessageSummary
+	var reconciled bool
 	ok := func() bool {
 		unlock := s.lockIMAPAccount(accountID)
 		defer unlock()
@@ -1122,10 +1173,11 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 		for _, ref := range refs {
 			known[ref.RemoteID] = true
 		}
-		page, err := s.syncIMAPFolderPageLocked(ctx, store, acc, secret, inbox, 0, 50, refs)
+		page, changed, err := s.syncIMAPFolderPageLocked(ctx, store, acc, secret, inbox, 0, 50, refs)
 		if err != nil {
 			return false
 		}
+		reconciled = changed
 		if len(page.Messages) > 0 {
 			if uErr := store.UpsertMessageSummaries(page.Messages); uErr != nil {
 				return false
@@ -1143,14 +1195,18 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	if !ok {
 		return
 	}
-	// 释放 IMAP 账号锁后再顺带补写待同步状态队列，避免锁序耦合
+	// 释放 IMAP 账号锁后再顺带补写待同步状态队列并广播，避免锁序耦合
 	s.flushPendingStatusWrites(ctx, accountID)
 	if len(arrived) > 0 {
-		_ = MailUpdated.Broadcast("imap-idle")
+		s.RefreshDockBadge()
+		s.emitMailUpdated("imap-idle")
 		s.triggerAutoDecisionAsync(accountID)
 		s.triggerAutoMenuBarOverviewAsync()
 		s.notifyNewMessages(arrived, true)
 	} else {
 		s.RefreshDockBadge()
+		if reconciled {
+			s.emitMailUpdated("imap-reconcile")
+		}
 	}
 }

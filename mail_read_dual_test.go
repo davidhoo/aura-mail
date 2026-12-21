@@ -745,6 +745,14 @@ func TestBackgroundPollMergesEASFetchedMessagesWithoutDoubleUnread(t *testing.T)
 	includeThird := false
 	ewsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "<m:GetFolder") {
+			n := 2
+			if includeThird {
+				n = 3
+			}
+			_, _ = io.WriteString(w, ewsUnreadFolderEnvelope("AAMkADcx-inbox", n, n))
+			return
+		}
 		if !strings.Contains(string(raw), "<m:FindItem") {
 			http.NotFound(w, r)
 			return

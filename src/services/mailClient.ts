@@ -12,6 +12,7 @@ import {
   AttachmentMeta,
   BatchDeleteInput,
   BatchReadInput,
+  ReadStateCommit,
   CacheStats,
   CategoryPreset,
   ConfigureEASFallbackInput,
@@ -641,6 +642,11 @@ export const mailClient = {
   onSyncProgress(listener: (event: SyncProgressEvent) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailSyncProgress.on(listener);
+  },
+
+  onReadStateCommitted(listener: (commits: ReadStateCommit[]) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailReadCommitted.on(listener);
   },
 
   onMailUpdated(listener: (reason: string) => void): () => void {

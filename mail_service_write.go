@@ -508,38 +508,95 @@ func (s *MailService) ForwardMail(ctx context.Context, input ForwardMailInput) e
 	return nil
 }
 
+// normalizeUniqueIDs 去除空白与重复 ID，保留首次出现顺序。
+func normalizeUniqueIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 // DeleteMessage 安全软删除：将服务器邮件移入「已删除邮件（废纸篓）」，绝不执行不可逆硬删除。
 func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error {
+	_, _, err := s.deleteMessage(ctx, messageID, true)
+	return err
+}
+
+func localFolderIDForRemote(store *MailStore, accountID, remoteID string) string {
+	if remoteID == "" {
+		return ""
+	}
+	folders, err := store.ListFolders(accountID)
+	if err != nil {
+		return ""
+	}
+	for _, f := range folders {
+		if f.RemoteID == remoteID {
+			return f.ID
+		}
+	}
+	return ""
+}
+
+func (s *MailService) deleteMessage(ctx context.Context, messageID string, emit bool) (deleted bool, needsReconcile bool, err error) {
 	store, err := s.ensureStore()
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	summary, err := store.GetMessageSummary(messageID)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	acc, err := store.GetAccount(summary.AccountID)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	if acc.Paused {
-		return errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再删除")
+		return false, false, errors.New("该账号当前已暂停使用，请在「设置 → 账号与发件人」恢复后再删除")
 	}
 	if acc.ReadOnlyMode {
-		return errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与登录」关闭只读保护后再删除")
+		return false, false, errors.New("该账号当前开启了「只读保护模式」，请在「设置 → 账号与登录」关闭只读保护后再删除")
+	}
+	deletedFolderID := s.findDeletedFolderID(store, acc.ID)
+	var easDeletedID string
+	if deletedFolderID != "" && summary.FolderID == deletedFolderID {
+		return false, false, errors.New("这封邮件已在「已删除邮件」中；为防止不可逆删除，Aura Mail 不会从服务器彻底清除邮件")
 	}
 	secret, err := s.resolveValidSecret(ctx, acc)
 	if err != nil {
-		return err
+		return false, false, err
+	}
+	if acc.Provider != ProviderIMAP {
+		defer store.beginStructuralWrite(acc.ID)()
 	}
 	switch acc.Provider {
 	case ProviderExchangeGraph:
+		remoteTrash, lookupErr := s.graphClient.wellKnownFolderID(ctx, acc.Endpoint, secret.AccessToken, "deleteditems")
+		deletedFolderID = localFolderIDForRemote(store, acc.ID, remoteTrash)
+		if lookupErr == nil && deletedFolderID == summary.FolderID {
+			return false, false, errors.New("邮件已在服务器废纸篓，未重复删除")
+		}
 		err = s.graphClient.MoveToDeletedItems(ctx, acc.Endpoint, secret.AccessToken, summary.RemoteID)
 	case ProviderExchangeEWS:
 		_, err = s.runEWSDualWrite(ctx, acc,
 			func(c context.Context) error {
 				if strings.HasPrefix(summary.RemoteID, "eas:") {
 					return errEASOnlyTarget
+				}
+				trash, lookupErr := s.ewsClient.GetDistinguishedFolder(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, "deleteditems")
+				deletedFolderID = localFolderIDForRemote(store, acc.ID, trash.RemoteID)
+				if lookupErr == nil && deletedFolderID == summary.FolderID {
+					return errors.New("邮件已在服务器废纸篓，未重复删除")
 				}
 				return s.ewsClient.MoveToDeletedItems(c, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, summary.RemoteID)
 			},
@@ -549,22 +606,27 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 				if resolveErr != nil {
 					return resolveErr
 				}
+				deletedFolderID = s.findDeletedFolderID(store, acc.ID)
 				deletedEASID := s.findDeletedFolderRemoteID(store, acc.ID, true)
 				if deletedEASID == "" {
 					return errors.New("未找到服务器「已删除邮件」文件夹，请先同步目录后再删除")
 				}
 				srcEASID := easFolderRemoteID(srcFolder)
 				if srcEASID == deletedEASID {
-					return nil
+					return errors.New("这封邮件已在「已删除邮件」中；为防止不可逆删除，Aura Mail 不会从服务器彻底清除邮件")
 				}
-				_, mErr := s.getEASClient().MoveMessages(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
+				moved, mErr := s.getEASClient().MoveMessages(c, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
 					{SrcMsgID: easMsgID, SrcFldID: srcEASID},
 				}, deletedEASID, s.makeEASPolicyUpdater(acc.ID, easSecret))
+				easDeletedID = moved[easMoveKey(srcEASID, easMsgID)]
+				if mErr == nil && easDeletedID == "" {
+					return errors.New("EAS 未确认邮件已移入废纸篓")
+				}
 				return mErr
 			},
 		)
 	case ProviderExchangeEAS:
-		srcFolder, fErr := store.GetFolder(summary.FolderID)
+		srcFolder, easMsgID, fErr := store.currentEASTarget(acc.ID, summary)
 		if fErr != nil {
 			err = fmt.Errorf("未找到原邮件所属目录：%w", fErr)
 			break
@@ -574,15 +636,22 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 			err = errors.New("未找到服务器「已删除邮件」文件夹，为防止不可逆删除已中止操作")
 			break
 		}
-		easMsgID := easMessageRemoteID(summary)
 		if easMsgID == "" {
 			err = errors.New("该邮件缺少外网通道索引，为防止不可逆删除已中止操作，请先同步账号后重试")
 			break
 		}
-		if srcEASID := easFolderRemoteID(srcFolder); srcEASID != deletedRemoteID {
-			_, err = s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
+		if srcEASID := easFolderRemoteID(srcFolder); srcEASID == deletedRemoteID {
+			err = errors.New("这封邮件已在「已删除邮件」中；为防止不可逆删除，Aura Mail 不会从服务器彻底清除邮件")
+			break
+		} else {
+			var moved map[string]string
+			moved, err = s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, []struct{ SrcMsgID, SrcFldID string }{
 				{SrcMsgID: easMsgID, SrcFldID: srcEASID},
 			}, deletedRemoteID, s.makeEASPolicyUpdater(acc.ID, secret))
+			easDeletedID = moved[easMoveKey(srcEASID, easMsgID)]
+			if err == nil && easDeletedID == "" {
+				err = errors.New("EAS 未确认邮件已移入废纸篓")
+			}
 		}
 	case ProviderIMAP:
 		err = s.deleteIMAPMessage(ctx, store, acc, secret, summary)
@@ -590,59 +659,113 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 		err = fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
 	if err != nil {
-		return err
+		return false, false, err
 	}
-	if !summary.IsRead {
-		store.AdjustFolderUnreadDelta(summary.FolderID, -1)
+	if easDeletedID != "" {
+		result, moveErr := store.MoveMessageLocalDualAtomic(messageID, deletedFolderID, easDeletedID, true, summary)
+		if emit {
+			s.RefreshDockBadge()
+			s.emitMailUpdated("delete-message")
+		}
+		if moveErr != nil {
+			return false, true, fmt.Errorf("邮件已移入废纸篓，本地更新失败：%w", moveErr)
+		}
+		return result.Moved, false, nil
 	}
-	err = store.DeleteMessageLocal(messageID)
-	s.RefreshDockBadge()
-	return err
+	// 同一事务内按提交时的实际行状态删除本地索引、扣源夹并维护废纸篓未读数（已归档不重复扣源）
+	delRes, delErr := store.DeleteMessageLocalAtomic(messageID, deletedFolderID, deletedFolderID != "")
+	if delErr != nil {
+		if emit {
+			s.RefreshDockBadge()
+			s.emitMailUpdated("delete-message")
+		}
+		return false, true, fmt.Errorf("邮件已在服务器移入废纸篓，但本地更新失败（请同步对账）：%w", delErr)
+	}
+	if emit {
+		s.RefreshDockBadge()
+		s.emitMailUpdated("delete-message")
+	}
+	return delRes.Found, false, nil
 }
 
-// SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数。
+// SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数与前端角标。
 func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRead bool) error {
-	unlock := s.lockStatusWrite(messageID, outboxFieldRead)
-	defer unlock()
+	res, err := s.commitLocalRead(messageID, "", isRead)
+	if err != nil {
+		return err
+	}
+	if !res.Found {
+		return errors.New("未找到目标邮件")
+	}
+	// 释放单封写锁后再刷新 Dock 与发布 MailUpdated，避免 hook 重入自锁
+	if res.Changed {
+		if res.UnreadChanged {
+			s.RefreshDockBadge()
+		} else {
+			s.notifyMenuBarSync()
+		}
+		_ = ReadStateCommitted.Broadcast([]ReadStateCommit{{MessageID: messageID, IsRead: isRead, Version: res.ReadStateRevision}})
+		s.emitMailUpdated("read-state")
+	}
+	return s.syncCommittedReadRemote(ctx, res)
+}
 
+func (s *MailService) commitLocalRead(messageID, expectedFolder string, isRead bool) (ReadCommitResult, error) {
 	store, err := s.ensureStore()
 	if err != nil {
-		return err
+		return ReadCommitResult{}, err
 	}
-	prevSummary, prevErr := store.GetMessageSummary(messageID)
-	if err := store.MarkLocalRead(messageID, isRead); err != nil {
-		return err
+	return store.commitReadIntent(messageID, expectedFolder, isRead, true, s.outboxNow().UnixMilli())
+}
+
+func (s *MailService) syncCommittedReadRemote(ctx context.Context, committed ReadCommitResult) error {
+	id := committed.Summary.ID
+	unlock := s.lockStatusWrite(id, outboxFieldRead)
+	defer unlock()
+	store, err := s.ensureStore()
+	if err != nil {
+		return fmt.Errorf("已更新本地状态：%w", err)
 	}
-	if prevErr == nil && prevSummary.IsRead != isRead && !prevSummary.LocalArchived {
-		// 已归档邮件不计入收件箱未读数（归档时已扣减），避免重复扣减
-		if isRead {
-			store.AdjustFolderUnreadDelta(prevSummary.FolderID, -1)
-		} else {
-			store.AdjustFolderUnreadDelta(prevSummary.FolderID, 1)
+	payload, revision, current, err := store.pendingReadIntent(id, committed.IntentVer)
+	if err != nil {
+		return fmt.Errorf("已更新本地状态：%w", err)
+	}
+	if !current {
+		return nil
+	}
+	latest, err := store.GetMessageSummary(id)
+	if err != nil {
+		return fmt.Errorf("已更新本地状态：%w", err)
+	}
+	acc, err := store.GetAccount(latest.AccountID)
+	if err != nil {
+		return fmt.Errorf("已更新本地状态：%w", err)
+	}
+	if acc.Paused || acc.ReadOnlyMode {
+		return nil
+	}
+	cred, err := s.resolveValidSecret(ctx, acc)
+	attemptedEAS := false
+	if err == nil {
+		_, nextRevision, current, checkErr := store.pendingReadIntent(id, payload.IntentVersion)
+		if checkErr != nil {
+			return fmt.Errorf("已更新本地状态：%w", checkErr)
 		}
-		s.RefreshDockBadge()
+		if !current || nextRevision != revision {
+			return nil
+		}
+		attemptedEAS, err = s.syncMessageReadRemote(ctx, store, acc, cred, latest, payload.Value)
 	}
-	if prevErr != nil {
+	if err == nil {
+		if err := store.completeReadIntent(id, payload.Value, payload.IntentVersion, revision, time.Now().UnixNano()); err != nil {
+			return fmt.Errorf("已更新本地状态：%w", err)
+		}
 		return nil
 	}
-	acc, err := store.GetAccount(prevSummary.AccountID)
-	if err != nil {
-		return err
-	}
-	if acc.ReadOnlyMode || acc.Paused {
+	if !store.IsReadIntentCurrent(id, payload.IntentVersion) {
 		return nil
 	}
-	payload := encodeOutboxRead(isRead, prevSummary.IsRead)
-	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldRead, payload, s.outboxNow().UnixMilli())
-	secret, err := s.resolveValidSecret(ctx, acc)
-	if err != nil {
-		return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, false, "已更新本地状态", err)
-	}
-	easWriteAttempted, syncErr := s.syncMessageReadRemote(ctx, store, acc, secret, prevSummary, isRead)
-	// EAS 自愈重试/补齐 ServerId 时会刷新目录快照并 upsert 服务器旧状态（此时服务器尚未被本次回写修改），
-	// 可能把本地刚设置的 is_read 覆盖回旧值；这里在细粒度锁保护下以用户本次操作为准重新落库。
-	_ = store.MarkLocalRead(messageID, isRead)
-	return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地状态", syncErr)
+	return s.recordPendingStatusWriteOutcome(store, acc.ID, id, outboxFieldRead, "", revision, true, nil, attemptedEAS, "已更新本地状态", err)
 }
 
 // ---- 文件夹管理与邮件移动 / 批处理 ----
@@ -903,7 +1026,7 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 	if err != nil {
 		return 0, err
 	}
-	if acc.ReadOnlyMode {
+	if acc.ReadOnlyMode || acc.Paused {
 		return 0, errors.New("该账号已开启只读保护锁，无法移动服务器邮件")
 	}
 	secret, err := s.resolveValidSecret(ctx, acc)
@@ -911,9 +1034,10 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 		return 0, err
 	}
 
-	// 仅筛选属于同一账号且当前不在目标文件夹的邮件
+	// 规范化并去重 ID，仅筛选属于同一账号且当前不在目标文件夹的邮件
+	uniqueIDs := normalizeUniqueIDs(input.MessageIDs)
 	var validMsgs []MessageSummary
-	for _, mid := range input.MessageIDs {
+	for _, mid := range uniqueIDs {
 		m, gErr := store.GetMessageSummary(mid)
 		if gErr != nil {
 			continue
@@ -929,6 +1053,18 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 	if len(validMsgs) == 0 {
 		return 0, nil
 	}
+
+	if acc.Provider != ProviderIMAP {
+		defer store.beginStructuralWrite(acc.ID)()
+	}
+	movedCount := 0
+	needsReconcile := false
+	defer func() {
+		if movedCount > 0 || needsReconcile {
+			s.RefreshDockBadge()
+			s.emitMailUpdated("move-messages")
+		}
+	}()
 
 	switch acc.Provider {
 	case ProviderExchangeEWS:
@@ -963,7 +1099,7 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 					if resolveErr != nil {
 						return resolveErr
 					}
-					resolvedEASIDs[m.ID] = easMsgID
+					resolvedEASIDs[m.ID] = easMoveKey(easFolderRemoteID(srcFld), easMsgID)
 					items = append(items, struct{ SrcMsgID, SrcFldID string }{
 						SrcMsgID: easMsgID,
 						SrcFldID: easFolderRemoteID(srcFld),
@@ -974,35 +1110,57 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 				return eErr
 			},
 		)
-		if mErr != nil {
-			return 0, mErr
-		}
+		var firstLocalErr error
 		for _, m := range validMsgs {
 			key := m.RemoteID
 			if viaEAS {
-				// 优先用本次动态解析出的 ServerId 查映射，否则老内网邮件（初始无 EASRemoteID）会丢失新 eas_remote_id
 				key = resolvedEASIDs[m.ID]
-				if key == "" {
-					key = easMessageRemoteID(m)
+			}
+			newRemote, ok := idMap[key]
+			// 仅提交服务器明确返回成功映射（含有效 newRemote）的项；缺项一律视为未确认/未知，不得当成功移动
+			if !ok || strings.TrimSpace(newRemote) == "" {
+				if mErr == nil && !viaEAS {
+					needsReconcile = true
+					if firstLocalErr == nil {
+						firstLocalErr = fmt.Errorf("服务器未返回邮件 %s 的移动结果，请同步核对", m.ID)
+					}
 				}
+				continue
 			}
-			newRemote := idMap[key]
-			_ = store.MoveMessageLocalDual(m.ID, targetFolder.ID, newRemote, viaEAS)
-			if !m.IsRead {
-				store.AdjustFolderUnreadDelta(m.FolderID, -1)
-				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			res, lErr := store.MoveMessageLocalDualAtomic(m.ID, targetFolder.ID, newRemote, viaEAS, m)
+			if lErr != nil {
+				needsReconcile = true
+				if firstLocalErr == nil {
+					firstLocalErr = lErr
+				}
+				continue
 			}
+			if res.Moved {
+				movedCount++
+			}
+		}
+		if mErr != nil {
+			if movedCount > 0 {
+				return movedCount, fmt.Errorf("已移动 %d 封，部分邮件移动失败：%w", movedCount, mErr)
+			}
+			return 0, mErr
+		}
+		if firstLocalErr != nil {
+			return movedCount, fmt.Errorf("已移动 %d 封，部分邮件本地更新失败（请同步对账）：%w", movedCount, firstLocalErr)
 		}
 	case ProviderExchangeGraph:
 		for _, m := range validMsgs {
 			newRemote, mErr := s.graphClient.MoveMessage(ctx, acc.Endpoint, secret.AccessToken, m.RemoteID, targetFolder.RemoteID)
 			if mErr != nil {
-				return 0, mErr
+				return movedCount, fmt.Errorf("已移动 %d 封，其余结果未确认：%w", movedCount, mErr)
 			}
-			_ = store.MoveMessageLocal(m.ID, targetFolder.ID, newRemote)
-			if !m.IsRead {
-				store.AdjustFolderUnreadDelta(m.FolderID, -1)
-				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			res, lErr := store.MoveMessageLocalDualAtomic(m.ID, targetFolder.ID, newRemote, false, m)
+			if lErr != nil {
+				needsReconcile = true
+				return movedCount, fmt.Errorf("服务器已移动，但本地更新失败（请同步对账）：%w", lErr)
+			}
+			if res.Moved {
+				movedCount++
 			}
 		}
 	case ProviderExchangeEAS:
@@ -1011,16 +1169,17 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 			return 0, errors.New("目标文件夹缺少外网 EAS 索引，请先点击同步后再移动")
 		}
 		items := make([]struct{ SrcMsgID, SrcFldID string }, 0, len(validMsgs))
+		keys := make(map[string]string)
 		for _, m := range validMsgs {
-			srcFld, fErr := store.GetFolder(m.FolderID)
+			srcFld, easID, fErr := store.currentEASTarget(acc.ID, m)
 			if fErr != nil {
 				return 0, fmt.Errorf("未找到邮件所属目录：%w", fErr)
 			}
 			srcEASID := easFolderRemoteID(srcFld)
-			easID := easMessageRemoteID(m)
 			if srcEASID == "" || easID == "" {
 				return 0, errors.New("部分邮件缺少外网 EAS 索引，请先点击同步账号后再移动")
 			}
+			keys[m.ID] = easMoveKey(srcEASID, easID)
 			items = append(items, struct{ SrcMsgID, SrcFldID string }{
 				SrcMsgID: easID,
 				SrcFldID: srcEASID,
@@ -1030,50 +1189,126 @@ func (s *MailService) MoveMessages(ctx context.Context, input MoveMessagesInput)
 			return 0, errors.New("没有可移动的邮件")
 		}
 		idMap, mErr := s.getEASClient().MoveMessages(ctx, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, items, targetEASID, s.makeEASPolicyUpdater(acc.ID, secret))
+		var firstLocalErr error
+		for _, m := range validMsgs {
+			newRemote, ok := idMap[keys[m.ID]]
+			if !ok || strings.TrimSpace(newRemote) == "" {
+				// Status=4（同源同目标）或中途缺项不计为实际移动
+				if mErr == nil {
+					continue
+				}
+				continue
+			}
+			res, lErr := store.MoveMessageLocalDualAtomic(m.ID, targetFolder.ID, newRemote, true, m)
+			if lErr != nil {
+				needsReconcile = true
+				if firstLocalErr == nil {
+					firstLocalErr = lErr
+				}
+				continue
+			}
+			if res.Moved {
+				movedCount++
+			}
+		}
 		if mErr != nil {
+			if movedCount > 0 {
+				return movedCount, fmt.Errorf("已移动 %d 封，部分邮件移动失败：%w", movedCount, mErr)
+			}
 			return 0, mErr
 		}
-		for _, m := range validMsgs {
-			newRemote := idMap[easMessageRemoteID(m)]
-			_ = store.MoveMessageLocalDual(m.ID, targetFolder.ID, newRemote, true)
-			if !m.IsRead {
-				store.AdjustFolderUnreadDelta(m.FolderID, -1)
-				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
-			}
+		if firstLocalErr != nil {
+			return movedCount, fmt.Errorf("已移动 %d 封，部分邮件本地更新失败（请同步对账）：%w", movedCount, firstLocalErr)
 		}
 	case ProviderIMAP:
 		for _, m := range validMsgs {
-			if mErr := s.moveIMAPMessage(ctx, store, acc, secret, m, targetFolder); mErr != nil {
-				return 0, mErr
+			res, mErr := s.moveIMAPMessage(ctx, store, acc, secret, m, targetFolder)
+			if res.Moved {
+				movedCount++
 			}
-			if !m.IsRead {
-				store.AdjustFolderUnreadDelta(m.FolderID, -1)
-				store.AdjustFolderUnreadDelta(targetFolder.ID, 1)
+			if mErr != nil {
+				return movedCount, fmt.Errorf("已确认 %d 封移动：%w", movedCount, mErr)
 			}
 		}
 	default:
 		return 0, fmt.Errorf("暂不支持的协议：%s", acc.Provider)
 	}
 
-	s.RefreshDockBadge()
-	return len(validMsgs), nil
+	return movedCount, nil
 }
 
-// BatchSetRead 批量标记邮件为已读或未读；单封远端写回失败不会中断其余邮件的本地更新与重试入队。
+// BatchSetRead 批量标记邮件为已读或未读：先原子提交全部本地状态并立即广播刷新，再逐项处理远端写回与重试入队。
 func (s *MailService) BatchSetRead(ctx context.Context, input BatchReadInput) error {
+	uniqueIDs := normalizeUniqueIDs(input.MessageIDs)
+	if len(uniqueIDs) == 0 {
+		return nil
+	}
 	var firstErr error
-	for _, id := range input.MessageIDs {
-		if err := s.SetMessageRead(ctx, id, input.IsRead); err != nil && firstErr == nil {
+	var readCommits []ReadStateCommit
+	anyChanged := false
+	anyUnreadChanged := false
+	committedList := make([]ReadCommitResult, 0, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		res, err := s.commitLocalRead(id, input.FolderID, input.IsRead)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !res.Found {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("未找到目标邮件：%s", id)
+			}
+			continue
+		}
+		if res.Changed {
+			readCommits = append(readCommits, ReadStateCommit{MessageID: id, IsRead: input.IsRead, Version: res.ReadStateRevision})
+			anyChanged = true
+		}
+		if res.UnreadChanged {
+			anyUnreadChanged = true
+		}
+		committedList = append(committedList, res)
+	}
+	// 所有本地状态提交后立刻通知前端与 Dock，不阻塞在串行远端写回之后
+	if anyChanged {
+		if anyUnreadChanged {
+			s.RefreshDockBadge()
+		} else {
+			s.notifyMenuBarSync()
+		}
+		_ = ReadStateCommitted.Broadcast(readCommits)
+		s.emitMailUpdated("read-state")
+	}
+	for _, committed := range committedList {
+		if err := s.syncCommittedReadRemote(ctx, committed); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-// BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。
+// BatchDeleteMessages 批量安全软删除（规范化去重后逐封移入服务器「已删除邮件」，部分失败仍返回并触发对账刷新）。
 func (s *MailService) BatchDeleteMessages(ctx context.Context, input BatchDeleteInput) error {
-	for _, id := range input.MessageIDs {
-		if err := s.DeleteMessage(ctx, id); err != nil {
+	uniqueIDs := normalizeUniqueIDs(input.MessageIDs)
+	deletedAny := false
+	needsReconcile := false
+	defer func() {
+		if deletedAny || needsReconcile {
+			s.RefreshDockBadge()
+			s.emitMailUpdated("delete-message")
+		}
+	}()
+	for _, id := range uniqueIDs {
+		del, reconcile, err := s.deleteMessage(ctx, id, false)
+		if del {
+			deletedAny = true
+		}
+		if reconcile {
+			needsReconcile = true
+		}
+		if err != nil {
 			return err
 		}
 	}

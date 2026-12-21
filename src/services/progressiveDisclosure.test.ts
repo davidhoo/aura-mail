@@ -5,11 +5,15 @@ import {
   accountStatusBadge,
   aiSummaryMetaText,
   attachmentToggleLabel,
+  computeInboxUnreadBadge,
+  createReadCommitTracker,
+  folderOwnUnreadBadge,
   folderTreeContainsId,
   followUpToggleLabel,
   hasExpandableAiDetails,
   isCommonSystemFolder,
   shouldAutoExpandFollowUps,
+  shouldMarkReadOnOpen,
   splitFolderRoots,
   todayTriageBarState,
   visibleAttachmentCount,
@@ -189,5 +193,131 @@ describe('侧栏文件夹分组与账号徽标收敛', () => {
       }),
       { label: '免VPN', tone: 'eas' }
     );
+  });
+});
+
+describe('侧栏未读数汇总与收件箱聚合角标（#80）', () => {
+  const accounts = [
+    { id: 'acc-1', paused: false },
+    { id: 'acc-2', paused: false },
+    { id: 'acc-paused', paused: true },
+  ];
+  const folders = [
+    { id: 'f-1-inbox', accountId: 'acc-1', folderType: 'inbox', unreadCount: 2 },
+    { id: 'f-1-sub-a', accountId: 'acc-1', folderType: 'custom', unreadCount: 1 },
+    { id: 'f-1-sub-b', accountId: 'acc-1', folderType: 'custom', unreadCount: 2 },
+    { id: 'f-1-sent', accountId: 'acc-1', folderType: 'sent', unreadCount: 4 },
+    { id: 'f-2-inbox', accountId: 'acc-2', folderType: 'inbox', unreadCount: 5 },
+    { id: 'f-2-sub', accountId: 'acc-2', folderType: 'custom', unreadCount: 7 },
+    { id: 'f-p-inbox', accountId: 'acc-paused', folderType: 'inbox', unreadCount: 9 },
+  ];
+
+  it('全部账号聚合仅汇总未暂停账号的主收件箱未读数，排除子文件夹与其他目录', () => {
+    assert.equal(computeInboxUnreadBadge(accounts, folders, 'all'), 7);
+  });
+
+  it('选中单账号仅显示该账号主收件箱未读数；暂停或不存在的账号返回 0', () => {
+    assert.equal(computeInboxUnreadBadge(accounts, folders, 'acc-1'), 2);
+    assert.equal(computeInboxUnreadBadge(accounts, folders, 'acc-2'), 5);
+    assert.equal(computeInboxUnreadBadge(accounts, folders, 'acc-paused'), 0);
+    assert.equal(computeInboxUnreadBadge(accounts, folders, 'acc-missing'), 0);
+  });
+
+  it('收件箱未读数为 0 或负值时不汇总为负数', () => {
+    assert.equal(
+      computeInboxUnreadBadge(
+        [{ id: 'acc-zero', paused: false }],
+        [
+          { id: 'z-inbox', accountId: 'acc-zero', folderType: 'inbox', unreadCount: 0 },
+          { id: 'z-child', accountId: 'acc-zero', folderType: 'custom', unreadCount: 3 },
+        ],
+        'acc-zero'
+      ),
+      0
+    );
+    assert.equal(
+      computeInboxUnreadBadge(
+        [{ id: 'acc-neg', paused: false }],
+        [{ id: 'n-inbox', accountId: 'acc-neg', folderType: 'inbox', unreadCount: -2 }],
+        'all'
+      ),
+      0
+    );
+  });
+
+  it('文件夹行仅展示自身未读数，0 不显示，不向父级累加', () => {
+    assert.equal(folderOwnUnreadBadge({ unreadCount: 0 }), undefined);
+    assert.equal(folderOwnUnreadBadge({ unreadCount: -1 }), undefined);
+    assert.equal(folderOwnUnreadBadge({ unreadCount: 1 }), 1);
+    assert.equal(folderOwnUnreadBadge({ unreadCount: 2 }), 2);
+    // 父文件夹自身未读为 0，即使子文件夹分别为 1 和 2，也不显示汇总 3
+    assert.equal(
+      computeInboxUnreadBadge(
+        [{ id: 'acc-parent', paused: false }],
+        [
+          { id: 'p-inbox', accountId: 'acc-parent', folderType: 'inbox', unreadCount: 0 },
+          { id: 'p-child-a', accountId: 'acc-parent', folderType: 'custom', unreadCount: 1 },
+          { id: 'p-child-b', accountId: 'acc-parent', folderType: 'custom', unreadCount: 2 },
+        ],
+        'acc-parent'
+      ),
+      0
+    );
+  });
+
+  it('混合负值、孤立账号与多主收件箱按每条非负口径汇总，与后端一致', () => {
+    assert.equal(
+      computeInboxUnreadBadge(
+        [
+          { id: 'a1', paused: false },
+          { id: 'a2', paused: false },
+        ],
+        [
+          { id: 'f1', accountId: 'a1', folderType: 'inbox', unreadCount: -3 },
+          { id: 'f2', accountId: 'a2', folderType: 'inbox', unreadCount: 2 },
+          { id: 'f3', accountId: 'a2', folderType: 'inbox', unreadCount: 1 },
+          { id: 'f-orphan', accountId: 'deleted-acc', folderType: 'inbox', unreadCount: 8 },
+        ],
+        'all'
+      ),
+      3
+    );
+  });
+
+  it('未读列表刷新自动改选（advance）与恢复选中（restore）严禁自动标读，防止 A→B→C 级联标读', () => {
+    assert.equal(shouldMarkReadOnOpen('advance', 'unread', false), false);
+    assert.equal(shouldMarkReadOnOpen('advance', 'inbox', false), false);
+    assert.equal(shouldMarkReadOnOpen('advance', 'inbox', true), false);
+    assert.equal(shouldMarkReadOnOpen('restore', 'unread', false), false);
+    assert.equal(shouldMarkReadOnOpen('user-open', 'unread', false), true);
+    assert.equal(shouldMarkReadOnOpen('notification', 'inbox', false), true);
+    assert.equal(shouldMarkReadOnOpen('user-open', 'drafts', false), false);
+    assert.equal(shouldMarkReadOnOpen('user-open', 'drafts', true), true);
+  });
+
+  it('迟到的列表与部分失败批次只合并已提交的最新单封意图', () => {
+    const commits = createReadCommitTracker();
+    const started = commits.snapshot();
+    commits.accept({messageId:'a', version:1, isRead:true});
+    commits.accept({messageId:'b', version:2, isRead:false});
+    assert.equal(commits.accept({messageId:'b', version:1, isRead:true}), false);
+    assert.equal(commits.merge({id:'a', isRead:false}, started).isRead, true);
+    assert.equal(commits.merge({id:'b', isRead:true}, started).isRead, false);
+    assert.equal(commits.merge({id:'c', isRead:false}, started).isRead, false);
+    // 即使请求早于提交事件发起，SQLite 中更新的远端同步状态仍优先。
+    assert.equal(commits.merge({ id: 'a', isRead: false, readStateRevision: 3 }, started).isRead, false);
+    assert.equal(commits.merge({ id: 'a', isRead: false, readStateRevision: 0 }, started).isRead, true);
+    assert.equal(commits.merge({id:'b', isRead:true}, commits.snapshot()).isRead, true);
+  });
+
+  it('侧栏按当前 SQLite 快照显示，读态事件不叠加或反推增量', () => {
+    const commits = createReadCommitTracker();
+    const snapshot = (unreadCount: number) => computeInboxUnreadBadge(accounts, [{...folders[0], unreadCount}], 'all');
+    assert.equal(snapshot(2), 2);
+    commits.accept({messageId:'a', version:1, isRead:true});
+    assert.equal(snapshot(1), 1);
+    commits.accept({messageId:'a', version:2, isRead:false});
+    assert.equal(snapshot(1), 1);
+    assert.equal(snapshot(2), 2);
   });
 });

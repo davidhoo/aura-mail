@@ -183,3 +183,88 @@ export function todayTriageBarState(input: {
   if (input.hasData && (input.unanalyzedCount ?? 0) > 0) return 'pending';
   return 'hidden';
 }
+
+export interface UnreadAccountLike {
+  id: string;
+  paused?: boolean;
+}
+
+export interface UnreadFolderLike {
+  id: string;
+  accountId: string;
+  folderType: string;
+  unreadCount: number;
+}
+
+/**
+ * 文件夹行仅显示自身未读数（严禁累加子文件夹未读数）；0 或负数不显示角标。
+ */
+export function folderOwnUnreadBadge(folder: { unreadCount: number }): number | undefined {
+  return folder.unreadCount > 0 ? folder.unreadCount : undefined;
+}
+
+/**
+ * 计算顶端「邮件视图 → 收件箱」未读汇总角标：
+ * - 口径与后端 GetInboxUnreadCount 一致，仅汇总未暂停账号的主收件箱（folderType === 'inbox'），不含各子文件夹；
+ * - activeAccountId === 'all' 时汇总全部未暂停账号；选中单账号时仅取该账号（若已暂停则返回 0）。
+ */
+export function computeInboxUnreadBadge(
+  accounts: readonly UnreadAccountLike[],
+  folders: readonly UnreadFolderLike[],
+  activeAccountId: string
+): number {
+  const activeAccountIds = new Set(
+    accounts.filter((a) => !a.paused).map((a) => a.id)
+  );
+  if (activeAccountId !== 'all' && !activeAccountIds.has(activeAccountId)) {
+    return 0;
+  }
+  let total = 0;
+  for (const folder of folders) {
+    if (folder.folderType !== 'inbox') continue;
+    if (activeAccountId === 'all') {
+      if (!activeAccountIds.has(folder.accountId)) continue;
+    } else if (folder.accountId !== activeAccountId) {
+      continue;
+    }
+    if (folder.unreadCount > 0) {
+      total += folder.unreadCount;
+    }
+  }
+  return total;
+}
+
+export type OpenMessageReason = 'user-open' | 'notification' | 'advance' | 'restore';
+
+/**
+ * 判定打开邮件时是否自动标为已读：
+ * 仅用户显式点击/键盘明确打开或点击通知才自动标读；
+ * 刷新/列表移除导致的自动改选（advance）与恢复选中（restore）严禁自动标读，杜绝未读列表 A→B→C 级联标读。
+ */
+export function shouldMarkReadOnOpen(
+  reason: OpenMessageReason,
+  view: string,
+  searchActive: boolean
+): boolean {
+  if (reason !== 'user-open' && reason !== 'notification') return false;
+  return searchActive || view !== 'drafts';
+}
+
+/** 已落库读态按版本合并；网络完成不参与界面读态结算。 */
+export function createReadCommitTracker() {
+  let sequence = 0;
+  const latest = new Map<string, { version: number; isRead: boolean; sequence: number }>();
+  return {
+    snapshot: () => sequence,
+    accept({messageId, version, isRead}: {messageId: string; version: number; isRead: boolean}) {
+      if ((latest.get(messageId)?.version ?? -1) >= version) return false;
+      latest.set(messageId, {version, isRead, sequence: ++sequence});
+      return true;
+    },
+    merge<T extends {id: string; isRead: boolean; readStateRevision?: number}>(message: T, since: number): T {
+      const commit = latest.get(message.id);
+      return commit && (message.readStateRevision !== undefined ? commit.version > message.readStateRevision : commit.sequence > since)
+        ? {...message, isRead: commit.isRead, readStateRevision: commit.version} : message;
+    },
+  };
+}

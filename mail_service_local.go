@@ -447,6 +447,9 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 				continue
 			}
 			returned[item.ID] = struct{}{}
+			if latest, err := store.GetMessageSummary(item.ID); err == nil {
+				item.IsRead, item.Source, item.ReadStateRevision = latest.IsRead, latest.Source, latest.ReadStateRevision
+			}
 			res.RemoteMatches = append(res.RemoteMatches, item)
 		}
 	}
@@ -692,16 +695,14 @@ func (s *MailService) SetLocalArchived(messageID string, archived bool) error {
 	if err != nil {
 		return err
 	}
-	prev, prevErr := store.GetMessageSummary(messageID)
-	if err := store.SetLocalArchived(messageID, archived); err != nil {
+	res, err := store.SetLocalArchivedAtomic(messageID, archived)
+	if err != nil {
 		return err
 	}
-	if prevErr == nil && !prev.IsRead && prev.LocalArchived != archived {
-		if archived {
-			store.AdjustFolderUnreadDelta(prev.FolderID, -1)
-		} else {
-			store.AdjustFolderUnreadDelta(prev.FolderID, 1)
-		}
+	if !res.Found {
+		return errors.New("未找到目标邮件")
+	}
+	if res.UnreadChanged {
 		if s.desktopReady.Load() {
 			s.RefreshDockBadge()
 		} else {
@@ -710,7 +711,7 @@ func (s *MailService) SetLocalArchived(messageID string, archived bool) error {
 	} else {
 		s.notifyMenuBarSync()
 	}
-	_ = MailUpdated.Broadcast("local-triage")
+	s.emitMailUpdated("local-triage")
 	return nil
 }
 
@@ -721,8 +722,19 @@ func (s *MailService) BatchSetLocalArchived(messageIDs []string, archived bool) 
 		return err
 	}
 	seen := make(map[string]struct{}, len(messageIDs))
-	unreadDeltas := make(map[string]int)
 	changed := false
+	unreadChanged := false
+	defer func() {
+		if !changed {
+			return
+		}
+		if unreadChanged && s.desktopReady.Load() {
+			s.RefreshDockBadge()
+		} else {
+			s.notifyMenuBarSync()
+		}
+		s.emitMailUpdated("local-triage")
+	}()
 	for _, rawID := range messageIDs {
 		id := strings.TrimSpace(rawID)
 		if id == "" {
@@ -732,33 +744,17 @@ func (s *MailService) BatchSetLocalArchived(messageIDs []string, archived bool) 
 			continue
 		}
 		seen[id] = struct{}{}
-		prev, prevErr := store.GetMessageSummary(id)
-		if err := store.SetLocalArchived(id, archived); err != nil {
+		res, err := store.SetLocalArchivedAtomic(id, archived)
+		if err != nil {
 			return err
 		}
-		changed = true
-		if prevErr == nil && !prev.IsRead && prev.LocalArchived != archived {
-			if archived {
-				unreadDeltas[prev.FolderID]--
-			} else {
-				unreadDeltas[prev.FolderID]++
-			}
+		if res.Changed {
+			changed = true
+		}
+		if res.UnreadChanged {
+			unreadChanged = true
 		}
 	}
-	if !changed {
-		return nil
-	}
-	for folderID, delta := range unreadDeltas {
-		if delta != 0 {
-			store.AdjustFolderUnreadDelta(folderID, delta)
-		}
-	}
-	if len(unreadDeltas) > 0 && s.desktopReady.Load() {
-		s.RefreshDockBadge()
-	} else {
-		s.notifyMenuBarSync()
-	}
-	_ = MailUpdated.Broadcast("local-triage")
 	return nil
 }
 
@@ -775,12 +771,31 @@ func (s *MailService) SetLocalSnoozed(messageID string, until string) error {
 	return nil
 }
 
+// MarkLocalRead 仅更新单封邮件本地 is_read 标志（内部/兼容入口；界面已读切换统一走 SetMessageRead 以原子维护未读计数与远端同步）。
 func (s *MailService) MarkLocalRead(messageID string, isRead bool) error {
 	store, err := s.ensureStore()
 	if err != nil {
 		return err
 	}
-	return store.MarkLocalRead(messageID, isRead)
+	res, err := store.SetMessageReadAtomic(messageID, isRead)
+	if err != nil {
+		return err
+	}
+	if !res.Found {
+		return errors.New("未找到目标邮件")
+	}
+	if res.Changed {
+		if res.UnreadChanged {
+			if s.desktopReady.Load() {
+				s.RefreshDockBadge()
+			} else {
+				s.notifyMenuBarSync()
+			}
+		}
+		_ = ReadStateCommitted.Broadcast([]ReadStateCommit{{MessageID: messageID, IsRead: isRead, Version: res.ReadStateRevision}})
+		s.emitMailUpdated("read-state")
+	}
+	return nil
 }
 
 func splitEmailAddresses(raw string) []string {

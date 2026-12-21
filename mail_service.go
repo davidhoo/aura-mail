@@ -29,6 +29,9 @@ var SyncProgress = mygo.NewEvent[SyncProgressEvent]("mail:sync-progress")
 // MailUpdated 在后台静默轮询发现新邮件时通知前端无感刷新。
 var MailUpdated = mygo.NewEvent[string]("mail:updated")
 
+// ReadStateCommitted 在 SQLite 提交后发布已读状态，不等待网络写回。
+var ReadStateCommitted = mygo.NewEvent[[]ReadStateCommit]("mail:read-committed")
+
 // MailService 是暴露给前端的统一邮件核心引擎（四层按需缓存 + 钥匙串凭据隔离 + 软删除保护）。
 type MailService struct {
 	mu                      sync.Mutex
@@ -83,6 +86,7 @@ type MailService struct {
 	menuBarSyncHook         func()
 	menuBarOpenMainHook     func(action, messageID string)
 	menuBarHideHook         func()
+	mailUpdatedHook         func(reason string) // 可选通知钩子（复用 menuBarHookMu），便于单测验证广播
 	menuBarOverviewMu       sync.Mutex // 统一串行化手动与自动 AI 概览刷新，避免后写覆盖先写
 	menuBarOverviewAutoMu   sync.Mutex
 	menuBarOverviewLastAuto time.Time
@@ -180,6 +184,16 @@ func (s *MailService) notifyMenuBarSync() {
 	s.menuBarHookMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+func (s *MailService) emitMailUpdated(reason string) {
+	_ = MailUpdated.Broadcast(reason)
+	s.menuBarHookMu.RLock()
+	fn := s.mailUpdatedHook
+	s.menuBarHookMu.RUnlock()
+	if fn != nil {
+		fn(reason)
 	}
 }
 
@@ -363,10 +377,7 @@ func (s *MailService) Close() error {
 	return store.Close()
 }
 
-// healExchangeAccountUnreadCounts 对 Exchange EWS/EAS 账号（含双通道）按本地实际未读自愈文件夹计数漂移：
-// 仅当本地已同步邮件覆盖完整文件夹时修正（见 MailStore.HealFolderUnreadCountIfComplete），本地只覆盖窗口子集时不改动。
-// Graph / IMAP 的未读总数来自服务器权威统计（Graph 本地通常只是同步窗口子集，IMAP 直接采用 STATUS 未读数），
-// 不做本地重算，避免把服务器未读数改小。folderIDs 为空表示该账号全部文件夹。返回是否发生了修正。
+// healExchangeAccountUnreadCounts 启动时修复明确为窗口统计的 Exchange 目录；来源未知及权威统计不在此猜测。
 func (s *MailService) healExchangeAccountUnreadCounts(store *MailStore, acc Account, folderIDs ...string) bool {
 	if acc.Provider != ProviderExchangeEWS && acc.Provider != ProviderExchangeEAS {
 		return false
@@ -493,7 +504,7 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 	defer cancel()
 
 	var newlyArrived []MessageSummary
-	healedAny := false
+	countsChanged := false
 	for _, acc := range accounts {
 		if ctx.Err() != nil {
 			break
@@ -519,23 +530,25 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 		if sErr != nil {
 			continue
 		}
-		_, _, pErr := s.fetchFolderPageDualWithPersist(ctx, acc, secret, inbox, "", 25, func(fetched RemoteMessagePage, fetchedViaEAS bool) error {
+		page, pageViaEAS, pErr := s.fetchFolderPageDualWithPersist(ctx, acc, secret, inbox, "", 25, func(fetched RemoteMessagePage, fetchedViaEAS bool) error {
 			if len(fetched.Messages) > 0 {
-				accNewCount := 0
 				if shouldUseDualMessageStore(acc, fetchedViaEAS) {
 					// 双通道账号必须按合并入库结果判断真正新到的邮件：外网 EAS 收取的邮件在 EWS 再同步时 remote_id 会由 eas: 指纹升级为 EWS ItemId，
 					// 按旧 remote_id 预判会把已存在邮件误当新邮件，导致未读数重复累加（2→4）与重复通知。
 					inserted, uErr := store.UpsertMessageSummariesDualTracked(fetched.Messages, fetchedViaEAS)
-					if uErr == nil {
-						for _, m := range inserted {
-							if !m.IsRead {
-								newlyArrived = append(newlyArrived, m)
-								accNewCount++
-							}
+					if uErr != nil {
+						return uErr
+					}
+					for _, m := range inserted {
+						if !m.IsRead {
+							newlyArrived = append(newlyArrived, m)
 						}
 					}
 				} else {
 					knownIDs, _ := store.ListFolderRemoteIDs(inbox.ID)
+					if err := store.UpsertMessageSummaries(fetched.Messages); err != nil {
+						return err
+					}
 					for _, m := range fetched.Messages {
 						checkID := m.RemoteID
 						if fetchedViaEAS && m.EASRemoteID != "" {
@@ -543,16 +556,8 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 						}
 						if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
 							newlyArrived = append(newlyArrived, m)
-							accNewCount++
 						}
 					}
-					_ = store.UpsertMessageSummaries(fetched.Messages)
-				}
-				if acc.Provider == ProviderExchangeEAS || fetchedViaEAS {
-					store.RecalculateFolderUnreadCount(inbox.ID)
-				} else if accNewCount > 0 && acc.Provider != ProviderIMAP {
-					// IMAP 的未读数已在同步对账时按服务器统计直接写入，不再叠加增量
-					store.AdjustFolderUnreadDelta(inbox.ID, accNewCount)
 				}
 			}
 			if acc.Provider == ProviderExchangeEAS || fetchedViaEAS {
@@ -563,10 +568,8 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 		if pErr != nil {
 			continue
 		}
-		// 轮询后自愈历史遗留的未读计数漂移（仅 EWS/EAS 且本地覆盖完整时生效）；收件箱返回空时也执行，避免空文件夹残留脏计数无法修复
-		if s.healExchangeAccountUnreadCounts(store, acc, inbox.ID) {
-			healedAny = true
-		}
+		_, changed := s.reconcileFetchedFolderUnread(ctx, store, acc, secret, inbox, page, pageViaEAS)
+		countsChanged = countsChanged || changed
 		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 		// 仅在轮询剩余超时预算充足时顺带补写，避免挤占后续账号轮询并误计超时失败
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) >= 2*time.Second {
@@ -578,7 +581,8 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 		return
 	}
 	if len(newlyArrived) > 0 {
-		_ = MailUpdated.Broadcast("background-sync")
+		s.RefreshDockBadge()
+		s.emitMailUpdated("background-sync")
 		s.notifyNewMessages(newlyArrived, false)
 		// 后台轮询取得新邮件后同样触发 AI 自动分流（受 AutoAnalyzeOnSync 开关控制）
 		seenAcc := make(map[string]struct{}, len(newlyArrived))
@@ -591,9 +595,8 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 		}
 		s.triggerAutoMenuBarOverviewAsync()
 	} else {
-		if healedAny {
-			// 本轮无新邮件但自愈修正了历史未读数：通知前端刷新侧边栏角标
-			_ = MailUpdated.Broadcast("unread-heal")
+		if countsChanged {
+			s.emitMailUpdated("background-sync")
 		}
 		s.RefreshDockBadge()
 	}

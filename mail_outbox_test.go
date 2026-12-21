@@ -689,6 +689,25 @@ func TestOutboxUnreadCountNoDoubleDecrementAndFingerprintColumns(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/mailFolders/inbox-1"):
+			_, _ = w.Write([]byte(`{"id":"inbox-1","unreadItemCount":2,"totalItemCount":2}`))
+		case strings.HasSuffix(r.URL.Path, "/$batch"):
+			var request struct {
+				Requests []struct {
+					ID  string `json:"id"`
+					URL string `json:"url"`
+				} `json:"requests"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			var replies []map[string]any
+			for _, q := range request.Requests {
+				id := "u-1"
+				if strings.Contains(q.URL, "u-2") {
+					id = "u-2"
+				}
+				replies = append(replies, map[string]any{"id": q.ID, "status": 200, "body": map[string]any{"id": id, "parentFolderId": "inbox-1", "isRead": false}})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"responses": replies})
 		case strings.Contains(r.URL.Path, "/mailFolders") && !strings.Contains(r.URL.Path, "/messages"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
@@ -792,6 +811,8 @@ func TestOutboxUnreadCountNoDoubleDecrementAndFingerprintColumns(t *testing.T) {
 		t.Fatalf("细粒度锁占用期间 restorePendingStatusWritesForFolder 不得覆盖本地值")
 	}
 
+	// 还原上述锁测试直接注入的行，真实读取路径不会裸写 is_read。
+	_ = store.MarkLocalRead(u1, true)
 	// 4. 往返切换（未读 -> 已读 -> 未读）后 BaseValue 仍为 false，SyncAccount 校准 delta 应为 0（绝不虚增为 3）
 	_ = svc.SetMessageRead(ctx, u1, false)
 	if _, err := svc.SyncAccount(ctx, acc.ID); err != nil {

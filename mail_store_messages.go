@@ -958,6 +958,37 @@ WHERE account_id = ? AND folder_id = ? AND remote_id LIKE 'eas:%' AND eas_remote
 	return tx.Commit()
 }
 
+func stampReadObservation(messages []MessageSummary, startedNS int64) {
+	for i := range messages {
+		messages[i].readSampleNS = startedNS
+	}
+}
+
+// 远端搜索是索引提示，不是对已有邮件读态的权威观测。
+func mergeObservedReadTx(tx *sql.Tx, id string, incoming MessageSummary) (bool, error) {
+	if id == "" {
+		return incoming.IsRead, nil
+	}
+	var current, localOnly bool
+	var version, ack int64
+	var pending string
+	err := tx.QueryRow(`SELECT m.is_read,m.read_local_only,m.read_intent_ver,m.read_ack_ns,COALESCE(p.payload_json,'')
+	FROM messages m LEFT JOIN pending_status_writes p ON p.message_id=m.id AND p.field='read' WHERE m.id=?`, id).Scan(&current, &localOnly, &version, &ack, &pending)
+	if errors.Is(err, sql.ErrNoRows) {
+		return incoming.IsRead, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if localOnly || incoming.Source == "remote-search" || (incoming.readSampleNS > 0 && ack >= incoming.readSampleNS) {
+		return current, nil
+	}
+	if p, err := decodeOutboxBoolPayload(pending); err == nil && p.IntentVersion == version {
+		return p.Value, nil
+	}
+	return incoming.IsRead, nil
+}
+
 func (s *MailStore) UpsertMessageSummaries(messages []MessageSummary) error {
 	if len(messages) == 0 {
 		return nil
@@ -1000,6 +1031,7 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	received_at = excluded.received_at,
 	body_preview = excluded.body_preview,
 	is_read = excluded.is_read,
+	count_remote_absent = CASE WHEN excluded.source = 'remote-search' THEN messages.count_remote_absent ELSE 0 END,
 	has_attachments = excluded.has_attachments,
 	local_starred = CASE WHEN excluded.local_starred = 1 THEN 1 ELSE messages.local_starred END,
 	flag_status = CASE WHEN excluded.flag_status != '' THEN excluded.flag_status ELSE messages.flag_status END,
@@ -1050,10 +1082,14 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 		if src == "" {
 			src = "local"
 		}
+		read, err := mergeObservedReadTx(tx, targetID, m)
+		if err != nil {
+			return err
+		}
 		if _, err := stmt.Exec(
 			m.ID, m.AccountID, m.FolderID, m.RemoteID, m.EASRemoteID, m.ConversationID, convGUID, storedMID, normMID,
 			m.Subject, m.SenderName, m.SenderEmail, string(toJSON), string(ccJSON), m.ReceivedAt,
-			m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
+			m.BodyPreview, boolToInt(read), boolToInt(m.HasAttachments),
 			boolToInt(m.LocalStarred), flagSt, imp, strings.TrimSpace(m.LastVerb), string(catsJSON), meetingJSON,
 			boolToInt(m.LocalArchived), m.LocalSnoozedUntil,
 			boolToInt(m.BodyCached), src,
@@ -1404,6 +1440,10 @@ WHERE account_id = ? AND folder_id = ?
 				if err := clearEASConflicts(m.AccountID, m.FolderID, easID, existingID); err != nil {
 					return inserted, nil, err
 				}
+				read, readErr := mergeObservedReadTx(tx, existingID, m)
+				if readErr != nil {
+					return inserted, nil, readErr
+				}
 				mergedTo, mergedCc := mergeExistingRecipientJSONTx(tx, existingID, m.To, m.Cc)
 				rawMergedTo, _ := json.Marshal(mergedTo)
 				rawMergedCc, _ := json.Marshal(mergedCc)
@@ -1424,7 +1464,7 @@ SET eas_remote_id = ?,
 	categories_json = CASE WHEN ? != '[]' THEN ? ELSE categories_json END,
 	meeting_json = CASE WHEN ? != '' THEN ? ELSE meeting_json END,
 	source = CASE WHEN source = 'local' OR ? = 'local' THEN 'local' ELSE source END
-WHERE id = ?`, easID, convGUID, normalizedMID, storedMID, normalizedMID, normalizedMID, string(rawMergedTo), string(rawMergedCc), m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.LocalStarred),
+WHERE id = ?`, easID, convGUID, normalizedMID, storedMID, normalizedMID, normalizedMID, string(rawMergedTo), string(rawMergedCc), m.BodyPreview, m.BodyPreview, boolToInt(read), boolToInt(m.LocalStarred),
 					flagSt, flagSt, imp, imp, lastVerb, lastVerb, string(catsJSON), string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
 					return inserted, nil, err
 				}
@@ -1482,6 +1522,10 @@ WHERE id = ?`, easID, convGUID, normalizedMID, storedMID, normalizedMID, normali
 			}
 			rawMergedTo, _ := json.Marshal(mergedTo)
 			rawMergedCc, _ := json.Marshal(mergedCc)
+			read, readErr := mergeObservedReadTx(tx, targetID, m)
+			if readErr != nil {
+				return inserted, nil, readErr
+			}
 			if err := clearEASConflicts(m.AccountID, m.FolderID, easID, targetID); err != nil {
 				return inserted, nil, err
 			}
@@ -1501,6 +1545,7 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	cc_json = excluded.cc_json,
 	body_preview = CASE WHEN excluded.body_preview != '' THEN excluded.body_preview ELSE messages.body_preview END,
 	is_read = excluded.is_read,
+	count_remote_absent = CASE WHEN excluded.source = 'remote-search' THEN messages.count_remote_absent ELSE 0 END,
 	local_starred = CASE WHEN excluded.local_starred = 1 THEN 1 ELSE messages.local_starred END,
 	flag_status = CASE WHEN excluded.flag_status != '' THEN excluded.flag_status ELSE messages.flag_status END,
 	importance = CASE WHEN excluded.importance != 'normal' THEN excluded.importance ELSE messages.importance END,
@@ -1510,7 +1555,7 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	source = CASE WHEN messages.source = 'local' OR excluded.source = 'local' THEN 'local' ELSE excluded.source END
 `, newID, m.AccountID, m.FolderID, newRemote, easID, m.ConversationID, convGUID, storedMID, normalizedMID,
 				m.Subject, m.SenderName, m.SenderEmail, string(rawMergedTo), string(rawMergedCc), m.ReceivedAt,
-				m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
+				m.BodyPreview, boolToInt(read), boolToInt(m.HasAttachments),
 				boolToInt(m.LocalStarred), flagSt, imp, lastVerb, string(catsJSON), meetingJSON,
 				boolToInt(m.LocalArchived), m.LocalSnoozedUntil, boolToInt(m.BodyCached), src); err != nil {
 				return inserted, nil, err
@@ -1547,6 +1592,10 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				}
 			}
 			if existingID != "" {
+				read, readErr := mergeObservedReadTx(tx, existingID, m)
+				if readErr != nil {
+					return inserted, nil, readErr
+				}
 				mergedTo, mergedCc := mergeExistingRecipientJSONTx(tx, existingID, m.To, m.Cc)
 				rawMergedTo, _ := json.Marshal(mergedTo)
 				rawMergedCc, _ := json.Marshal(mergedCc)
@@ -1577,7 +1626,7 @@ WHERE id = ?`,
 					m.RemoteID, m.FolderID, m.FolderID, m.ConversationID, convGUID, convGUID,
 					normalizedMID, storedMID, normalizedMID, normalizedMID,
 					m.Subject, m.SenderName, m.SenderEmail, string(rawMergedTo), string(rawMergedCc),
-					m.BodyPreview, m.BodyPreview, boolToInt(m.IsRead), boolToInt(m.HasAttachments),
+					m.BodyPreview, m.BodyPreview, boolToInt(read), boolToInt(m.HasAttachments),
 					boolToInt(m.LocalStarred), flagSt, flagSt, imp, lastVerb, lastVerb, string(catsJSON), meetingJSON, meetingJSON, src, existingID); err != nil {
 					return inserted, nil, err
 				}
@@ -1703,7 +1752,7 @@ func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id
@@ -1790,12 +1839,37 @@ func readMessageSummary(q mailReader, messageID string) (MessageSummary, error) 
 SELECT id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
 	subject, sender_name, sender_email, to_json, cc_json, received_at,
 	body_preview, is_read, has_attachments, local_starred, flag_status, importance, last_verb, categories_json, meeting_json, local_archived,
-	local_snoozed_until, body_cached, (eas_remote_id != '') AS has_eas_identity
+	local_snoozed_until, body_cached, (eas_remote_id != '') AS has_eas_identity, read_state_revision, source
 FROM messages WHERE id = ?`, messageID)
-	m, err := scanMessageSummary(row)
-	if err != nil {
+	var m MessageSummary
+	var toJSON, ccJSON, catsJSON, meetingJSON, source string
+	var isRead, hasAtt, starred, archived, bodyCached, hasEASIdentity int
+	if err := row.Scan(
+		&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
+		&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
+		&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
+	); err != nil {
 		return MessageSummary{}, err
 	}
-	m.Source = "local"
+	_ = json.Unmarshal([]byte(toJSON), &m.To)
+	_ = json.Unmarshal([]byte(ccJSON), &m.Cc)
+	_ = json.Unmarshal([]byte(catsJSON), &m.Categories)
+	if strings.TrimSpace(meetingJSON) != "" {
+		var mt MeetingInfo
+		if json.Unmarshal([]byte(meetingJSON), &mt) == nil && mt.MessageType != "" {
+			m.Meeting = &mt
+		}
+	}
+	m.To = nonNilAddresses(m.To)
+	m.IsRead = isRead != 0
+	m.HasAttachments = hasAtt != 0
+	m.LocalStarred = starred != 0
+	m.LocalArchived = archived != 0
+	m.BodyCached = bodyCached != 0
+	m.HasEASIdentity = hasEASIdentity != 0
+	if strings.TrimSpace(source) == "" {
+		source = "local"
+	}
+	m.Source = source
 	return m, nil
 }

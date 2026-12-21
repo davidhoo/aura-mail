@@ -18,6 +18,11 @@ func (s *MailStore) UpsertFolders(folders []Folder) error {
 // UpsertFoldersKeepingPlaceholders 与 UpsertFolders 相同，但 keepPlaceholderIDs 里的占位夹即使还没有邮件也先保留。
 // 同一次搜索会先解析目录、再写入邮件；待写入邮件仍引用占位夹时不能把它删掉。
 func (s *MailStore) UpsertFoldersKeepingPlaceholders(folders []Folder, keepPlaceholderIDs map[string]struct{}) error {
+	return s.upsertFolderDirectory(folders, keepPlaceholderIDs, false)
+}
+
+// upsertFolderDirectory 只更新目录结构，统计由观测事务单独合成。
+func (s *MailStore) upsertFolderDirectory(folders []Folder, keepPlaceholderIDs map[string]struct{}, metadataOnly bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -33,8 +38,8 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	parent_remote_id = excluded.parent_remote_id,
 	display_name = excluded.display_name,
 	folder_type = excluded.folder_type,
-	unread_count = excluded.unread_count,
-	total_count = excluded.total_count,
+	unread_count = CASE WHEN ? THEN folders.unread_count ELSE excluded.unread_count END,
+	total_count = CASE WHEN ? THEN folders.total_count ELSE excluded.total_count END,
 	child_folder_count = excluded.child_folder_count
 `)
 	if err != nil {
@@ -43,9 +48,12 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	defer stmt.Close()
 
 	for _, f := range folders {
+		if metadataOnly {
+			f.UnreadCount, f.TotalCount = 0, 0
+		}
 		if _, err := stmt.Exec(
 			f.ID, f.AccountID, f.RemoteID, f.ParentRemoteID, f.DisplayName, f.FolderType,
-			f.UnreadCount, f.TotalCount, f.ChildFolderCount, f.NextCursor, boolToInt(f.HasMore),
+			f.UnreadCount, f.TotalCount, f.ChildFolderCount, f.NextCursor, boolToInt(f.HasMore), metadataOnly, metadataOnly,
 		); err != nil {
 			return err
 		}
@@ -553,8 +561,8 @@ WHERE id = ?`,
 			newRemote := "eas:" + easID
 			newID := folderLocalID(accountID, newRemote)
 			_, err := tx.Exec(`
-INSERT INTO folders (id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more)
-VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, '', 0)
+INSERT INTO folders (id, account_id, remote_id, eas_remote_id, eas_sync_key, parent_remote_id, display_name, folder_type, unread_count, server_unread_count, total_count, child_folder_count, counts_source, next_cursor, has_more)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, -1, ?, ?, 'window', '', 0)
 ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	eas_remote_id = excluded.eas_remote_id,
 	eas_sync_key = CASE WHEN folders.eas_remote_id != excluded.eas_remote_id THEN '' ELSE folders.eas_sync_key END,
@@ -592,10 +600,10 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 				_, err := tx.Exec(`
 UPDATE folders
 SET remote_id = ?, parent_remote_id = ?, display_name = ?, folder_type = ?,
-	unread_count = ?, total_count = ?, child_folder_count = ?
+	child_folder_count = ?
 WHERE id = ?`,
 					inc.RemoteID, inc.ParentRemoteID, inc.DisplayName, inc.FolderType,
-					inc.UnreadCount, inc.TotalCount, inc.ChildFolderCount, matched.ID)
+					inc.ChildFolderCount, matched.ID)
 				if err != nil {
 					return nil, err
 				}
@@ -603,24 +611,20 @@ WHERE id = ?`,
 				matched.ParentRemoteID = inc.ParentRemoteID
 				matched.DisplayName = inc.DisplayName
 				matched.FolderType = inc.FolderType
-				matched.UnreadCount = inc.UnreadCount
-				matched.TotalCount = inc.TotalCount
 				matched.ChildFolderCount = inc.ChildFolderCount
 				merged = append(merged, matched)
 				continue
 			}
 			_, err := tx.Exec(`
-INSERT INTO folders (id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, total_count, child_folder_count, next_cursor, has_more)
-VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO folders (id, account_id, remote_id, eas_remote_id, parent_remote_id, display_name, folder_type, unread_count, server_unread_count, total_count, child_folder_count, counts_source, next_cursor, has_more)
+VALUES (?, ?, ?, '', ?, ?, ?, 0, -1, 0, ?, '', ?, ?)
 ON CONFLICT(account_id, remote_id) DO UPDATE SET
 	parent_remote_id = excluded.parent_remote_id,
 	display_name = excluded.display_name,
 	folder_type = excluded.folder_type,
-	unread_count = excluded.unread_count,
-	total_count = excluded.total_count,
 	child_folder_count = excluded.child_folder_count
 `, inc.ID, inc.AccountID, inc.RemoteID, inc.ParentRemoteID, inc.DisplayName, inc.FolderType,
-				inc.UnreadCount, inc.TotalCount, inc.ChildFolderCount, inc.NextCursor, boolToInt(inc.HasMore))
+				inc.ChildFolderCount, inc.NextCursor, boolToInt(inc.HasMore))
 			if err != nil {
 				return nil, err
 			}

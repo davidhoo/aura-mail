@@ -494,8 +494,8 @@ func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string,
 										} `xml:"ParentFolderId"`
 										FolderClass      string `xml:"FolderClass"`
 										DisplayName      string `xml:"DisplayName"`
-										TotalCount       int    `xml:"TotalCount"`
-										UnreadCount      int    `xml:"UnreadCount"`
+										TotalCount       *int   `xml:"TotalCount"`
+										UnreadCount      *int   `xml:"UnreadCount"`
 										ChildFolderCount int    `xml:"ChildFolderCount"`
 									} `xml:"Folder"`
 								} `xml:"Folders"`
@@ -529,8 +529,8 @@ func (c *EWSClient) ListFolders(ctx context.Context, accountID, endpoint string,
 				ParentRemoteID:   f.ParentFolderID.ID,
 				DisplayName:      f.DisplayName,
 				FolderType:       classifyFolderName(f.DisplayName),
-				UnreadCount:      f.UnreadCount,
-				TotalCount:       f.TotalCount,
+				UnreadCount:      optionalRemoteCount(f.UnreadCount),
+				TotalCount:       optionalRemoteCount(f.TotalCount),
 				ChildFolderCount: f.ChildFolderCount,
 			})
 		}
@@ -583,6 +583,104 @@ func normalizeFolderHierarchyTypes(folders []Folder) []Folder {
 		}
 	}
 	return folders
+}
+
+func (c *EWSClient) readFolderCounts(ctx context.Context, endpoint string, auth EWSAuthType, username, password, folder string) (remoteFolderCounts, error) {
+	body := `<m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>` +
+		`<t:FieldURI FieldURI="folder:UnreadCount"/><t:FieldURI FieldURI="folder:TotalCount"/>` +
+		`</t:AdditionalProperties></m:FolderShape><m:FolderIds><t:FolderId Id="` + xmlEscape(folder) + `"/></m:FolderIds></m:GetFolder>`
+	data, err := c.doSOAP(ctx, endpoint, auth, username, password, body)
+	if err != nil {
+		return remoteFolderCounts{}, err
+	}
+	var raw struct {
+		Results []struct {
+			Class   string `xml:"ResponseClass,attr"`
+			Code    string `xml:"ResponseCode"`
+			Folders []struct {
+				Key struct {
+					ID string `xml:"Id,attr"`
+				} `xml:"FolderId"`
+				Unread *int `xml:"UnreadCount"`
+				Total  *int `xml:"TotalCount"`
+			} `xml:"Folders>Folder"`
+		} `xml:"Body>GetFolderResponse>ResponseMessages>GetFolderResponseMessage"`
+	}
+	if err := xml.Unmarshal(data, &raw); err != nil {
+		return remoteFolderCounts{}, err
+	}
+	if len(raw.Results) != 1 || raw.Results[0].Class != "Success" || len(raw.Results[0].Folders) != 1 {
+		return remoteFolderCounts{}, errors.New("EWS 文件夹统计响应不完整")
+	}
+	f := raw.Results[0].Folders[0]
+	if f.Key.ID != folder || f.Unread == nil || f.Total == nil {
+		return remoteFolderCounts{}, errors.New("EWS 文件夹统计响应不完整")
+	}
+	return remoteFolderCounts{*f.Unread, *f.Total}, nil
+}
+
+func (c *EWSClient) readFolderUnreadCandidates(ctx context.Context, endpoint string, auth EWSAuthType, username, password, folder string, ids []string) (map[string]folderRemoteUnreadState, error) {
+	for _, id := range ids {
+		if id == "" || strings.HasPrefix(id, "eas:") {
+			return nil, errors.New("候选邮件尚未取得 EWS 身份")
+		}
+	}
+	out := make(map[string]folderRemoteUnreadState, len(ids))
+	for start := 0; start < len(ids); start += 50 {
+		batch := ids[start:min(start+50, len(ids))]
+		var body strings.Builder
+		body.WriteString(`<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>` +
+			`<t:FieldURI FieldURI="item:ParentFolderId"/><t:FieldURI FieldURI="message:IsRead"/>` +
+			`</t:AdditionalProperties></m:ItemShape><m:ItemIds>`)
+		for _, id := range batch {
+			body.WriteString(`<t:ItemId Id="` + xmlEscape(id) + `"/>`)
+		}
+		body.WriteString(`</m:ItemIds></m:GetItem>`)
+		data, err := c.doSOAP(ctx, endpoint, auth, username, password, body.String())
+		if err != nil {
+			return nil, err
+		}
+		type readItem struct {
+			Key struct {
+				ID string `xml:"Id,attr"`
+			} `xml:"ItemId"`
+			Parent struct {
+				ID string `xml:"Id,attr"`
+			} `xml:"ParentFolderId"`
+			Read *bool `xml:"IsRead"`
+		}
+		var raw struct {
+			Results []struct {
+				Class string `xml:"ResponseClass,attr"`
+				Code  string `xml:"ResponseCode"`
+				Items struct {
+					Messages []readItem `xml:",any"`
+				} `xml:"Items"`
+			} `xml:"Body>GetItemResponse>ResponseMessages>GetItemResponseMessage"`
+		}
+		if err := xml.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw.Results) != len(batch) {
+			return nil, errors.New("EWS 批量读态响应不完整")
+		}
+		for i, res := range raw.Results {
+			id := batch[i]
+			if res.Class == "Error" && res.Code == "ErrorItemNotFound" {
+				out[id] = folderRemoteAbsent
+				continue
+			}
+			if res.Class != "Success" || len(res.Items.Messages) != 1 {
+				return nil, errors.New("EWS 无法核验候选邮件读态")
+			}
+			m := res.Items.Messages[0]
+			if m.Key.ID != id || m.Parent.ID == "" || m.Read == nil {
+				return nil, errors.New("EWS 批量读态响应无法对应请求")
+			}
+			out[id] = remoteUnreadState(folder, m.Parent.ID, *m.Read)
+		}
+	}
+	return out, nil
 }
 
 // FetchFolderMessages L1：按滑动时间窗与偏移分页拉取 EWS 邮件元数据（不拉正文和附件）。
@@ -2479,16 +2577,24 @@ func (c *EWSClient) MoveMessages(ctx context.Context, endpoint string, authType 
 		return nil, fmt.Errorf("解析 EWS 移动邮件响应失败：%w", err)
 	}
 
+	if n := len(parsed.Body.Response.Messages.Items); n != len(remoteIDs) {
+		return nil, fmt.Errorf("EWS 移动邮件响应缺项或不完整：请求 %d 封，仅返回 %d 条结果", len(remoteIDs), n)
+	}
 	mapping := make(map[string]string, len(remoteIDs))
+	var firstErr error
 	for i, respMsg := range parsed.Body.Response.Messages.Items {
 		if respMsg.ResponseClass != "" && respMsg.ResponseClass != "Success" {
-			return nil, fmt.Errorf("EWS 移动邮件失败（%s）：%s", respMsg.ResponseCode, respMsg.MessageText)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("EWS 移动邮件失败（%s）：%s", respMsg.ResponseCode, respMsg.MessageText)
+			}
+			continue
 		}
-		if i < len(remoteIDs) && len(respMsg.Items.Message) > 0 {
+		if len(respMsg.Items.Message) == 1 && strings.TrimSpace(respMsg.Items.Message[0].ItemID.ID) != "" {
 			mapping[remoteIDs[i]] = respMsg.Items.Message[0].ItemID.ID
 		}
 	}
-	return mapping, nil
+
+	return mapping, firstErr
 }
 
 // SaveDraft 在自建 Exchange 服务器「草稿」文件夹创建或更新草稿，返回远端 ItemId（绝不发送）。

@@ -43,9 +43,10 @@ type GraphProfile struct {
 
 // RemoteMessagePage 表示一页元数据与翻页游标（用于「加载更早邮件」）。
 type RemoteMessagePage struct {
-	Messages   []MessageSummary
-	NextCursor string
-	HasMore    bool
+	Messages        []MessageSummary
+	NextCursor      string
+	HasMore         bool
+	CountsCommitted bool // 协议已提交同轮权威统计，与本页是否新增摘要无关。
 }
 
 // RemoteBodyResult 表示按需拉取的邮件正文、完整收件人/抄送人地址与附件元信息（不含附件字节流）。
@@ -344,8 +345,8 @@ func (c *GraphClient) ListFolders(ctx context.Context, accountID, baseEndpoint, 
 		ID               string `json:"id"`
 		ParentFolderID   string `json:"parentFolderId"`
 		DisplayName      string `json:"displayName"`
-		UnreadItemCount  int    `json:"unreadItemCount"`
-		TotalItemCount   int    `json:"totalItemCount"`
+		UnreadItemCount  *int   `json:"unreadItemCount"`
+		TotalItemCount   *int   `json:"totalItemCount"`
 		ChildFolderCount int    `json:"childFolderCount"`
 	}
 
@@ -372,6 +373,15 @@ func (c *GraphClient) ListFolders(ctx context.Context, accountID, baseEndpoint, 
 		return nil, err
 	}
 
+	// 优先通过 Graph well-known 节点确认真实主收件箱 ID，避免仅凭名称包含「收件箱」把自定义目录误判为主收件箱
+	wellKnownInboxID := ""
+	var wk struct {
+		ID string `json:"id"`
+	}
+	if gErr := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/me/mailFolders/inbox?$select=id", base), accessToken, nil, &wk); gErr == nil {
+		wellKnownInboxID = strings.TrimSpace(wk.ID)
+	}
+
 	folders := make([]Folder, 0, len(topItems))
 	type queueItem struct {
 		remoteID string
@@ -380,15 +390,23 @@ func (c *GraphClient) ListFolders(ctx context.Context, accountID, baseEndpoint, 
 	var queue []queueItem
 
 	for _, f := range topItems {
+		folderType := classifyFolderName(f.DisplayName)
+		if wellKnownInboxID != "" {
+			if f.ID == wellKnownInboxID {
+				folderType = "inbox"
+			} else if folderType == "inbox" {
+				folderType = "custom"
+			}
+		}
 		folders = append(folders, Folder{
 			ID:               folderLocalID(accountID, f.ID),
 			AccountID:        accountID,
 			RemoteID:         f.ID,
 			ParentRemoteID:   f.ParentFolderID,
 			DisplayName:      f.DisplayName,
-			FolderType:       classifyFolderName(f.DisplayName),
-			UnreadCount:      f.UnreadItemCount,
-			TotalCount:       f.TotalItemCount,
+			FolderType:       folderType,
+			UnreadCount:      optionalRemoteCount(f.UnreadItemCount),
+			TotalCount:       optionalRemoteCount(f.TotalItemCount),
 			ChildFolderCount: f.ChildFolderCount,
 		})
 		if f.ChildFolderCount > 0 {
@@ -422,8 +440,8 @@ func (c *GraphClient) ListFolders(ctx context.Context, accountID, baseEndpoint, 
 				ParentRemoteID:   parentID,
 				DisplayName:      ch.DisplayName,
 				FolderType:       "custom",
-				UnreadCount:      ch.UnreadItemCount,
-				TotalCount:       ch.TotalItemCount,
+				UnreadCount:      optionalRemoteCount(ch.UnreadItemCount),
+				TotalCount:       optionalRemoteCount(ch.TotalItemCount),
 				ChildFolderCount: ch.ChildFolderCount,
 			})
 			if ch.ChildFolderCount > 0 && cur.depth < maxDepth {
@@ -433,6 +451,81 @@ func (c *GraphClient) ListFolders(ctx context.Context, accountID, baseEndpoint, 
 	}
 
 	return normalizeFolderHierarchyTypes(folders), nil
+}
+
+func (c *GraphClient) readFolderCounts(ctx context.Context, endpoint, token, folder string) (remoteFolderCounts, error) {
+	base, err := normalizeGraphBaseURL(endpoint)
+	if err != nil {
+		return remoteFolderCounts{}, err
+	}
+	var raw struct {
+		ID     string `json:"id"`
+		Unread *int   `json:"unreadItemCount"`
+		Total  *int   `json:"totalItemCount"`
+	}
+	err = c.getJSON(ctx, base+"/me/mailFolders/"+url.PathEscape(folder)+"?$select=id,unreadItemCount,totalItemCount", token, nil, &raw)
+	if err != nil {
+		return remoteFolderCounts{}, err
+	}
+	if raw.ID != folder || raw.Unread == nil || raw.Total == nil {
+		return remoteFolderCounts{}, errors.New("Graph 文件夹统计响应不完整")
+	}
+	return remoteFolderCounts{*raw.Unread, *raw.Total}, nil
+}
+
+// readFolderUnreadCandidates 只批查需要本地修正的候选，不扫描完整邮件夹。
+func (c *GraphClient) readFolderUnreadCandidates(ctx context.Context, endpoint, token, folder string, ids []string) (map[string]folderRemoteUnreadState, error) {
+	base, err := normalizeGraphBaseURL(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]folderRemoteUnreadState, len(ids))
+	for start := 0; start < len(ids); start += 20 {
+		batch := ids[start:min(start+20, len(ids))]
+		requests := make([]map[string]string, 0, len(batch))
+		requested := make(map[string]string, len(batch))
+		for i, id := range batch {
+			key := fmt.Sprint(i + 1)
+			requested[key] = id
+			requests = append(requests, map[string]string{"id": key, "method": "GET", "url": "/me/messages/" + url.PathEscape(id) + "?$select=id,isRead,parentFolderId"})
+		}
+		var raw struct {
+			Responses []struct {
+				ID     string `json:"id"`
+				Status int    `json:"status"`
+				Body   struct {
+					ID     string `json:"id"`
+					Parent string `json:"parentFolderId"`
+					Read   *bool  `json:"isRead"`
+					Error  struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				} `json:"body"`
+			} `json:"responses"`
+		}
+		if err := c.doJSON(ctx, http.MethodPost, base+"/$batch", token, map[string]any{"requests": requests}, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw.Responses) != len(batch) {
+			return nil, errors.New("Graph 批量读态响应不完整")
+		}
+		for _, res := range raw.Responses {
+			id, ok := requested[res.ID]
+			if !ok {
+				return nil, errors.New("Graph 批量读态响应无法对应请求")
+			}
+			delete(requested, res.ID)
+			switch {
+			case res.Status == http.StatusNotFound && strings.EqualFold(res.Body.Error.Code, "ErrorItemNotFound"):
+				out[id] = folderRemoteAbsent
+			case res.Status == http.StatusOK && res.Body.ID == id && res.Body.Parent != "" && res.Body.Read != nil:
+				out[id] = remoteUnreadState(folder, res.Body.Parent, *res.Body.Read)
+			default:
+				return nil, errors.New("Graph 无法核验候选邮件读态")
+			}
+		}
+	}
+	return out, nil
 }
 
 // FetchFolderMessages L1：按滑动时间窗或游标分页拉取邮件头与 200 字预览摘要（不拉正文和附件）。
@@ -1030,6 +1123,23 @@ func (c *GraphClient) DeleteDraft(ctx context.Context, baseEndpoint, accessToken
 	return c.MoveToDeletedItems(ctx, baseEndpoint, accessToken, remoteID)
 }
 
+func (c *GraphClient) wellKnownFolderID(ctx context.Context, endpoint, token, name string) (string, error) {
+	base, err := normalizeGraphBaseURL(endpoint)
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		ID string `json:"id"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, base+"/me/mailFolders/"+url.PathEscape(name)+"?$select=id", token, nil, &result); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(result.ID) == "" {
+		return "", errors.New("服务器未返回系统邮件夹标识")
+	}
+	return result.ID, nil
+}
+
 // MoveToDeletedItems 安全软删除：将邮件移入服务器「已删除邮件」文件夹，绝不永久销毁。
 func (c *GraphClient) MoveToDeletedItems(ctx context.Context, baseEndpoint, accessToken, remoteID string) error {
 	base, err := normalizeGraphBaseURL(baseEndpoint)
@@ -1247,6 +1357,9 @@ func (c *GraphClient) MoveMessage(ctx context.Context, baseEndpoint, accessToken
 		"destinationId": targetFolderRemoteID,
 	}, &out); err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(out.ID) == "" {
+		return "", errors.New("Graph 未返回目标邮件标识，请同步核对")
 	}
 	return out.ID, nil
 }
