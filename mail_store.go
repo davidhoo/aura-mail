@@ -24,10 +24,11 @@ const (
 // MailStore 封装本地 SQLite + FTS5 四层按需缓存数据库（L0 目录 / L1 滑动窗口元数据 / L2 正文 LRU 缓存 / L3 附件按需缓存）。
 // 所有删除/清理方法仅作用于本地缓存，绝不触碰远程邮件服务器。
 type MailStore struct {
-	mu            sync.Mutex
-	db            *sql.DB
-	dbPath        string
-	attachmentDir string
+	mu               sync.Mutex
+	db               *sql.DB
+	dbPath           string
+	attachmentDir    string
+	structuralWrites map[string]int // 账号内移动或软删除在途，统计不能在半提交状态落库。
 }
 
 func openMailStore(dataDir string) (*MailStore, error) {
@@ -340,6 +341,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 		return err
 	}
 	if err := ensureTableColumn(s.db, "eas_pending_mappings", "sync_generation", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "read_state_revision", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// 同一邮件重建后也不能重用读态版本；同步和本地写使用同一个 SQLite 修订号。
+	if _, err := s.db.Exec(`
+	INSERT OR IGNORE INTO app_meta(key,value) VALUES ('read_state_revision','0');
+	CREATE TRIGGER IF NOT EXISTS messages_read_revision_insert AFTER INSERT ON messages BEGIN
+		UPDATE app_meta SET value=CAST(value AS INTEGER)+1 WHERE key='read_state_revision';
+		UPDATE messages SET read_state_revision=(SELECT value FROM app_meta WHERE key='read_state_revision') WHERE id=NEW.id;
+	END;
+	CREATE TRIGGER IF NOT EXISTS messages_read_revision_update AFTER UPDATE OF is_read ON messages WHEN NEW.is_read != OLD.is_read BEGIN
+		UPDATE app_meta SET value=CAST(value AS INTEGER)+1 WHERE key='read_state_revision';
+		UPDATE messages SET read_state_revision=(SELECT value FROM app_meta WHERE key='read_state_revision') WHERE id=NEW.id;
+	END;`); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "read_intent_ver", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "count_remote_absent", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "read_local_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "read_ack_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "folders", "counts_observed_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "folders", "counts_source", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "folders", "server_unread_count", "INTEGER NOT NULL DEFAULT -1"); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`
@@ -698,71 +736,44 @@ func (s *MailStore) AdjustFolderUnreadDelta(folderID string, delta int) {
 	_, _ = s.db.Exec(`UPDATE folders SET unread_count = MAX(0, unread_count + ?) WHERE id = ?`, delta, folderID)
 }
 
-// RecalculateFolderUnreadCount 按本地已同步邮件重新计算单个文件夹的未读与总数（用于不返回未读数的 EAS 协议）。
-func (s *MailStore) RecalculateFolderUnreadCount(folderID string) {
-	if strings.TrimSpace(folderID) == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.db.Exec(`
-UPDATE folders
-SET
-	unread_count = (SELECT COUNT(*) FROM messages m WHERE m.folder_id = folders.id AND m.is_read = 0 AND m.local_archived = 0 AND m.source != 'remote-search'),
-	total_count = (SELECT COUNT(*) FROM messages m WHERE m.folder_id = folders.id AND m.local_archived = 0 AND m.source != 'remote-search')
-WHERE id = ?`, folderID)
+// RecalculateFolderUnreadCount 仅在协议成功对账过该目录之后调用。来源判断和写入在同一 SQL 中执行，
+// 避免双通道切换时把新写入的权威统计，或旧库来源未知的统计，覆盖为窗口值。
+func (s *MailStore) RecalculateFolderUnreadCount(folderID string) bool {
+	return s.updateWindowUnreadCount(folderID, false)
 }
 
-// RecalculateAccountFolderUnreadCounts 按本地已同步邮件重新计算指定账号下所有文件夹的未读与总数。
-func (s *MailStore) RecalculateAccountFolderUnreadCounts(accountID string) {
-	if strings.TrimSpace(accountID) == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.db.Exec(`
-UPDATE folders
-SET
-	unread_count = (SELECT COUNT(*) FROM messages m WHERE m.folder_id = folders.id AND m.is_read = 0 AND m.local_archived = 0 AND m.source != 'remote-search'),
-	total_count = (SELECT COUNT(*) FROM messages m WHERE m.folder_id = folders.id AND m.local_archived = 0 AND m.source != 'remote-search')
-WHERE account_id = ?`, accountID)
-}
-
-// HealFolderUnreadCountIfComplete 在本地已同步邮件覆盖整个文件夹时，按本地实际未读修正 folders.unread_count，
-// 用于修复旧版本遗留的未读计数漂移（例如双通道 EAS→EWS 归并时被重复累加的残留）。
-// 只有当本地邮件总数（含本地已归档，排除零散远端搜索缓存）不少于 folders.total_count 时才修正，
-// 避免本地仅同步窗口子集时（如 Graph/EWS 只拉了最近部分邮件）把服务器权威未读数改小。
-// 只修正 unread_count，不改动 total_count；返回是否实际发生了修正。
+// HealFolderUnreadCountIfComplete 启动时只修已知的窗口估算。旧 EWS 目录即便缓存行数等于远端总数，
+// 也不能证明是同一组邮件；必须等新的远端观测。保留已有总数。
 func (s *MailStore) HealFolderUnreadCountIfComplete(folderID string) bool {
-	folderID = strings.TrimSpace(folderID)
-	if folderID == "" {
-		return false
-	}
+	return s.updateWindowUnreadCount(folderID, true)
+}
+
+func (s *MailStore) updateWindowUnreadCount(folderID string, heal bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	var totalCount, unreadCount int
-	if err := s.db.QueryRow(`SELECT total_count, unread_count FROM folders WHERE id = ?`, folderID).Scan(&totalCount, &unreadCount); err != nil {
+	res, err := s.db.Exec(`
+WITH local AS MATERIALIZED (
+	SELECT COUNT(*) AS total,
+	       COUNT(*) FILTER (WHERE local_archived = 0) AS visible,
+	       COUNT(*) FILTER (WHERE local_archived = 0 AND is_read = 0) AS unread
+	FROM messages WHERE folder_id = ? AND source != 'remote-search'
+)
+UPDATE folders AS f
+SET unread_count = local.unread,
+    total_count = CASE WHEN ? THEN f.total_count ELSE local.visible END,
+    counts_source = 'window'
+FROM local
+WHERE f.id = ? AND f.server_unread_count < 0 AND f.counts_source != 'authoritative'
+  AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = f.account_id
+              AND (a.provider = ? OR (a.provider = ? AND f.counts_source = 'window')))
+  AND (NOT ? OR (f.counts_source = 'window' AND f.has_more = 0 AND local.total >= f.total_count))
+  AND (f.unread_count != local.unread OR (NOT ? AND f.total_count != local.visible))`,
+		folderID, heal, folderID, ProviderExchangeEAS, ProviderExchangeEWS, heal, heal)
+	if err != nil {
 		return false
 	}
-	var localTotal, localUnread int
-	if err := s.db.QueryRow(`
-SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_read = 0 AND local_archived = 0 THEN 1 ELSE 0 END), 0)
-FROM messages
-WHERE folder_id = ? AND source != 'remote-search'`, folderID).Scan(&localTotal, &localUnread); err != nil {
-		return false
-	}
-	// 本地仅覆盖窗口子集：本地未读可能少于服务器未读，不做本地重算
-	if localTotal < totalCount {
-		return false
-	}
-	if localUnread == unreadCount {
-		return false
-	}
-	if _, err := s.db.Exec(`UPDATE folders SET unread_count = ? WHERE id = ?`, localUnread, folderID); err != nil {
-		return false
-	}
-	return true
+	n, err := res.RowsAffected()
+	return err == nil && n > 0
 }
 
 // CountLocalFolderMessages 统计指定目录中正常同步下来的连续邮件数（不含零散远端历史搜索缓存）。
@@ -778,12 +789,13 @@ func (s *MailStore) CountLocalFolderMessages(folderID string) int {
 }
 
 // GetInboxUnreadCount 统计所有未暂停账号主收件箱的当前未读邮件总数，用于驱动 macOS Dock 红点。
+// 与前端 computeInboxUnreadBadge 保持完全一致口径：每条记录先钳制非负再汇总。
 func (s *MailStore) GetInboxUnreadCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var total int
 	_ = s.db.QueryRow(`
-SELECT COALESCE(SUM(f.unread_count), 0)
+SELECT COALESCE(SUM(MAX(0, f.unread_count)), 0)
 FROM folders f
 JOIN accounts a ON a.id = f.account_id
 WHERE f.folder_type = 'inbox' AND a.paused = 0
@@ -995,7 +1007,7 @@ func (s *MailStore) ListUnarchivedSystemTodos(accountID string, limit int) ([]Me
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 )
@@ -74,13 +75,9 @@ func (s *MailStore) RebindMessageRemoteID(accountID, oldRemoteID, newRemoteID st
 	return tx.Commit()
 }
 
-// MoveAndRebindMessageLocal 按主键原子更新邮件所属文件夹与新的远端 ID（用于 IMAP 移动邮件），
-// 避免先改 remote_id 再改 folder_id 两步写或 onRebind 改写旧 remote_id 导致的错乱。
-func (s *MailStore) MoveAndRebindMessageLocal(accountID, messageID, targetFolderID, newRemoteID string) error {
-	newRemoteID = strings.TrimSpace(newRemoteID)
-	if accountID == "" || messageID == "" || targetFolderID == "" {
-		return nil
-	}
+// ApplyRemoteFlags 把服务器上的已读 / 星标状态对齐到本地。
+// clearStar 为 false 时只补星标、不清除（只读保护模式下本地星标不会回写服务器，不能被服务器状态冲掉）。
+func (s *MailStore) ApplyRemoteFlags(messageID, folderID, remoteID string, isRead, flagged, clearStar bool, startedNS int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -88,52 +85,47 @@ func (s *MailStore) MoveAndRebindMessageLocal(accountID, messageID, targetFolder
 		return err
 	}
 	defer tx.Rollback()
-	if newRemoteID != "" {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ? AND remote_id = ? AND id != ?)`, accountID, newRemoteID, messageID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM messages WHERE account_id = ? AND remote_id = ? AND id != ?`, accountID, newRemoteID, messageID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE messages SET folder_id = ?, remote_id = ? WHERE id = ?`, targetFolderID, newRemoteID, messageID); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.Exec(`UPDATE messages SET folder_id = ? WHERE id = ?`, targetFolderID, messageID); err != nil {
-			return err
-		}
+	read, err := mergeObservedReadTx(tx, messageID, MessageSummary{IsRead: isRead, readSampleNS: startedNS})
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE messages SET is_read=?, local_starred=CASE WHEN ? THEN 1 WHEN ? THEN 0 ELSE local_starred END,
+	 flag_status=CASE WHEN ? THEN 'flagged' WHEN ? AND flag_status='flagged' THEN '' ELSE flag_status END
+	 WHERE id=? AND folder_id=? AND remote_id=?`, read, flagged, clearStar, flagged, clearStar, messageID, folderID, remoteID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
 
-// ApplyRemoteFlags 把服务器上的已读 / 星标状态对齐到本地。
-// clearStar 为 false 时只补星标、不清除（只读保护模式下本地星标不会回写服务器，不能被服务器状态冲掉）。
-func (s *MailStore) ApplyRemoteFlags(messageID string, isRead, flagged, clearStar bool) error {
+// DeleteMessageLocalIfInFolder 仅当邮件仍属于 expectedFolderID 时删除本地索引，避免源夹对账误删刚重绑到目标夹的主键行。
+func (s *MailStore) DeleteMessageLocalIfInFolder(messageID, expectedFolderID string, expectedRemoteID ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if flagged {
-		_, err := s.db.Exec(`UPDATE messages SET is_read = ?, local_starred = 1, flag_status = 'flagged' WHERE id = ?`, boolToInt(isRead), messageID)
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	if clearStar {
-		_, err := s.db.Exec(`UPDATE messages SET is_read = ?, local_starred = 0, flag_status = CASE WHEN flag_status = 'flagged' THEN '' ELSE flag_status END WHERE id = ?`, boolToInt(isRead), messageID)
+	defer tx.Rollback()
+	var curFolder, curRemote string
+	if err := tx.QueryRow(`SELECT folder_id,remote_id FROM messages WHERE id = ?`, messageID).Scan(&curFolder, &curRemote); err != nil {
+		if err == sql.ErrNoRows {
+			return nil
+		}
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE messages SET is_read = ? WHERE id = ?`, boolToInt(isRead), messageID)
-	return err
-}
-
-// SetFolderCounts 直接写入服务器给出的邮件夹未读数与总数。
-func (s *MailStore) SetFolderCounts(folderID string, unread, total int) {
-	if strings.TrimSpace(folderID) == "" {
-		return
+	if len(expectedRemoteID) > 0 && curRemote != expectedRemoteID[0] {
+		return nil
 	}
-	if unread < 0 {
-		unread = 0
+	if expectedFolderID != "" && curFolder != expectedFolderID {
+		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.db.Exec(`UPDATE folders SET unread_count = ?, total_count = ? WHERE id = ?`, unread, total, folderID)
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages WHERE id = ? AND folder_id = ?`, messageID, curFolder); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RewriteIMAPMailbox 在邮件夹改名后，原子同步更新该邮件夹、其下级邮件夹的主键 ID / 路径以及邮件远端 ID，

@@ -594,7 +594,7 @@ func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSu
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
 FROM messages m`
 	if accountID != "" && accountID != "all" {
 		args := make([]any, 0, 2+len(matchArgs))
@@ -690,7 +690,7 @@ func (s *MailStore) SearchLocalForMCP(accountID, query string, limit int) ([]Mes
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
 FROM messages m
 JOIN accounts a ON a.id = m.account_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
@@ -730,11 +730,36 @@ LIMIT ?`, args...)
 func (s *MailStore) scanSearchRows(rows *sql.Rows) ([]MessageSummary, error) {
 	result := make([]MessageSummary, 0)
 	for rows.Next() {
-		m, err := scanMessageSummary(rows)
-		if err != nil {
+		var m MessageSummary
+		var toJSON, ccJSON, catsJSON, meetingJSON, source string
+		var isRead, hasAtt, starred, archived, bodyCached, hasEASIdentity int
+		if err := rows.Scan(
+			&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
+			&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
+			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
+		); err != nil {
 			return nil, err
 		}
-		m.Source = "local"
+		_ = json.Unmarshal([]byte(toJSON), &m.To)
+		_ = json.Unmarshal([]byte(ccJSON), &m.Cc)
+		_ = json.Unmarshal([]byte(catsJSON), &m.Categories)
+		if strings.TrimSpace(meetingJSON) != "" {
+			var mt MeetingInfo
+			if json.Unmarshal([]byte(meetingJSON), &mt) == nil && mt.MessageType != "" {
+				m.Meeting = &mt
+			}
+		}
+		m.To = nonNilAddresses(m.To)
+		m.IsRead = isRead != 0
+		m.HasAttachments = hasAtt != 0
+		m.LocalStarred = starred != 0
+		m.LocalArchived = archived != 0
+		m.BodyCached = bodyCached != 0
+		m.HasEASIdentity = hasEASIdentity != 0
+		if strings.TrimSpace(source) == "" {
+			source = "local"
+		}
+		m.Source = source
 		result = append(result, m)
 	}
 	return result, rows.Err()

@@ -166,6 +166,8 @@ export interface BatchDeleteInput {
 export interface BatchReadInput {
   messageIds: string[];
   isRead: boolean;
+  /** 整夹标记需要在提交时复核归属 */
+  folderId?: string;
 }
 
 /** CacheStats 汇总本地四层按需缓存的磁盘与条目占用。 */
@@ -601,6 +603,7 @@ export interface MessageDetail {
   receivedAt: number;
   bodyPreview: string;
   isRead: boolean;
+  readStateRevision: number;
   hasAttachments: boolean;
   localStarred: boolean;
   /** flagged | complete | "" */
@@ -667,6 +670,7 @@ export interface MessageSummary {
   receivedAt: number;
   bodyPreview: string;
   isRead: boolean;
+  readStateRevision: number;
   hasAttachments: boolean;
   localStarred: boolean;
   /** flagged | complete | "" */
@@ -729,6 +733,13 @@ export interface PushStatus {
   heartbeatSec?: number;
   lastEventAt?: number;
   lastError?: string;
+}
+
+/** ReadStateCommit 是已提交的本地读态，与远端写回结果无关。 */
+export interface ReadStateCommit {
+  messageId: string;
+  isRead: boolean;
+  version: number;
 }
 
 /** RenameFolderInput 用于重命名自定义文件夹（同步至服务器）。 */
@@ -949,11 +960,11 @@ export const MailService = {
    * force=true 为手动触发（今日聚焦「智能分类」/邮件列表快捷分类）：不受熔断限制，并重置熔断状态后立即重试。
    */
   analyzeMessagesSystemOne: bind<[string, string[], boolean], Record<string, MessageAIMeta>>("MailService.AnalyzeMessagesSystemOne", (accountID: string, messageIDs: string[], force: boolean) => [accountID, messageIDs, force]),
-  /** BatchDeleteMessages 批量安全软删除（逐封移入服务器「已删除邮件」）。 */
+  /** BatchDeleteMessages 批量安全软删除（规范化去重后逐封移入服务器「已删除邮件」，部分失败仍返回并触发对账刷新）。 */
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
   /** BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。 */
   batchSetLocalArchived: bind<[string[], boolean], void>("MailService.BatchSetLocalArchived", (messageIDs: string[], archived: boolean) => [messageIDs, archived]),
-  /** BatchSetRead 批量标记邮件为已读或未读；单封远端写回失败不会中断其余邮件的本地更新与重试入队。 */
+  /** BatchSetRead 批量标记邮件为已读或未读：先原子提交全部本地状态并立即广播刷新，再逐项处理远端写回与重试入队。 */
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** BuildMCPClientSnippet 按需从钥匙串读取 Token 并组装客户端接入片段，仅供用户点击复制时一次性写入剪贴板。 */
   buildMCPClientSnippet: bind<[string], string>("MailService.BuildMCPClientSnippet", (format: string) => [format]),
@@ -1049,6 +1060,7 @@ export const MailService = {
   loginIMAPOAuth: bind<[IMAPOAuthLoginInput], Account>("MailService.LoginIMAPOAuth", (input: IMAPOAuthLoginInput) => [input]),
   /** MainWindowCommandReady 由主窗口前端挂载完成后调用，取出暂存的菜单栏唤醒指令。 */
   mainWindowCommandReady: bind<[], MainWindowCommandPayload | null>("MailService.MainWindowCommandReady", () => []),
+  /** MarkLocalRead 仅更新单封邮件本地 is_read 标志（内部/兼容入口；界面已读切换统一走 SetMessageRead 以原子维护未读计数与远端同步）。 */
   markLocalRead: bind<[string, boolean], void>("MailService.MarkLocalRead", (messageID: string, isRead: boolean) => [messageID, isRead]),
   /** MoveMessages 将单封或批量邮件移动到同账号下的目标文件夹（支持拖拽归类与右键移动）。 */
   moveMessages: bind<[MoveMessagesInput], number>("MailService.MoveMessages", (input: MoveMessagesInput) => [input]),
@@ -1116,7 +1128,7 @@ export const MailService = {
   setAccountPaused: bind<[string, boolean], Account>("MailService.SetAccountPaused", (accountID: string, paused: boolean) => [accountID, paused]),
   setLocalArchived: bind<[string, boolean], void>("MailService.SetLocalArchived", (messageID: string, archived: boolean) => [messageID, archived]),
   setLocalSnoozed: bind<[string, string], void>("MailService.SetLocalSnoozed", (messageID: string, until: string) => [messageID, until]),
-  /** SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数。 */
+  /** SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数与前端角标。 */
   setMessageRead: bind<[string, boolean], void>("MailService.SetMessageRead", (messageID: string, isRead: boolean) => [messageID, isRead]),
   /** SetOofSettings 保存外出自动回复配置至 Exchange 服务器（受只读保护开关约束）。 */
   setOofSettings: bind<[string, OofSettings], OofSettings>("MailService.SetOofSettings", (accountID: string, settings: OofSettings) => [accountID, settings]),
@@ -1192,6 +1204,8 @@ export const events = {
   mailSyncProgress: event<SyncProgressEvent>("mail:sync-progress"),
   /** MailUpdated 在后台静默轮询发现新邮件时通知前端无感刷新。 */
   mailUpdated: event<string>("mail:updated"),
+  /** ReadStateCommitted 在 SQLite 提交后发布已读状态，不等待网络写回。 */
+  mailReadCommitted: event<ReadStateCommit[]>("mail:read-committed"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
   /** MenuBarUpdated 在菜单栏快照或概览变化时通知面板前端刷新。 */

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ func TestHealFolderUnreadCountIfComplete(t *testing.T) {
 	// 场景 1：旧库脏计数（文件夹 unread_count=2，本地 2 封均已读）→ 自愈为 0，total_count 保持 2
 	complete := Folder{ID: "fld-complete", AccountID: acc.ID, RemoteID: "r-complete", DisplayName: "已对齐收件箱", FolderType: "inbox", UnreadCount: 2, TotalCount: 2}
 	_ = store.UpsertFolders([]Folder{complete})
+	_, _ = store.db.Exec(`UPDATE folders SET counts_source = 'window' WHERE id = ?`, complete.ID)
 	_ = store.UpsertMessageSummaries([]MessageSummary{
 		{ID: "m1", AccountID: acc.ID, FolderID: complete.ID, RemoteID: "r1", Subject: "邮件1", ReceivedAt: 2, IsRead: true},
 		{ID: "m2", AccountID: acc.ID, FolderID: complete.ID, RemoteID: "r2", Subject: "邮件2", ReceivedAt: 1, IsRead: true},
@@ -50,6 +52,7 @@ func TestHealFolderUnreadCountIfComplete(t *testing.T) {
 	// 场景 2：本地只同步了窗口子集（total_count=58，本地仅 5 封/3 封未读，文件夹 unread_count=32）→ 跳过，绝不改小
 	partial := Folder{ID: "fld-partial", AccountID: acc.ID, RemoteID: "r-partial", DisplayName: "窗口子集收件箱", FolderType: "inbox", UnreadCount: 32, TotalCount: 58}
 	_ = store.UpsertFolders([]Folder{partial})
+	_, _ = store.db.Exec(`UPDATE folders SET counts_source = 'window' WHERE id = ?`, partial.ID)
 	msgs := make([]MessageSummary, 0, 5)
 	for i := 0; i < 5; i++ {
 		msgs = append(msgs, MessageSummary{
@@ -74,6 +77,7 @@ func TestHealFolderUnreadCountIfComplete(t *testing.T) {
 	// 场景 3：本地已归档未读邮件不计入有效未读、零散远端搜索缓存不计入本地总数
 	mixed := Folder{ID: "fld-mixed", AccountID: acc.ID, RemoteID: "r-mixed", DisplayName: "混合收件箱", FolderType: "inbox", UnreadCount: 5, TotalCount: 3}
 	_ = store.UpsertFolders([]Folder{mixed})
+	_, _ = store.db.Exec(`UPDATE folders SET counts_source = 'window' WHERE id = ?`, mixed.ID)
 	_ = store.UpsertMessageSummaries([]MessageSummary{
 		{ID: "mx1", AccountID: acc.ID, FolderID: mixed.ID, RemoteID: "mx1", Subject: "已读", ReceivedAt: 4, IsRead: true},
 		{ID: "mx2", AccountID: acc.ID, FolderID: mixed.ID, RemoteID: "mx2", Subject: "已读", ReceivedAt: 3, IsRead: true},
@@ -97,9 +101,8 @@ func TestHealFolderUnreadCountIfComplete(t *testing.T) {
 	}
 }
 
-// TestStartupHealFixesLegacyUnreadDrift 回归：旧库中 EWS 双通道账号遗留的未读计数漂移（unread_count=2 但本地 0 未读），
-// 应用启动时自动自愈为正确值；Graph 账号的服务器权威未读数不得被本地窗口子集改小。
-func TestStartupHealFixesLegacyUnreadDrift(t *testing.T) {
+// 来源未知的旧 EWS 未读数不能仅凭相同的邮件数量重算。
+func TestStartupHealPreservesUnknownLegacyUnread(t *testing.T) {
 	store, err := openMailStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("打开数据库失败：%v", err)
@@ -107,12 +110,12 @@ func TestStartupHealFixesLegacyUnreadDrift(t *testing.T) {
 	defer store.Close()
 
 	ewsAcc := Account{
-		ID: "acc-ews-heal", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "张明",
+		ID: "acc-ews-heal", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "测试读者",
 		Provider: ProviderExchangeEWS, Endpoint: "https://mail.example.com/EWS/Exchange.asmx",
 		EASFallbackEndpoint: "https://eas.example.com/Microsoft-Server-ActiveSync", AuthMode: "basic",
 	}
 	graphAcc := Account{
-		ID: "acc-graph-heal", Label: "私人 Outlook", Email: "alex@outlook.com", DisplayName: "张明",
+		ID: "acc-graph-heal", Label: "私人 Outlook", Email: "graph-reader@example.test", DisplayName: "测试读者",
 		Provider: ProviderExchangeGraph, Endpoint: "https://graph.microsoft.com/v1.0", AuthMode: "token",
 	}
 	// 暂停账号的脏值不应被触碰
@@ -148,8 +151,8 @@ func TestStartupHealFixesLegacyUnreadDrift(t *testing.T) {
 	svc := &MailService{store: store, creds: newCredentialStoreWithBackend(newMemorySecretBackend())}
 	svc.healStoredUnreadCountsOnStartup()
 
-	if f, _ := store.GetFolder(ewsInbox.ID); f.UnreadCount != 0 || f.TotalCount != 2 {
-		t.Fatalf("EWS 双通道账号旧库漂移应自愈为 unread=0（total 保持 2），实际 unread=%d total=%d", f.UnreadCount, f.TotalCount)
+	if f, _ := store.GetFolder(ewsInbox.ID); f.UnreadCount != 2 || f.TotalCount != 2 {
+		t.Fatalf("来源未知的 EWS 旧库须保留 unread=2（total 保持 2），实际 unread=%d total=%d", f.UnreadCount, f.TotalCount)
 	}
 	if f, _ := store.GetFolder(graphInbox.ID); f.UnreadCount != 32 || f.TotalCount != 58 {
 		t.Fatalf("Graph 账号服务器未读（32）与窗口计数（58）不得被本地重算改小，实际 unread=%d total=%d", f.UnreadCount, f.TotalCount)
@@ -157,13 +160,13 @@ func TestStartupHealFixesLegacyUnreadDrift(t *testing.T) {
 	if f, _ := store.GetFolder(pausedInbox.ID); f.UnreadCount != 9 {
 		t.Fatalf("暂停账号不应被启动自愈改动，实际 unread=%d", f.UnreadCount)
 	}
-	if got := store.GetInboxUnreadCount(); got != 32 {
-		t.Fatalf("活跃账号收件箱未读总数应为 32（EWS 自愈为 0 + Graph 32），实际 %d", got)
+	if got := store.GetInboxUnreadCount(); got != 34 {
+		t.Fatalf("活跃账号收件箱未读总数应为 34（EWS 2 + Graph 32），实际 %d", got)
 	}
 
 	// 重复执行应保持幂等
 	svc.healStoredUnreadCountsOnStartup()
-	if f, _ := store.GetFolder(ewsInbox.ID); f.UnreadCount != 0 {
+	if f, _ := store.GetFolder(ewsInbox.ID); f.UnreadCount != 2 {
 		t.Fatalf("重复自愈应保持幂等，实际 unread=%d", f.UnreadCount)
 	}
 }
@@ -179,6 +182,14 @@ func newDualEWSFindItemFixture(t *testing.T, folderUnread, folderTotal int, loca
 	received := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	ewsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "<m:GetFolder") {
+			unread := folderUnread
+			if folderTotal == 1 && localRead {
+				unread = 0
+			}
+			_, _ = io.WriteString(w, ewsUnreadFolderEnvelope("AAMkADcx-inbox", unread, folderTotal))
+			return
+		}
 		if !strings.Contains(string(raw), "<m:FindItem") {
 			http.NotFound(w, r)
 			return
@@ -203,7 +214,7 @@ func newDualEWSFindItemFixture(t *testing.T, folderUnread, folderTotal int, loca
 	t.Cleanup(func() { store.Close() })
 
 	acc := Account{
-		ID: "acc-ews-heal-sync", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "张明",
+		ID: "acc-ews-heal-sync", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "测试读者",
 		Provider: ProviderExchangeEWS, Endpoint: ewsSrv.URL + "/EWS/Exchange.asmx",
 		EASFallbackEndpoint: "https://eas.example.com/Microsoft-Server-ActiveSync", AuthMode: "basic",
 	}
@@ -270,11 +281,11 @@ func TestHealSkipsGraphAndIMAPEvenWhenLocallyComplete(t *testing.T) {
 	defer store.Close()
 
 	graphAcc := Account{
-		ID: "acc-graph-complete", Label: "私人 Outlook", Email: "graph@example.com", DisplayName: "张明",
+		ID: "acc-graph-complete", Label: "私人 Outlook", Email: "graph@example.com", DisplayName: "测试读者",
 		Provider: ProviderExchangeGraph, Endpoint: "https://graph.microsoft.com/v1.0", AuthMode: "token",
 	}
 	imapAcc := Account{
-		ID: "acc-imap-complete", Label: "通用 IMAP", Email: "imap@example.com", DisplayName: "张明",
+		ID: "acc-imap-complete", Label: "通用 IMAP", Email: "imap@example.com", DisplayName: "测试读者",
 		Provider: ProviderIMAP, Endpoint: "imap.example.com:993", AuthMode: "password",
 	}
 	for _, a := range []Account{graphAcc, imapAcc} {
@@ -322,6 +333,10 @@ func TestHealSkipsGraphAndIMAPEvenWhenLocallyComplete(t *testing.T) {
 func TestBackgroundPollHealsEmptyInboxLegacyUnreadDrift(t *testing.T) {
 	ewsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "<m:GetFolder") {
+			_, _ = io.WriteString(w, ewsUnreadFolderEnvelope("AAMkADcx-inbox", 0, 0))
+			return
+		}
 		if !strings.Contains(string(raw), "<m:FindItem") {
 			http.NotFound(w, r)
 			return
@@ -338,7 +353,7 @@ func TestBackgroundPollHealsEmptyInboxLegacyUnreadDrift(t *testing.T) {
 	defer store.Close()
 
 	acc := Account{
-		ID: "acc-ews-empty-heal", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "张明",
+		ID: "acc-ews-empty-heal", Label: "公司 Exchange", Email: "alex@example.com", DisplayName: "测试读者",
 		Provider: ProviderExchangeEWS, Endpoint: ewsSrv.URL + "/EWS/Exchange.asmx",
 		EASFallbackEndpoint: "https://eas.example.com/Microsoft-Server-ActiveSync", AuthMode: "basic",
 	}
@@ -357,4 +372,8 @@ func TestBackgroundPollHealsEmptyInboxLegacyUnreadDrift(t *testing.T) {
 	if f.UnreadCount != 0 {
 		t.Fatalf("空收件箱同步后轮询也应把脏未读数 5 自愈为 0，实际 %d", f.UnreadCount)
 	}
+}
+
+func ewsUnreadFolderEnvelope(id string, unread, total int) string {
+	return fmt.Sprintf(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetFolderResponse><m:ResponseMessages><m:GetFolderResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Folders><t:Folder><t:FolderId Id="%s"/><t:UnreadCount>%d</t:UnreadCount><t:TotalCount>%d</t:TotalCount></t:Folder></m:Folders></m:GetFolderResponseMessage></m:ResponseMessages></m:GetFolderResponse></s:Body></s:Envelope>`, id, unread, total)
 }

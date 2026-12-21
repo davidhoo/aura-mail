@@ -708,3 +708,110 @@ func TestIMAPSecurityGuardsAndSanitization(t *testing.T) {
 		t.Fatalf("iCalendar 回复转义不合规：%s", replyICS)
 	}
 }
+
+func TestIMAPUnreadObservationWithoutNewMessages(t *testing.T) {
+	svc, server, smtp := newIMAPTestService(t, imapTestCaps())
+	server.append(t, "INBOX", testPlainMessage)
+	acc := connectIMAPTestAccount(t, svc, server, smtp)
+	inbox := imapTestFolder(t, svc, acc.ID, "inbox")
+	row := imapTestLocalMessages(t, svc, inbox)["<plain-1@example.com>"]
+	ctx := context.Background()
+	if err := server.client(t).SetFlags(ctx, server.auth("reader"), IMAPMessageRef{RemoteID: row.RemoteID}, []imap.Flag{imap.FlagSeen}, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.SyncAccount(ctx, acc.ID)
+	if err != nil || result.SyncedCount != 0 {
+		t.Fatalf("应成功同步空增量页：%+v %v", result, err)
+	}
+	if got := imapTestFolder(t, svc, acc.ID, "inbox").UnreadCount; got != 0 {
+		t.Fatalf("空页的权威未读为零，实际 %d", got)
+	}
+	if err := svc.store.DeleteMessageLocalIfInFolder(row.ID, inbox.ID, "imap:1:100:INBOX"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.GetMessageSummary(row.ID); err != nil {
+		t.Fatalf("旧远端身份不得回收当前邮件：%v", err)
+	}
+}
+
+func TestIMAPConfirmedMoveLocalFailureReconcilesWithoutReplay(t *testing.T) {
+	svc, server, smtp := newIMAPTestService(t, imapTestCaps())
+	server.append(t, "INBOX", testPlainMessage)
+	acc := connectIMAPTestAccount(t, svc, server, smtp)
+	inbox := imapTestFolder(t, svc, acc.ID, "inbox")
+	target := imapTestFolder(t, svc, acc.ID, "Projects")
+	row := imapTestLocalMessages(t, svc, inbox)["<plain-1@example.com>"]
+	if _, err := svc.store.db.Exec(`CREATE TRIGGER test_reject_rebind BEFORE UPDATE OF folder_id ON messages WHEN OLD.folder_id != NEW.folder_id BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := svc.MoveMessages(context.Background(), MoveMessagesInput{MessageIDs: []string{row.ID}, TargetFolderID: target.ID})
+	if err == nil || moved != 0 || !strings.Contains(err.Error(), "本地更新失败") {
+		t.Fatalf("应报告远端成功、本地失败：%d %v", moved, err)
+	}
+	if len(imapTestServerMessages(t, server, "Projects")) != 1 || len(imapTestServerMessages(t, server, "INBOX")) != 0 {
+		t.Fatal("只读对账不得重放移动")
+	}
+	if ft := imapTestFolder(t, svc, acc.ID, "Projects"); ft.UnreadCount != 1 {
+		t.Fatalf("目标夹未对账：%+v", ft)
+	}
+}
+
+func TestIMAPMoveReportsUnreadReconciliationFailure(t *testing.T) {
+	for _, failedFolder := range []string{"", "INBOX", "Projects"} {
+		t.Run("对账失败夹="+failedFolder, func(t *testing.T) {
+			svc, server, smtp := newIMAPTestService(t, imapTestCaps())
+			server.append(t, "INBOX", testPlainMessage)
+			acc := connectIMAPTestAccount(t, svc, server, smtp)
+			inbox := imapTestFolder(t, svc, acc.ID, "inbox")
+			target := imapTestFolder(t, svc, acc.ID, "Projects")
+			row := imapTestLocalMessages(t, svc, inbox)["<plain-1@example.com>"]
+			ctx := context.Background()
+			// 先取得目标夹的权威统计，使后续移动不靠本地增量。
+			if _, err := svc.SyncFolder(ctx, acc.ID, target.ID); err != nil {
+				t.Fatal(err)
+			}
+			if failedFolder != "" {
+				// 仅拒绝指定文件夹的统计写入，不干扰远端 MOVE 或本地重绑。
+				if _, err := svc.store.db.Exec(`CREATE TRIGGER test_reject_move_reconcile
+					BEFORE UPDATE OF server_unread_count ON folders WHEN OLD.remote_id = '` + failedFolder + `'
+					BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			moved, err := svc.MoveMessages(ctx, MoveMessagesInput{MessageIDs: []string{row.ID}, TargetFolderID: target.ID})
+			if moved != 1 {
+				t.Fatalf("必须保留已移动的数量：%d %v", moved, err)
+			}
+			if failedFolder == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				label := "目标文件夹"
+				if failedFolder == "INBOX" {
+					label = "源文件夹"
+				}
+				if err == nil || !strings.Contains(err.Error(), "服务器已完成移动，未读统计待同步核对") ||
+					!strings.Contains(err.Error(), "不要重复移动") || !strings.Contains(err.Error(), label+"同步失败") {
+					t.Fatalf("应报告已移动但需同步核对，实际：%v", err)
+				}
+				if _, err := svc.store.db.Exec(`DROP TRIGGER test_reject_move_reconcile`); err != nil {
+					t.Fatal(err)
+				}
+				folderID := target.ID
+				if failedFolder == "INBOX" {
+					folderID = inbox.ID
+				}
+				if _, err := svc.SyncFolder(ctx, acc.ID, folderID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if gotInbox, gotTarget := imapTestFolder(t, svc, acc.ID, "inbox").UnreadCount, imapTestFolder(t, svc, acc.ID, "Projects").UnreadCount; gotInbox != 0 || gotTarget != 1 {
+				t.Fatalf("核对后源夹/目标夹未读应为 0/1，实际 %d/%d", gotInbox, gotTarget)
+			}
+			if len(imapTestServerMessages(t, server, "Projects")) != 1 || len(imapTestServerMessages(t, server, "INBOX")) != 0 {
+				t.Fatal("只读核对不得重放移动")
+			}
+		})
+	}
+}

@@ -88,6 +88,7 @@ type MessageSummary struct {
 	ReceivedAt        int64          `json:"receivedAt"`
 	BodyPreview       string         `json:"bodyPreview"`
 	IsRead            bool           `json:"isRead"`
+	ReadStateRevision int64          `json:"readStateRevision"`
 	HasAttachments    bool           `json:"hasAttachments"`
 	LocalStarred      bool           `json:"localStarred"`
 	FlagStatus        string         `json:"flagStatus,omitempty"` // flagged | complete | ""
@@ -105,6 +106,7 @@ type MessageSummary struct {
 	// searchDistinguishedFolder 只在服务端标记 EWS 检索命中来自哪个 DistinguishedFolderId。
 	// 不序列化，也不占用 FolderID；FolderID 为空仍表示没有可借用的本地文件夹。
 	searchDistinguishedFolder string
+	readSampleNS              int64 // 远端读取请求发起时间，用于拒绝写回前的旧读态
 }
 
 // CategoryPreset 表示 Exchange 分类标签预设（含从 EWS CategoryList 同步的语义色）。
@@ -537,6 +539,14 @@ type MoveMessagesInput struct {
 type BatchReadInput struct {
 	MessageIDs []string `json:"messageIds"`
 	IsRead     bool     `json:"isRead"`
+	FolderID   string   `json:"folderId,omitempty"` // 整夹标记需要在提交时复核归属
+}
+
+// ReadStateCommit 是已提交的本地读态，与远端写回结果无关。
+type ReadStateCommit struct {
+	MessageID string `json:"messageId"`
+	IsRead    bool   `json:"isRead"`
+	Version   int64  `json:"version"`
 }
 
 // BatchDeleteInput 用于批量安全软删除（移入服务器已删除邮件）。

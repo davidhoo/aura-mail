@@ -41,6 +41,8 @@ import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { closeAllFloatingLayers } from './FloatingLayer';
 import {
   accountStatusBadge,
+  computeInboxUnreadBadge,
+  folderOwnUnreadBadge,
   folderTreeContainsId,
   splitFolderRoots,
 } from '../services/progressiveDisclosure';
@@ -176,6 +178,11 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
     account: Account;
   } | null>(null);
 
+  const inboxUnreadCount = useMemo(
+    () => computeInboxUnreadBadge(accounts, folders, activeAccountId),
+    [accounts, folders, activeAccountId]
+  );
+
   const navItems: {
     id: Exclude<SidebarView, 'folder'>;
     label: string;
@@ -184,7 +191,13 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
     badge?: number;
   }[] = [
     { id: 'today', label: '今日聚焦', icon: <Sparkles className="h-[15px] w-[15px] text-indigo-500" />, shortcut: '⌘1' },
-    { id: 'inbox', label: '收件箱', icon: <Inbox className="h-[15px] w-[15px]" />, shortcut: '⌘2' },
+    {
+      id: 'inbox',
+      label: '收件箱',
+      icon: <Inbox className="h-[15px] w-[15px]" />,
+      shortcut: '⌘2',
+      badge: inboxUnreadCount > 0 ? inboxUnreadCount : undefined,
+    },
     { id: 'unread', label: '未读邮件', icon: <MailOpen className="h-[15px] w-[15px]" />, shortcut: '⌘3' },
     { id: 'starred', label: '星标邮件', icon: <Star className="h-[15px] w-[15px]" />, shortcut: '⌘4' },
     {
@@ -337,9 +350,9 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
           </div>
 
           <div className="relative flex h-5 shrink-0 items-center justify-end">
-            {folder.unreadCount > 0 && (
-              <span className="rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-blue-700 transition-opacity group-hover:opacity-0">
-                {folder.unreadCount}
+            {folderOwnUnreadBadge(folder) !== undefined && (
+              <span className="rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-blue-700 transition-opacity group-hover:opacity-0 group-has-[.folder-add-btn:focus-visible]:opacity-0">
+                {folderOwnUnreadBadge(folder)}
               </span>
             )}
             <button
@@ -349,7 +362,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                 onRequestCreateFolder(folder.accountId, folder);
               }}
               title={`在「${folder.displayName}」下新建子文件夹`}
-              className="pointer-events-none absolute right-0 flex h-5 w-5 items-center justify-center rounded text-zinc-400 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 hover:bg-black/[0.06] hover:text-zinc-800"
+              className="folder-add-btn pointer-events-none absolute right-0 flex h-5 w-5 items-center justify-center rounded text-zinc-400 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/50 hover:bg-black/[0.06] hover:text-zinc-800"
             >
               <Plus className="h-3 w-3" />
             </button>
@@ -566,7 +579,7 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
               <button
                 key={item.id}
                 onClick={() => onSelectView(item.id)}
-                className={`relative flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[13px] transition ${
+                className={`relative flex min-h-[32px] w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[13px] transition ${
                   active
                     ? 'bg-white/90 font-medium text-zinc-900 shadow-[0_1px_3px_rgba(15,23,42,0.07)]'
                     : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-900'
@@ -578,15 +591,17 @@ export const MailSidebar: React.FC<MailSidebarProps> = ({
                   </span>
                   <span>{item.label}</span>
                 </span>
-                {item.badge !== undefined && (
-                  <span
-                    className={`rounded-full bg-zinc-900/[0.06] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-600 transition-opacity duration-150 ${
-                      showShortcutHints ? 'opacity-0' : 'opacity-100'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
+                <span className="inline-flex h-5 shrink-0 items-center justify-end">
+                  {item.badge !== undefined && (
+                    <span
+                      className={`inline-flex h-5 items-center justify-center rounded-full bg-zinc-900/[0.06] px-1.5 text-[11px] leading-none font-medium tabular-nums text-zinc-600 transition-opacity duration-150 ${
+                        showShortcutHints ? 'opacity-0' : 'opacity-100'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </span>
                 <ShortcutHint keys={item.shortcut} visible={showShortcutHints} placement="inline-right" />
               </button>
             );

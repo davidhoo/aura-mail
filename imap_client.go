@@ -63,6 +63,7 @@ type IMAPFolderSync struct {
 	Flags       map[uint32]IMAPFlagState // 快照范围内仍存活邮件的标志
 	Unseen      int                      // 邮件夹未读数；UnseenKnown 为 false 时不可用
 	UnseenKnown bool
+	UnseenUIDs  map[uint32]bool // 与未读总数来自同一次 UID SEARCH。
 	Total       int
 }
 
@@ -483,6 +484,9 @@ func (c *IMAPClient) resolveUID(cl *imapclient.Client, sess *imapSession, accoun
 	if err != nil {
 		return 0, "", err
 	}
+	if len(uids) > 1 {
+		return 0, "", errors.New("服务器邮件标识有歧义，未修改任何邮件")
+	}
 	newUID := maxIMAPUID(uids)
 	if newUID == 0 {
 		return 0, "", errIMAPMessageGone
@@ -669,13 +673,9 @@ func buildIMAPFolders(accountID string, items []*imap.ListData, statuses map[str
 		if e.parent != "" && names[e.parent] {
 			f.ParentRemoteID = e.parent
 		}
-		if st := statuses[e.data.Mailbox]; st != nil {
-			if st.NumMessages != nil {
-				f.TotalCount = int(*st.NumMessages)
-			}
-			if st.NumUnseen != nil {
-				f.UnreadCount = int(*st.NumUnseen)
-			}
+		f.TotalCount, f.UnreadCount = -1, -1
+		if st := statuses[e.data.Mailbox]; st != nil && st.NumMessages != nil && st.NumUnseen != nil {
+			f.TotalCount, f.UnreadCount = int(*st.NumMessages), int(*st.NumUnseen)
 		}
 		folders = append(folders, f)
 	}
@@ -813,8 +813,9 @@ func (c *IMAPClient) FetchFolderMessages(ctx context.Context, auth IMAPAuth, fol
 				out.FromUID = minLocal
 			}
 
-			if unseen, ok := imapCountUnseen(cl); ok {
-				out.Unseen = unseen
+			if unseen, ok := imapUnseenUIDs(cl); ok {
+				out.UnseenUIDs = unseen
+				out.Unseen = len(unseen)
 				out.UnseenKnown = true
 			}
 		}
@@ -834,21 +835,18 @@ func (c *IMAPClient) FetchFolderMessages(ctx context.Context, auth IMAPAuth, fol
 	return out, nil
 }
 
-// imapCountUnseen 统计当前选中邮件夹的未读数。
-func imapCountUnseen(cl *imapclient.Client) (int, bool) {
+// imapUnseenUIDs 从同一份查询获取权威未读总数和候选的未读身份。
+func imapUnseenUIDs(cl *imapclient.Client) (map[uint32]bool, bool) {
 	criteria := &imap.SearchCriteria{NotFlag: []imap.Flag{imap.FlagSeen, imap.FlagDeleted}}
-	caps := cl.Caps()
-	if caps.Has(imap.CapESearch) || caps.Has(imap.CapIMAP4rev2) {
-		if data, err := cl.Search(criteria, &imap.SearchOptions{ReturnCount: true}).Wait(); err == nil {
-			return int(data.Count), true
-		}
-		return 0, false
-	}
-	data, err := cl.Search(criteria, nil).Wait()
+	data, err := cl.UIDSearch(criteria, nil).Wait()
 	if err != nil {
-		return 0, false
+		return nil, false
 	}
-	return len(data.AllSeqNums()), true
+	out := make(map[uint32]bool)
+	for _, uid := range data.AllUIDs() {
+		out[uint32(uid)] = true
+	}
+	return out, true
 }
 
 // fetchIMAPSummaries 拉取一批邮件的信封、结构与正文预览，按 UID 从新到旧返回。
@@ -1290,8 +1288,8 @@ func (c *IMAPClient) MoveMessage(ctx context.Context, auth IMAPAuth, ref IMAPMes
 			return nil
 		}
 		if uids, err := searchUIDsByMessageID(cl, ref.InternetMessageID); err == nil {
-			if newUID := maxIMAPUID(uids); newUID > 0 {
-				newRemoteID = imapRemoteID(validity, newUID, targetMailbox)
+			if len(uids) == 1 {
+				newRemoteID = imapRemoteID(validity, uint32(uids[0]), targetMailbox)
 			}
 		}
 		return nil
@@ -1531,6 +1529,12 @@ func (c *IMAPClient) IdleMailbox(ctx context.Context, auth IMAPAuth, mailbox str
 			}
 		},
 		Expunge: func(uint32) { signal() },
+		Fetch: func(message *imapclient.FetchMessageData) {
+			if message != nil {
+				_, _ = message.Collect()
+				signal()
+			}
+		},
 	})
 	if err != nil {
 		return err

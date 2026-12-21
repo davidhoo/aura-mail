@@ -400,9 +400,15 @@ func (s *MailService) runEWSDualWrite(
 			return true, nil
 		} else if isDefiniteNetUnreachableError(err) {
 			// 仅在明确连接建立前不可达时尝试一次内网 EWS；超时等结果未知错误绝不重试
-			if ewsErr := ewsFn(ctx); ewsErr == nil {
+			ewsErr := ewsFn(ctx)
+			if ewsErr == nil {
 				s.markTransportActive(acc.ID, "ews", 0)
 				return false, nil
+			}
+			// EWS 已真正发起并可能部分成功时，返回 EWS 的实际结果与通道标记
+			if !isDefiniteNetUnreachableError(ewsErr) {
+				s.markTransportActive(acc.ID, "ews", 0)
+				return false, ewsErr
 			}
 			return true, err
 		} else {
@@ -438,6 +444,10 @@ func (s *MailService) runEWSDualWrite(
 // isDefiniteNetUnreachableError 判断错误是否属于「连接建立前明确不可达」（DNS 解析失败 / 连接被拒 / 无路由），
 // 这类失败可以安全重试另一通道；超时等结果未知的错误不在此列，重试可能重复投递。
 func isDefiniteNetUnreachableError(err error) bool {
+	var unconfirmed *easMoveUnconfirmed
+	if errors.As(err, &unconfirmed) {
+		return false
+	}
 	if err == nil {
 		return false
 	}

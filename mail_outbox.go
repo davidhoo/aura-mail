@@ -49,9 +49,10 @@ type PendingStatusWrite struct {
 }
 
 type outboxBoolPayload struct {
-	Value     bool `json:"value"`
-	BaseKnown bool `json:"baseKnown,omitempty"`
-	BaseValue bool `json:"baseValue,omitempty"`
+	Value         bool  `json:"value"`
+	BaseKnown     bool  `json:"baseKnown,omitempty"`
+	BaseValue     bool  `json:"baseValue,omitempty"`
+	IntentVersion int64 `json:"intentVersion,omitempty"`
 }
 
 // outboxCategoriesPayload 额外记录待删除的历史标签集合，确保 IMAP 连续离线改分类时不会漏删旧标签。
@@ -439,8 +440,27 @@ func (s *MailStore) GetPendingStatusWriteRevision(messageID, field string) (int6
 func (s *MailStore) CompletePendingStatusWriteIfRevision(messageID, field string, expectedRev int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM pending_status_writes WHERE message_id = ? AND field = ? AND revision = ?`, messageID, field, expectedRev)
-	return err
+	return discardPendingWriteLocked(s.db, messageID, field, expectedRev)
+}
+
+// 写回永久失败或耗尽重试时，保留已经提交的读态为仅本地覆盖。
+func discardPendingWriteLocked(db *sql.DB, messageID, field string, expectedRev int64) error {
+	if field != outboxFieldRead {
+		_, err := db.Exec(`DELETE FROM pending_status_writes WHERE message_id=? AND field=? AND revision=?`, messageID, field, expectedRev)
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE messages SET read_local_only=1 WHERE id=? AND EXISTS(SELECT 1 FROM pending_status_writes p WHERE p.message_id=messages.id AND p.field='read' AND p.revision=? AND COALESCE(json_extract(CASE WHEN json_valid(p.payload_json) THEN p.payload_json ELSE '{}' END,'$.intentVersion'),0)=messages.read_intent_ver)`, messageID, expectedRev); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_status_writes WHERE message_id=? AND field='read' AND revision=?`, messageID, expectedRev); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *MailStore) DeletePendingStatusWrite(messageID, field string) error {
@@ -466,8 +486,7 @@ func (s *MailStore) MarkPendingStatusWriteFailed(messageID, field string, expect
 	}
 	nextAttempts := attempts + 1
 	if nextAttempts >= outboxMaxAttempts {
-		_, dErr := s.db.Exec(`DELETE FROM pending_status_writes WHERE message_id = ? AND field = ? AND revision = ?`, messageID, field, expectedRev)
-		return true, dErr
+		return true, discardPendingWriteLocked(s.db, messageID, field, expectedRev)
 	}
 	_, uErr := s.db.Exec(
 		`UPDATE pending_status_writes SET attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
@@ -480,8 +499,18 @@ func (s *MailStore) MarkPendingStatusWriteFailed(messageID, field string, expect
 func (s *MailStore) ClearAccountPendingStatusWrites(accountID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM pending_status_writes WHERE account_id = ?`, accountID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE messages SET read_local_only=1 WHERE account_id=? AND EXISTS(SELECT 1 FROM pending_status_writes p WHERE p.message_id=messages.id AND p.field='read' AND COALESCE(json_extract(CASE WHEN json_valid(p.payload_json) THEN p.payload_json ELSE '{}' END,'$.intentVersion'),0)=messages.read_intent_ver)`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_status_writes WHERE account_id=?`, accountID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *MailStore) HasDuePendingStatusWrites(nowMs int64) bool {
@@ -690,13 +719,7 @@ func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, acco
 		}
 		switch item.Field {
 		case outboxFieldRead:
-			if wantRead, dErr := decodeOutboxBool(item.PayloadJSON); dErr == nil {
-				cur, gErr := store.GetMessageSummary(item.MessageID)
-				if gErr == nil && cur.IsRead != wantRead {
-					_ = store.MarkLocalRead(item.MessageID, wantRead)
-					restoredRead = true
-				}
-			}
+			// 读态在入库时与持久化意图合并。
 		case outboxFieldStar:
 			if v, err := decodeOutboxBool(item.PayloadJSON); err == nil {
 				_ = store.SetLocalStarred(item.MessageID, v)
@@ -732,83 +755,6 @@ func pendingReadUnreadDelta(payload outboxBoolPayload, serverSeen map[string]boo
 		return -1
 	}
 	return 1
-}
-
-// applyPendingReadDeltaToFolderUnreadCount 仅在服务器统计刚刚覆写了 folder.unread_count 时调用一次，
-// 根据该目录下未归档的待同步 read 队列项校准差值（持细粒度锁复核 revision，优先使用 serverSeen 避免往返/多端漂移）。
-func (s *MailService) applyPendingReadDeltaToFolderUnreadCount(store *MailStore, accountID, folderID string, serverSeen map[string]bool) {
-	if store == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(folderID) == "" {
-		return
-	}
-	items, err := store.ListPendingStatusWritesByFolder(accountID, folderID)
-	if err != nil || len(items) == 0 {
-		return
-	}
-	delta := 0
-	for _, item := range items {
-		if item.Field != outboxFieldRead {
-			continue
-		}
-		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
-		if !locked {
-			continue
-		}
-		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
-		if !exists || curRev != item.Revision {
-			unlockItem()
-			continue
-		}
-		payload, dErr := decodeOutboxBoolPayload(item.PayloadJSON)
-		if dErr == nil {
-			if cur, gErr := store.GetMessageSummary(item.MessageID); gErr == nil && !cur.LocalArchived {
-				delta += pendingReadUnreadDelta(payload, serverSeen, item.MessageID)
-			}
-		}
-		unlockItem()
-	}
-	if delta != 0 {
-		store.AdjustFolderUnreadDelta(folderID, delta)
-	}
-}
-
-// applyPendingReadDeltaToAccountFolders 仅在 SyncAccount 的 UpsertFolders 刚以服务器统计覆写账号各目录未读数后调用一次。
-func (s *MailService) applyPendingReadDeltaToAccountFolders(store *MailStore, accountID string) {
-	if store == nil || strings.TrimSpace(accountID) == "" {
-		return
-	}
-	items, err := store.ListAllPendingStatusWrites(accountID)
-	if err != nil || len(items) == 0 {
-		return
-	}
-	deltas := make(map[string]int)
-	for _, item := range items {
-		if item.Field != outboxFieldRead {
-			continue
-		}
-		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
-		if !locked {
-			continue
-		}
-		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
-		if !exists || curRev != item.Revision {
-			unlockItem()
-			continue
-		}
-		payload, dErr := decodeOutboxBoolPayload(item.PayloadJSON)
-		if dErr == nil {
-			if cur, gErr := store.GetMessageSummary(item.MessageID); gErr == nil && !cur.LocalArchived && cur.FolderID != "" {
-				if d := pendingReadUnreadDelta(payload, nil, item.MessageID); d != 0 {
-					deltas[cur.FolderID] += d
-				}
-			}
-		}
-		unlockItem()
-	}
-	for fid, delta := range deltas {
-		if delta != 0 {
-			store.AdjustFolderUnreadDelta(fid, delta)
-		}
-	}
 }
 
 // ---- 共享的底层远端状态写回函数 ----
@@ -1104,15 +1050,27 @@ func (s *MailService) flushPendingStatusWrites(ctx context.Context, accountID st
 		var writeErr error
 		switch item.Field {
 		case outboxFieldRead:
-			isRead, dErr := decodeOutboxBool(item.PayloadJSON)
+			payload, dErr := decodeOutboxBoolPayload(item.PayloadJSON)
 			if dErr != nil {
 				_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
 				unlockItem()
 				continue
 			}
-			_, writeErr = s.syncMessageReadRemote(fCtx, store, latestAcc, secret, summary, isRead)
+			_, revision, current, checkErr := store.pendingReadIntent(item.MessageID, payload.IntentVersion)
+			if checkErr != nil || !current || revision != item.Revision {
+				unlockItem()
+				continue
+			}
+			_, writeErr = s.syncMessageReadRemote(fCtx, store, latestAcc, secret, summary, payload.Value)
 			if writeErr == nil {
-				_ = store.MarkLocalRead(item.MessageID, isRead)
+				if err := store.completeReadIntent(item.MessageID, payload.Value, payload.IntentVersion, item.Revision, time.Now().UnixNano()); err != nil {
+					log.Printf("[outbox] 确认已读状态失败：%q", sanitizeOutboxError(err))
+				} else {
+					flushed++
+				}
+				consecutiveTransportFailures = 0
+				unlockItem()
+				continue
 			}
 		case outboxFieldStar:
 			starred, dErr := decodeOutboxBool(item.PayloadJSON)

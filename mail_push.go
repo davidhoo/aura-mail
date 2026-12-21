@@ -365,7 +365,7 @@ func (s *MailService) runEASPushLoop(ctx context.Context, accountID string) {
 				if hasEASFallback(acc) {
 					_, _ = store.UpsertFoldersDual(acc.ID, fList, true)
 				} else {
-					_ = store.UpsertFolders(fList)
+					_ = store.upsertFolderDirectory(fList, nil, true)
 				}
 			}
 		default:
@@ -397,6 +397,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 			return false
 		}
 
+		startedNS := time.Now().UnixNano()
 		page, err := s.getEASClient().FetchFolderMessages(
 			syncCtx,
 			acc.ID,
@@ -416,6 +417,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		if err != nil {
 			return false
 		}
+		stampReadObservation(page.Messages, startedNS)
 		current, cErr := store.GetFolder(inbox.ID)
 		if cErr != nil || current.AccountID != acc.ID || easFolderRemoteID(current) != inboxEASID {
 			return false
@@ -428,30 +430,30 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 		localRead := s.captureLocalReadOverEASTargets(store, acc, inbox, page.Messages)
 		// SyncKey 重置/重同步后旧 ServerId 已失效，先清空目录映射再由响应按 Message-ID/内容指纹重绑定
 		_ = store.InvalidateFolderEASRemoteIDs(acc.ID, inbox.ID)
-		if len(page.Messages) > 0 {
-			// 统一按稳定本地键 + 内容指纹合并入库，识别真正新到邮件，避免 ServerId 顺延/复用导致误判或重复通知
-			if inserted, uErr := store.UpsertMessageSummariesDualTracked(page.Messages, true); uErr == nil {
-				for _, m := range inserted {
-					if !m.IsRead {
-						newlyArrived = append(newlyArrived, m)
-					}
-				}
-			}
-			s.restoreLocalReadOverEASTargets(store, localRead)
-			s.restorePendingStatusWritesForFolder(store, acc.ID, inbox.ID)
-			store.RecalculateFolderUnreadCount(inbox.ID)
+		// 按稳定本地键和内容指纹识别新邮件，避免 EAS ServerId 复用造成重复通知。
+		inserted, err := store.UpsertMessageSummariesDualTracked(page.Messages, true)
+		if err != nil {
+			return false
 		}
+		for _, m := range inserted {
+			if !m.IsRead {
+				newlyArrived = append(newlyArrived, m)
+			}
+		}
+		s.restoreLocalReadOverEASTargets(store, localRead)
+		s.restorePendingStatusWritesForFolder(store, acc.ID, inbox.ID)
+		store.RecalculateFolderUnreadCount(inbox.ID)
 		return true
 	}()
 	if !ok {
 		return
 	}
 
-	s.healExchangeAccountUnreadCounts(store, acc, inbox.ID)
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	// 推送说明外网通道已恢复在线，释放目录锁后顺带安全补写待同步状态队列
 	s.flushPendingStatusWrites(ctx, acc.ID)
-	_ = MailUpdated.Broadcast("eas-push")
+	s.RefreshDockBadge()
+	s.emitMailUpdated("eas-push")
 	s.triggerAutoDecisionAsync(acc.ID)
 	s.triggerAutoMenuBarOverviewAsync()
 	s.notifyNewMessages(newlyArrived, true)

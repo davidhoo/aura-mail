@@ -74,6 +74,10 @@ import {
   shouldExitTodayReadingOnEscape,
   shouldUseWideTodayWorkbench,
 } from './services/todayWorkbench';
+import {
+  createReadCommitTracker,
+  shouldMarkReadOnOpen,
+} from './services/progressiveDisclosure';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -225,7 +229,7 @@ export function App() {
   const appliedScopeRef = useRef('');
   // 当前这份列表上一次已经对齐过的屏幕行序，供刷新后选下一封。
   const screenOrderRef = useRef<{ key: string; ids: string[] } | null>(null);
-  const openRowLikeClickRef = useRef<(id: string) => void>(() => {});
+  const openRowLikeClickRef = useRef<(id: string, opts?: { markRead?: boolean }) => void>(() => {});
   const selectedIdRef = useRef<string | null>(null);
   const selectedSummaryRef = useRef<MessageSummary | null>(null);
   const translationCacheRef = useRef(new Map<string, MailTranslation>());
@@ -240,6 +244,10 @@ export function App() {
   const draftsRef = useRef(drafts);
   const serverDraftsRef = useRef(serverDrafts);
   const metadataReadyRef = useRef(metadataReady);
+  const metadataReqIdRef = useRef(0);
+  const foldersReqIdRef = useRef(0);
+  const manualReadVersionByIdRef = useRef(new Map<string, number>());
+  const metadataRefreshTimerRef = useRef<number | null>(null);
   selectedIdRef.current = selectedMessageId;
   selectedSummaryRef.current = selectedSummary;
   messageDetailRef.current = messageDetail;
@@ -425,27 +433,116 @@ export function App() {
     },
   });
 
-  const refreshMetadata = useCallback(async () => {
+  const refreshFoldersOnly = useCallback(async () => {
+    const reqId = ++foldersReqIdRef.current;
     try {
-      const [accs, allFolders, allDrafts, srvDrafts, stats, presets] = await Promise.all([
-        mailClient.listAccounts(),
-        mailClient.listFolders('all'),
-        mailClient.listDrafts(),
-        mailClient.listServerDrafts('all'),
-        mailClient.getCacheStats(),
-        mailClient.listCategoryPresets('all'),
-      ]);
-      setAccounts(accs);
-      setFolders(allFolders);
-      setDrafts(allDrafts);
-      setServerDrafts(srvDrafts);
-      setCacheStats(stats);
-      setCategoryPresets(presets);
-      setMetadataReady(true);
+      const allFolders = await mailClient.listFolders('all');
+      if (reqId === foldersReqIdRef.current) setFolders(allFolders);
     } catch {
-      // 忽略启动阶段瞬时错误，草稿记忆要等这份数据成功后再对齐
+      // 保留最后一份已提交的计数，下一次更新事件会重新拉取。
     }
   }, []);
+
+  const refreshMetadata = useCallback(async () => {
+    const reqId = ++metadataReqIdRef.current;
+    const foldersReqId = ++foldersReqIdRef.current;
+    const results = await Promise.allSettled([
+      mailClient.listAccounts(),
+      mailClient.listFolders('all'),
+      mailClient.listDrafts(),
+      mailClient.listServerDrafts('all'),
+      mailClient.getCacheStats(),
+      mailClient.listCategoryPresets('all'),
+    ]);
+    const [accsRes, foldersRes, draftsRes, srvDraftsRes, statsRes, presetsRes] = results;
+    // 文件夹快照使用独立序号守卫，避免局部 refreshFoldersOnly 吞掉全量账号/草稿更新
+    if (foldersReqId === foldersReqIdRef.current && foldersRes.status === 'fulfilled') {
+      setFolders(foldersRes.value);
+    }
+    if (reqId !== metadataReqIdRef.current) return;
+    if (accsRes.status === 'fulfilled') setAccounts(accsRes.value);
+    if (draftsRes.status === 'fulfilled') setDrafts(draftsRes.value);
+    if (srvDraftsRes.status === 'fulfilled') setServerDrafts(srvDraftsRes.value);
+    if (statsRes.status === 'fulfilled') setCacheStats(statsRes.value);
+    if (presetsRes.status === 'fulfilled') setCategoryPresets(presetsRes.value);
+    if (
+      accsRes.status === 'fulfilled' &&
+      draftsRes.status === 'fulfilled' &&
+      srvDraftsRes.status === 'fulfilled'
+    ) {
+      setMetadataReady(true);
+    }
+  }, []);
+
+  // 合并短时间内连续到达的元数据刷新请求（如同步完成后的事件与调用方刷新），避免重复打 6 个 IPC
+  const scheduleMetadataRefresh = useCallback(() => {
+    if (metadataRefreshTimerRef.current !== null) return;
+    metadataRefreshTimerRef.current = window.setTimeout(() => {
+      metadataRefreshTimerRef.current = null;
+      void refreshMetadata();
+    }, 60);
+  }, [refreshMetadata]);
+
+  useEffect(() => {
+    return () => {
+      if (metadataRefreshTimerRef.current !== null) {
+        window.clearTimeout(metadataRefreshTimerRef.current);
+        metadataRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const [readCommits] = useState(createReadCommitTracker);
+  const mergeReadCommit = readCommits.merge;
+
+  const applyReadStateLocally = useCallback(
+    (messageId: string, isRead: boolean, version: number) => {
+      const patch = <T extends MessageSummary>(m: T): T =>
+        m.id === messageId && m.readStateRevision < version
+          ? { ...m, isRead, readStateRevision: version }
+          : m;
+      // 全部使用函数式 updater，避免覆盖并发到达的新列表/详情
+      setMessages((prev) => prev.map(patch));
+      setSelectedSummary((prev) => {
+        if (!prev || prev.id !== messageId) return prev;
+        const next = patch(prev);
+        selectedSummaryRef.current = next;
+        return next;
+      });
+      setMessageDetail((prev) => {
+        if (!prev || prev.id !== messageId) return prev;
+        const next = patch(prev);
+        messageDetailRef.current = next;
+        return next;
+      });
+      setSearchResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              localMatches: prev.localMatches.map(patch),
+              remoteMatches: prev.remoteMatches.map(patch),
+            }
+          : prev
+      );
+      setTodayBriefing((prev) =>
+        prev
+          ? {
+              ...prev,
+              actionMessages: prev.actionMessages.map(patch),
+              waitingItems: prev.waitingItems.map((item) => ({
+                ...item,
+                message: patch(item.message),
+              })),
+              noiseGroups: prev.noiseGroups.map((group) => ({
+                ...group,
+                messages: group.messages.map(patch),
+              })),
+            }
+          : prev
+      );
+    },
+    []
+  );
 
   const refreshTodayGlobalSnapshot = useCallback(async () => {
     if (!canUseGlobalOverviewInToday(activeQueryRef.current.accountId)) {
@@ -471,6 +568,7 @@ export function App() {
     const key = listSelectionKey({ accountId: targetAcc, view: 'today', folderId: null });
     const reqId = ++todayReqIdRef.current;
     const patchVersionAtStart = detailPatchVersionRef.current;
+    const readSeqAtStart = readCommits.snapshot();
     const snapshotToken = ++snapshotTokenSeqRef.current;
     activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
     if (stillThisBriefing()) setBriefingLoading(true);
@@ -479,7 +577,10 @@ export function App() {
       if (reqId === todayReqIdRef.current && stillThisBriefing()) {
         const patches = detailPatchHistoryRef.current;
         const mergePatch = (m: MessageSummary) =>
-          applyPendingRecipientPatches(m, patches, patchVersionAtStart);
+          mergeReadCommit(
+            applyPendingRecipientPatches(m, patches, patchVersionAtStart),
+            readSeqAtStart
+          );
         setTodayBriefing({
           ...data,
           actionMessages: data.actionMessages.map(mergePatch),
@@ -514,7 +615,7 @@ export function App() {
       );
       if (reqId === todayReqIdRef.current && stillThisBriefing()) setBriefingLoading(false);
     }
-  }, [showToast]);
+  }, [mergeReadCommit, showToast]);
 
   const refreshMessages = useCallback(
     async (override?: { accountId: string; folderId: string | null; view: SidebarView }) => {
@@ -531,6 +632,7 @@ export function App() {
       }
       const reqId = ++listReqIdRef.current;
       const patchVersionAtStart = detailPatchVersionRef.current;
+      const readSeqAtStart = readCommits.snapshot();
       const snapshotToken = ++snapshotTokenSeqRef.current;
       activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
       try {
@@ -543,7 +645,12 @@ export function App() {
         if (reqId === listReqIdRef.current && stillThisList()) {
           const patches = detailPatchHistoryRef.current;
           setMessages(
-            list.map((m) => applyPendingRecipientPatches(m, patches, patchVersionAtStart))
+            list.map((m) =>
+              mergeReadCommit(
+                applyPendingRecipientPatches(m, patches, patchVersionAtStart),
+                readSeqAtStart
+              )
+            )
           );
           setListLoadError(null);
           setListLoadedKey(key);
@@ -563,7 +670,7 @@ export function App() {
         );
       }
     },
-    [refreshTodayBriefing, showToast]
+    [mergeReadCommit, refreshTodayBriefing, showToast]
   );
 
   useEffect(() => {
@@ -587,9 +694,18 @@ export function App() {
         setSyncHint(ev.message);
       }
     });
-    const offUpdated = mailClient.onMailUpdated(() => {
-      void refreshMetadata();
+    const offUpdated = mailClient.onMailUpdated((reason) => {
+      if (reason === 'read-state') return;
+      scheduleMetadataRefresh();
       void refreshMessages();
+    });
+    const offReadCommitted = mailClient.onReadStateCommitted((commits) => {
+      for (const commit of commits) {
+        if (!readCommits.accept(commit)) continue;
+        applyReadStateLocally(commit.messageId, commit.isRead, commit.version);
+      }
+      void refreshFoldersOnly();
+      if (activeQueryRef.current.view === 'unread') void refreshMessages();
     });
     const offAIUnavailable = mailClient.onAIUnavailable((st) => {
       setAiUnavailable(st?.unavailable ? st : null);
@@ -601,9 +717,10 @@ export function App() {
     return () => {
       offProgress();
       offUpdated();
+      offReadCommitted();
       offAIUnavailable();
     };
-  }, [refreshMessages, refreshMetadata]);
+  }, [applyReadStateLocally, readCommits, refreshFoldersOnly, refreshMessages, scheduleMetadataRefresh]);
 
   const messageInCurrentList = (messageId: string) => {
     const scope = activeQueryRef.current;
@@ -697,7 +814,7 @@ export function App() {
       } else if (nextId) {
         listMemoryRef.current.set(listSelectionKey(scope), nextId);
       }
-      if (nextId) openRowLikeClickRef.current(nextId);
+      if (nextId) openRowLikeClickRef.current(nextId, { markRead: false });
       else clearVisibleSelection();
       hideRemovedSearchRows();
     },
@@ -726,6 +843,8 @@ export function App() {
         listMemoryRef.current.set(listSelectionKey(activeQueryRef.current), msg.id);
       }
       const reqId = ++detailReqIdRef.current;
+      const manualVerAtStart = manualReadVersionByIdRef.current.get(msg.id) ?? 0;
+      const readSeqAtStart = readCommits.snapshot();
       setSelectedMessageId(msg.id);
       setSelectedSummary(msg);
       setDetailLoading(true);
@@ -748,11 +867,15 @@ export function App() {
         } else if (detailPatchHistoryRef.current.length > 0) {
           detailPatchHistoryRef.current = [];
         }
-        setMessageDetail(detail);
-        setSelectedSummary(detail);
+        const manualChangedDuringFetch = (manualReadVersionByIdRef.current.get(detail.id) ?? 0) > manualVerAtStart;
+        const mergedDetail = mergeReadCommit(detail, readSeqAtStart);
+        setMessageDetail(mergedDetail);
+        setSelectedSummary(mergedDetail);
+        messageDetailRef.current = mergedDetail;
+        selectedSummaryRef.current = mergedDetail;
         // 详情里的收件人/抄送可能刚从 GetItem 回填。仅写回当前邮件与后端确认的跨文件夹副本 ID。
         const patchRecipients = (m: MessageSummary): MessageSummary =>
-          patchSummaryRecipients(m, detail);
+          patchSummaryRecipients(m, mergedDetail);
         setMessages((prev) => prev.map(patchRecipients));
         setSearchResult((prev) =>
           prev
@@ -779,22 +902,14 @@ export function App() {
               }
             : prev
         );
-        // 显式打开未读邮件时才标为已读（未开启只读锁时会同步至服务器）
-        if (markRead && !detail.isRead) {
-          void mailClient.setMessageRead(detail.id, true).catch((err) => {
-            showToast(
-              err instanceof Error
-                ? `已读状态同步失败：${err.message}`
-                : '已读状态同步失败，请检查网络后重试'
-            );
+        // 显式打开未读邮件且拉取期间未被用户手动切读态时才标为已读（排除已归档与 remote-search 对未读数的扣减）
+        if (markRead && !manualChangedDuringFetch && !mergedDetail.isRead) {
+          void mailClient.setMessageRead(mergedDetail.id, true).catch((err) => {
+            showToast(err instanceof Error ? `标记已读失败：${err.message}` : '标记已读失败');
           });
+        } else if (mergedDetail.fetchedFromRemote) {
           setMessages((prev) =>
-            prev.map((m) => (m.id === detail.id ? { ...m, isRead: true, bodyCached: true } : m))
-          );
-          setMessageDetail((prev) => (prev && prev.id === detail.id ? { ...prev, isRead: true } : prev));
-        } else if (detail.fetchedFromRemote) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === detail.id ? { ...m, bodyCached: true } : m))
+            prev.map((m) => (m.id === mergedDetail.id ? { ...m, bodyCached: true } : m))
           );
         }
         const stats = await mailClient.getCacheStats();
@@ -808,7 +923,7 @@ export function App() {
         }
       }
     },
-    [showToast]
+    [mergeReadCommit, showToast]
   );
 
   const loadDetailRef = useRef(loadMessageDetail);
@@ -830,8 +945,8 @@ export function App() {
     setDetailLoading(false);
   }, []);
 
-  // 改选下一封时与手动点开一致：普通邮件标已读，草稿箱里的服务器草稿不标已读。
-  openRowLikeClickRef.current = (id: string) => {
+  // 改选下一封默认不自动标已读（避免「未读邮件」列表刷新移除 A 后自动改选 B 触发 A→B→C 级联标读）。
+  openRowLikeClickRef.current = (id: string, opts?: { markRead?: boolean }) => {
     const localId = localDraftIdFromSelection(id);
     if (localId) {
       const draft = draftsRef.current.find((item) => item.id === localId);
@@ -863,8 +978,10 @@ export function App() {
       clearVisibleSelection();
       return;
     }
-    const markRead = searching || activeQueryRef.current.view !== 'drafts';
-    void loadMessageDetail(message, markRead ? undefined : { markRead: false });
+    const shouldMark =
+      opts?.markRead ??
+      shouldMarkReadOnOpen('advance', activeQueryRef.current.view, searching);
+    void loadMessageDetail(message, shouldMark ? undefined : { markRead: false });
   };
 
   // 列表数据到达后，按该列表自己的记忆恢复或清空右侧详情
@@ -987,9 +1104,9 @@ export function App() {
     if (decision.action === 'clear') {
       if (selectedIdRef.current) clearVisibleSelection();
     } else if (decision.action === 'load' && decision.loadId && decision.advance) {
-      // 同一列表里改选下一封：记入这份列表，并按手动打开处理（含已读）。搜索只改钉选。
+      // 刷新/列表移除引起的自动改选绝不自动标读，防止未读邮件列表级联全部标读
       if (!searchActive) listMemoryRef.current.set(listKey, decision.loadId);
-      openRowLikeClickRef.current(decision.loadId);
+      openRowLikeClickRef.current(decision.loadId, { markRead: false });
     } else if (decision.action === 'load' && decision.loadId) {
       const localDraftId = localDraftIdFromSelection(decision.loadId);
       if (localDraftId) {
@@ -1049,7 +1166,7 @@ export function App() {
           lastMessage = res.message;
         }
       }
-      await refreshMetadata();
+      scheduleMetadataRefresh();
       await refreshMessages();
       showToast(
         targetIds.length === 1 && lastMessage
@@ -1068,7 +1185,7 @@ export function App() {
     activeFolderId,
     activeView,
     refreshMessages,
-    refreshMetadata,
+    scheduleMetadataRefresh,
     showToast,
     syncing,
   ]);
@@ -1078,7 +1195,7 @@ export function App() {
       setSyncing(true);
       try {
         const res = await mailClient.syncAccount(accountId);
-        await refreshMetadata();
+        scheduleMetadataRefresh();
         await refreshMessages();
         showToast(res.message);
       } catch (err) {
@@ -1088,21 +1205,21 @@ export function App() {
         setSyncHint(null);
       }
     },
-    [refreshMessages, refreshMetadata, showToast]
+    [refreshMessages, scheduleMetadataRefresh, showToast]
   );
 
   const handleSyncFolderFromSidebar = useCallback(
     async (accountId: string, folderId: string) => {
       try {
         const res = await mailClient.syncFolder(accountId, folderId);
-        await refreshMetadata();
+        scheduleMetadataRefresh();
         await refreshMessages();
         showToast(res.message);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '同步文件夹失败');
       }
     },
-    [refreshMessages, refreshMetadata, showToast]
+    [refreshMessages, scheduleMetadataRefresh, showToast]
   );
 
   const handleMarkFolderRead = useCallback(
@@ -1122,16 +1239,26 @@ export function App() {
           if (page.length < pageSize) break;
         }
         const unreadIds = all.filter((m) => !m.isRead).map((m) => m.id);
+        const truncated = all.length >= 5000;
         if (unreadIds.length === 0) {
-          showToast(`「${folder.displayName}」中没有未读邮件`);
+          showToast(
+            folder.unreadCount > 0 || truncated
+              ? `「${folder.displayName}」在已检查的本地邮件中未发现未读；未扫描或未同步的邮件不在本次范围内`
+              : `「${folder.displayName}」中没有未读邮件`
+          );
           return;
         }
-        await mailClient.batchSetRead({ messageIds: unreadIds, isRead: true });
+        for (const id of unreadIds) manualReadVersionByIdRef.current.set(id, (manualReadVersionByIdRef.current.get(id) ?? 0) + 1);
+        await mailClient.batchSetRead({ messageIds: unreadIds, isRead: true, folderId: folder.id });
         await refreshMetadata();
         if (activeView === 'folder' && activeFolderId === folder.id) {
           await refreshMessages();
         }
-        showToast(`已将「${folder.displayName}」中 ${unreadIds.length} 封邮件标为已读`);
+        showToast(
+          truncated
+            ? `已处理「${folder.displayName}」前 5000 封本地邮件中的 ${unreadIds.length} 封未读（更早历史邮件未包含）`
+            : `已将「${folder.displayName}」中 ${unreadIds.length} 封邮件标为已读`
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : '标为全部已读失败');
       }
@@ -1323,6 +1450,7 @@ export function App() {
       }
       const seq = ++searchSeqRef.current;
       const patchVersionAtStart = detailPatchVersionRef.current;
+      const readSeqAtStart = readCommits.snapshot();
       const snapshotToken = ++snapshotTokenSeqRef.current;
       activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
       const accountId = activeAccountId;
@@ -1338,7 +1466,10 @@ export function App() {
         if (seq !== searchSeqRef.current || activeQueryRef.current.accountId !== accountId) return;
         const patches = detailPatchHistoryRef.current;
         const mergePatch = (m: MessageSummary) =>
-          applyPendingRecipientPatches(m, patches, patchVersionAtStart);
+          mergeReadCommit(
+            applyPendingRecipientPatches(m, patches, patchVersionAtStart),
+            readSeqAtStart
+          );
         setSearchResult({
           ...res,
           localMatches: res.localMatches.map(mergePatch),
@@ -1362,7 +1493,7 @@ export function App() {
         if (seq === searchSeqRef.current) setSearching(false);
       }
     },
-    [activeAccountId, committedSearchQuery, searchQuery, showToast]
+    [activeAccountId, committedSearchQuery, mergeReadCommit, searchQuery, showToast]
   );
 
   // 仅在中文输入法确认上屏后防抖执行本地秒级检索，避免拼音中间态频繁闪切
@@ -1656,25 +1787,18 @@ export function App() {
     [dismissSelection, refreshMessages, showToast]
   );
 
-  const handleToggleRead = useCallback(
-    async (messageId: string, isRead: boolean) => {
-      try {
-        await mailClient.setMessageRead(messageId, isRead);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '已读状态同步失败（本地已更新）');
-      }
-      setMessages((prev) =>
-        prev.map((m) => (m.id === messageId ? { ...m, isRead } : m))
-      );
-      setMessageDetail((prev) =>
-        prev && prev.id === messageId ? { ...prev, isRead } : prev
-      );
-      setSelectedSummary((prev) =>
-        prev && prev.id === messageId ? { ...prev, isRead } : prev
-      );
-    },
-    [showToast]
-  );
+  const noteManualReadIntent = useCallback((ids: readonly string[]) => {
+    for (const id of ids) manualReadVersionByIdRef.current.set(id, (manualReadVersionByIdRef.current.get(id) ?? 0) + 1);
+  }, []);
+
+  const handleToggleRead = useCallback(async (messageId: string, isRead: boolean) => {
+    noteManualReadIntent([messageId]);
+    try {
+      await mailClient.setMessageRead(messageId, isRead);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '更新已读状态失败');
+    }
+  }, [noteManualReadIntent, showToast]);
 
   const handleConfirmDelete = useCallback(async () => {
     if (pendingDeleteMsgs.length === 0 || deleting) return;
@@ -1703,24 +1827,17 @@ export function App() {
     }
   }, [deleting, dismissSelection, pendingDeleteMsgs, refreshMessages, refreshMetadata, showToast]);
 
-  const handleBatchSetRead = useCallback(
-    async (ids: string[], isRead: boolean) => {
-      if (ids.length === 0) return;
-      try {
-        await mailClient.batchSetRead({ messageIds: ids, isRead });
-        const idSet = new Set(ids);
-        setMessages((prev) =>
-          prev.map((m) => (idSet.has(m.id) ? { ...m, isRead } : m))
-        );
-        setCheckedMessageIds([]);
-        await refreshMetadata();
-        showToast(`已将 ${ids.length} 封邮件标为${isRead ? '已读' : '未读'}`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '批量更新已读状态失败');
-      }
-    },
-    [refreshMetadata, showToast]
-  );
+  const handleBatchSetRead = useCallback(async (ids: string[], isRead: boolean) => {
+    if (ids.length === 0) return;
+    noteManualReadIntent(ids);
+    try {
+      await mailClient.batchSetRead({ messageIds: ids, isRead });
+      setCheckedMessageIds([]);
+      showToast('已更新所选邮件的读态');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '批量更新已读状态失败');
+    }
+  }, [noteManualReadIntent, showToast]);
 
   const handleMoveMessagesToFolder = useCallback(
     async (messageIds: string[], targetFolder: Folder) => {
